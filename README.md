@@ -3,6 +3,13 @@
 Production-ready full-stack business management application for local Cable TV & Internet Service Providers (~200+ customers and field collection workers), featuring separate **Owner/Admin** and **Mobile-First Worker Collection** portals backed by persistent local SQLite via Prisma ORM.
 
 Available at your primary URL -> " https://palace-cable.onrender.com "
+
+user: owner@cablenet.in
+password: Owner@1234
+
+user: worker@cablenet.in
+password: Worker@1234
+
 ## Key Capabilities
 
 - **Two Role-Isolated Portals**:
