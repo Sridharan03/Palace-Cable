@@ -1,0 +1,99 @@
+export class ApiError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.status = status;
+  }
+}
+
+const FALLBACK_TOKEN_KEY = 'cablenet_iframe_session_fallback';
+
+export function getFallbackSessionToken(): string | null {
+  try {
+    return sessionStorage.getItem(FALLBACK_TOKEN_KEY);
+  } catch {
+    return null;
+  }
+}
+
+export function setFallbackSessionToken(token: string | null): void {
+  try {
+    if (token) sessionStorage.setItem(FALLBACK_TOKEN_KEY, token);
+    else sessionStorage.removeItem(FALLBACK_TOKEN_KEY);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export async function apiFetch<T>(url: string, options: RequestInit = {}): Promise<T> {
+  const headers = new Headers(options.headers || {});
+  headers.set('X-Requested-With', 'CableNet-Client');
+  const fallbackToken = getFallbackSessionToken();
+  if (fallbackToken && !headers.has('Authorization')) {
+    headers.set('Authorization', `Bearer ${fallbackToken}`);
+  }
+  if (options.body && !(options.body instanceof FormData) && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+
+  const res = await fetch(url, {
+    ...options,
+    headers,
+    credentials: 'include',
+  });
+
+  if (!res.ok) {
+    if (res.status === 401 && url !== '/api/auth/login') {
+      setFallbackSessionToken(null);
+    }
+    let msg = `Request failed (${res.status})`;
+    try {
+      const data = await res.json();
+      if (data?.error) msg = data.error;
+    } catch {
+      // ignore non-json error body
+    }
+    throw new ApiError(msg, res.status);
+  }
+
+  const contentType = res.headers.get('content-type') || '';
+  if (contentType.includes('application/json')) {
+    return res.json() as Promise<T>;
+  }
+  return res as unknown as T;
+}
+
+export async function downloadFile(url: string, fallbackFilename: string): Promise<void> {
+  const headers: Record<string, string> = { 'X-Requested-With': 'CableNet-Client' };
+  const fallbackToken = getFallbackSessionToken();
+  if (fallbackToken) {
+    headers.Authorization = `Bearer ${fallbackToken}`;
+  }
+  const res = await fetch(url, {
+    credentials: 'include',
+    headers,
+  });
+  if (!res.ok) {
+    let msg = 'Download failed';
+    try {
+      const data = await res.json();
+      if (data?.error) msg = data.error;
+    } catch {
+      // ignore
+    }
+    throw new Error(msg);
+  }
+  const blob = await res.blob();
+  const disp = res.headers.get('content-disposition') || '';
+  const match = disp.match(/filename="?([^"]+)"?/i);
+  const filename = match?.[1] || fallbackFilename;
+
+  const objectUrl = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = objectUrl;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(objectUrl);
+}

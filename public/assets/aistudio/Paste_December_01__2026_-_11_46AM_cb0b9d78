@@ -1,0 +1,1255 @@
+# COMPLETE MASTER DEVELOPMENT PROMPT
+# PROJECT: CABLENET MANAGER
+## Cable TV and Internet Service Provider Management System
+
+Act as a senior software architect, full-stack developer, database engineer, UI/UX designer, financial systems developer, and security engineer.
+
+Build a complete, production-ready Cable TV and Internet Business Management System named **CableNet Manager**.
+
+This application will be used by a real small cable television and internet service provider business managing approximately 200 customers and one collection worker initially.
+
+IMPORTANT: This is a real business management application. Do not create only a static frontend or a non-functional dashboard. Every major button, form, table, filter, payment action, calculation, and workflow must work.
+
+Build the application in a modular architecture so new workers, customers, services, branches, and business features can be added later.
+
+# PART 1 — CORE BUSINESS REQUIREMENTS
+
+Business configuration:
+
+- Application name: CableNet Manager
+- Business type: Cable TV + Internet Service Provider
+- Initial customers: Approximately 200
+- Initial workers: 1
+- User roles: Owner and Worker
+- Services: Cable TV and Internet
+- Payment methods: Cash and UPI
+- Collection frequency: Daily
+- Accounting frequency: Monthly
+- Currency: Indian Rupees (INR)
+- Timezone: Asia/Kolkata
+- Date format: DD/MM/YYYY
+- Platform: Responsive web application and installable Android-compatible PWA
+- Database: Local SQLite database
+- Customer data source: Existing Excel spreadsheet
+
+The application must have two completely separate portals.
+
+1. OWNER / ADMIN PORTAL
+2. WORKER / COLLECTION PORTAL
+
+The owner controls the final database.
+
+The worker enters daily collections.
+
+All worker transactions must be visible to the owner.
+
+The owner verifies all monthly accounts before finalizing and exporting Excel.
+
+# PART 2 — TECHNOLOGY STACK
+
+Use:
+
+Frontend:
+- Next.js
+- React
+- TypeScript
+- Tailwind CSS
+- shadcn/ui
+- Lucide icons
+- Recharts
+- TanStack Table
+
+Backend:
+- Next.js server-side APIs
+- Node.js
+- SQLite
+- Prisma ORM
+- Zod validation
+- Secure session-based authentication
+
+Additional libraries:
+- ExcelJS for XLSX import and export
+- React Hook Form
+- date-fns
+- bcrypt for password hashing
+- PWA support
+- QR-code library for payment receipts if required
+
+Database:
+- SQLite stored locally on the application server.
+- Persistent database file.
+- Prisma migrations.
+- Automated backups.
+- Transaction-safe payment recording.
+
+Architecture requirements:
+
+- Use repository/service patterns.
+- Separate frontend, backend, business logic and database layers.
+- Never expose database credentials or privileged operations to the browser.
+- Use server-side authorization for every protected operation.
+- Create reusable components.
+- Use TypeScript types throughout.
+- Maintain an audit log.
+- Provide seed data for testing.
+- Include database backup and restore functionality.
+
+Important deployment consideration:
+
+SQLite must run on persistent local storage, not an ephemeral serverless filesystem. Deploy on a persistent local server or VPS with backups. If the worker accesses the application from another phone or computer, both devices must connect to the same secure hosted application and database.
+
+Do not create separate independent SQLite databases on the owner's computer and worker's phone.
+
+# PART 3 — COMPLETE APPLICATION NAVIGATION
+
+OWNER SIDEBAR:
+
+1. Dashboard
+2. Customers
+3. Add Customer
+4. Services & Plans
+5. Daily Collections
+6. Payment History
+7. Monthly Accounts
+8. Outstanding Payments
+9. Worker Monitoring
+10. Monthly Closing
+11. Approval Center
+12. Excel Reports
+13. Receipt Management
+14. Notifications
+15. Audit Logs
+16. Business Settings
+17. User Management
+18. Backup & Restore
+
+WORKER SIDEBAR:
+
+1. Worker Dashboard
+2. Customer Search
+3. Customer Details
+4. Record Collection
+5. Today's Collections
+6. Payment History
+7. Pending Collections
+8. My Profile
+
+Workers must never see owner-only financial configuration, final approval, database administration, or export permissions.
+
+# PART 4 — LOGIN AND AUTHENTICATION
+
+Create a professional login page.
+
+Include:
+
+- Application logo.
+- Application name.
+- Username or email.
+- Password.
+- Show/hide password.
+- Remember me.
+- Forgot password.
+- Login button.
+- Error messages.
+- Session management.
+
+Roles:
+
+OWNER:
+- Full access.
+- Can manage customers.
+- Can manage workers.
+- Can view all collections.
+- Can correct transactions through an audited process.
+- Can approve monthly accounts.
+- Can finalize monthly accounts.
+- Can export Excel.
+
+WORKER:
+- Can log in using assigned credentials.
+- Can view authorized customer information.
+- Can enter collections.
+- Can view own payment history.
+- Cannot modify customer subscription prices.
+- Cannot delete payments.
+- Cannot approve monthly reports.
+- Cannot finalize accounts.
+- Cannot export official financial reports.
+
+Implement:
+- Password hashing.
+- Secure cookies.
+- Server-side role verification.
+- Login attempt protection.
+- Logout.
+- Session expiry.
+- Password reset workflow.
+- Audit logging for sensitive actions.
+
+Do not use a frontend-only role selector as real authentication.
+
+# PART 5 — OWNER DASHBOARD
+
+Create a professional financial overview dashboard.
+
+Top section:
+
+- Welcome message.
+- Current date.
+- Current accounting month.
+- Business name.
+- Notification icon.
+- Profile menu.
+
+Financial summary cards:
+
+1. Total Customers.
+2. Active Customers.
+3. Inactive Customers.
+4. Total Cable Connections.
+5. Total Internet Connections.
+6. Monthly Billing Value.
+7. Today's Collections.
+8. This Month's Collections.
+9. Total Outstanding Amount.
+10. Cash Collected.
+11. UPI Collected.
+12. Pending Month-End Approvals.
+
+Charts:
+
+- Daily collection chart.
+- Monthly collection chart.
+- Cash vs UPI chart.
+- Cable vs Internet revenue chart.
+- Customer payment status chart.
+- Monthly outstanding chart.
+
+Additional dashboard sections:
+
+- Recent transactions.
+- Today's worker activity.
+- Customers with pending payments.
+- Recent customer registrations.
+- Monthly financial summary.
+- Upcoming subscription renewals.
+- Collection performance.
+
+Dashboard filters:
+
+- Today.
+- Yesterday.
+- This week.
+- This month.
+- Previous month.
+- Custom date range.
+
+Every dashboard figure must be calculated from actual database records.
+
+# PART 6 — CUSTOMER MANAGEMENT
+
+Build a complete customer master database.
+
+Each customer must have:
+
+Basic information:
+- Unique customer ID.
+- Customer name.
+- Mobile number.
+- Alternate mobile number.
+- Full address.
+- Area/locality.
+- Registration date.
+- Customer status.
+- Optional remarks.
+
+Service information:
+
+Cable TV:
+- Cable connection enabled/disabled.
+- Monthly cable charge.
+- Connection number.
+- Set-top box details if applicable.
+
+Internet:
+- Internet connection enabled/disabled.
+- Monthly internet charge.
+- Internet username.
+- Plan name.
+- Speed.
+- Installation date.
+- Renewal date.
+
+Financial information:
+- Opening balance.
+- Current monthly bill.
+- Previous outstanding.
+- Total amount payable.
+- Total amount paid.
+- Remaining balance.
+
+Customer statuses:
+- Active.
+- Inactive.
+- Suspended.
+- Disconnected.
+
+Customer page functionality:
+
+- Add customer.
+- Edit customer.
+- View customer.
+- Deactivate customer.
+- Search customer.
+- Filter by service.
+- Filter by area.
+- Filter by status.
+- Sort customer records.
+- Pagination.
+- Export customer master data.
+
+Customer detail page:
+
+Display:
+- Personal information.
+- Active services.
+- Cable charges.
+- Internet charges.
+- Monthly bill.
+- Payment history.
+- Outstanding history.
+- Monthly account statements.
+- Worker collection history.
+- Customer notes.
+- Audit history.
+
+# PART 7 — EXCEL CUSTOMER IMPORT
+
+This feature is extremely important.
+
+The owner already has an Excel spreadsheet containing approximately 200 customer records.
+
+Build an Excel import wizard.
+
+Workflow:
+
+1. Owner uploads XLSX or CSV file.
+2. Application reads the spreadsheet.
+3. Display spreadsheet column headers.
+4. Owner maps spreadsheet columns to application fields.
+5. Preview imported records.
+6. Validate required fields.
+7. Detect duplicate customer IDs.
+8. Detect possible duplicate phone numbers.
+9. Identify invalid charges.
+10. Display errors and warnings.
+11. Allow corrections before import.
+12. Owner confirms import.
+13. Save valid records to SQLite.
+14. Display successful import summary.
+
+Import summary:
+
+- Total rows.
+- Successfully imported.
+- Skipped rows.
+- Duplicate rows.
+- Invalid rows.
+
+Never overwrite existing customers silently.
+
+Provide a downloadable Excel import template.
+
+# PART 8 — SERVICE AND PLAN MANAGEMENT
+
+Allow the owner to manage cable and internet subscriptions separately.
+
+Cable TV plans:
+- Plan name.
+- Monthly price.
+- Description.
+- Active/inactive.
+
+Internet plans:
+- Plan name.
+- Internet speed.
+- Monthly price.
+- Description.
+- Active/inactive.
+
+Each customer can have:
+
+- Cable only.
+- Internet only.
+- Both services.
+
+Allow customer-specific pricing.
+
+The monthly bill must be calculated as:
+
+Cable charge + Internet charge + applicable adjustments.
+
+Support:
+- Price changes.
+- Service activation.
+- Service deactivation.
+- Plan upgrades.
+- Plan downgrades.
+
+Historical invoices must preserve the original billed amount when prices change later.
+
+# PART 9 — WORKER DASHBOARD
+
+Create a simple, mobile-first dashboard.
+
+The worker should be able to use the application easily while visiting customers.
+
+Dashboard cards:
+
+1. Today's Collection.
+2. Cash Collected.
+3. UPI Collected.
+4. Number of Transactions.
+5. Remaining Assigned Customers.
+6. Total Monthly Collections.
+
+Main actions:
+
+- Search Customer.
+- Record Payment.
+- View Today's Collections.
+- View Payment History.
+
+Display:
+- Recent collection activity.
+- Customer names.
+- Payment amounts.
+- Payment method.
+- Collection date.
+- Receipt number.
+
+Keep the interface simple and fast.
+
+# PART 10 — PAYMENT COLLECTION SYSTEM
+
+This is the most important operational module.
+
+The worker must be able to record a payment against a customer.
+
+Payment form:
+
+- Customer search.
+- Customer ID.
+- Customer name.
+- Customer mobile number.
+- Monthly bill.
+- Previous outstanding.
+- Amount collected.
+- Payment method.
+- Collection date.
+- Remarks.
+- Save payment.
+
+Payment methods:
+
+1. Cash.
+2. UPI.
+
+After payment submission:
+
+- Generate a unique transaction ID.
+- Generate a unique receipt number.
+- Store transaction timestamp.
+- Store customer reference.
+- Store worker reference.
+- Store payment method.
+- Store amount.
+- Store transaction status.
+- Display success message.
+- Generate printable receipt.
+
+Receipt format:
+
+CableNet Manager
+Payment Receipt
+
+Receipt Number:
+Customer Name:
+Customer ID:
+Date:
+Amount Paid:
+Payment Method:
+Collected By:
+Remaining Balance:
+
+Add an optional QR/UPI reference field for UPI payments.
+
+Never mark an unpaid transaction as paid.
+
+Do not integrate an actual UPI payment gateway unless explicitly configured. Recording UPI payments is sufficient for the initial release.
+
+# PART 11 — PAYMENT VERIFICATION AND WORKER MONITORING
+
+Every payment entered by the worker must be visible to the owner.
+
+The owner must see:
+
+- Worker name.
+- Customer name.
+- Amount collected.
+- Payment method.
+- Date and time.
+- Receipt number.
+- Transaction status.
+- Remarks.
+
+Create collection summaries:
+
+Daily:
+- Cash total.
+- UPI total.
+- Total collection.
+- Transaction count.
+
+Weekly:
+- Total collected.
+- Daily breakdown.
+- Worker performance.
+
+Monthly:
+- Total cash.
+- Total UPI.
+- Total collection.
+- Number of customers paid.
+- Outstanding accounts.
+
+Allow the owner to flag suspicious or incorrect entries.
+
+Worker entries must never be silently deleted.
+
+Corrections must create an audit record containing:
+- Original value.
+- Corrected value.
+- Reason.
+- Corrected by.
+- Correction timestamp.
+
+# PART 12 — CUSTOMER-WISE MONTHLY ACCOUNTS
+
+Create a proper monthly accounting ledger.
+
+Each customer must have an independent monthly account.
+
+Example:
+
+Customer: Ravi Kumar
+
+Monthly cable charge: ₹200
+Monthly internet charge: ₹300
+Monthly bill: ₹500
+
+Previous outstanding: ₹200
+
+Total payable: ₹700
+
+Payment 1: ₹300
+Payment 2: ₹200
+
+Total paid: ₹500
+
+Remaining outstanding: ₹200
+
+Formula:
+
+Monthly Bill = Cable Charge + Internet Charge + Adjustments
+
+Total Payable = Opening Outstanding + Monthly Bill
+
+Remaining Outstanding = Total Payable - Payments Allocated
+
+Important accounting rules:
+
+- Partial payments must be supported.
+- Multiple payments per month must be supported.
+- Overpayments must become customer credit, not disappear.
+- Payments must be allocated to a specific invoice or billing period.
+- A payment must never be counted twice.
+- Previous outstanding must carry forward correctly.
+- Historical invoices must not change when service prices change.
+- Opening balances must be traceable.
+- Every adjustment must have an audit record.
+
+Provide:
+- Customer-wise monthly statements.
+- Month selector.
+- Payment history.
+- Previous balance.
+- Current bill.
+- Amount paid.
+- Remaining due.
+- Credit balance.
+- Printable customer statement.
+
+# PART 13 — OUTSTANDING PAYMENT MANAGEMENT
+
+Build an outstanding payments section.
+
+Show:
+
+- Customer name.
+- Customer ID.
+- Phone number.
+- Monthly amount.
+- Previous due.
+- Total payable.
+- Total paid.
+- Remaining due.
+- Last payment date.
+
+Filters:
+
+- All outstanding.
+- Partially paid.
+- Unpaid.
+- Overdue.
+- Fully paid.
+- Credit balance.
+
+Allow the owner to:
+- Search customers.
+- Sort by highest due.
+- Filter by area.
+- View customer statement.
+- Print statement.
+- Record an owner-entered payment.
+- Record an adjustment with a reason.
+
+Do not automatically classify a customer as overdue without defining the business due-date rule.
+
+# PART 14 — MONTH-END ACCOUNT CLOSING
+
+This is the central business control workflow.
+
+At the end of each month, the application must prepare a complete monthly account.
+
+Workflow:
+
+STEP 1: Generate monthly bills.
+
+Generate an invoice for every active customer based on their service subscriptions and the applicable billing rules.
+
+STEP 2: Collect payment data.
+
+Retrieve all payments recorded during the selected accounting period.
+
+STEP 3: Allocate payments.
+
+Match payments to the correct customer and billing period.
+
+STEP 4: Calculate balances.
+
+Calculate:
+- Opening balance.
+- Monthly billing.
+- Adjustments.
+- Payments.
+- Credits.
+- Closing outstanding.
+
+STEP 5: Reconcile collections.
+
+Calculate:
+- Total cash.
+- Total UPI.
+- Total collections.
+- Transaction count.
+- Worker collection totals.
+
+STEP 6: Identify exceptions.
+
+Display:
+- Unallocated payments.
+- Duplicate transactions.
+- Correction requests.
+- Missing customer details.
+- Negative balances.
+- Unreconciled cash.
+- Outstanding accounts.
+
+STEP 7: Submit for owner approval.
+
+The worker must not approve or finalize monthly accounts.
+
+STEP 8: Owner reviews.
+
+Display a complete review screen with customer-wise accounts, transactions, and collection summaries.
+
+STEP 9: Owner approval.
+
+Owner must explicitly click Approve Month.
+
+Require confirmation before approval.
+
+STEP 10: Finalize.
+
+Once approved, create an immutable monthly snapshot.
+
+Store:
+- Accounting month.
+- Customer balances.
+- Transaction totals.
+- Approval status.
+- Approved by.
+- Approval timestamp.
+- Finalization timestamp.
+- Snapshot reference.
+
+STEP 11: Generate Excel workbook.
+
+Generate the finalized monthly workbook.
+
+IMPORTANT:
+
+- Do not automatically finalize a month.
+- Do not allow workers to approve accounts.
+- Do not allow finalized financial records to be silently modified.
+- Any post-finalization correction must use a controlled adjustment or formal reopening workflow with an audit trail.
+- Store the approved snapshot separately from live customer data.
+
+# PART 15 — MONTHLY EXCEL EXPORT
+
+Generate a professionally formatted XLSX workbook using ExcelJS.
+
+File naming:
+
+CableNet_Manager_Month_Year.xlsx
+
+Example:
+
+CableNet_Manager_November_2026.xlsx
+
+Workbook must contain the following sheets.
+
+SHEET 1: BUSINESS SUMMARY
+
+- Business name.
+- Accounting month.
+- Total customers.
+- Active customers.
+- Cable connections.
+- Internet connections.
+- Total monthly billing.
+- Total collections.
+- Total cash.
+- Total UPI.
+- Total outstanding.
+- Approved by.
+- Approval date.
+- Finalization date.
+
+SHEET 2: CUSTOMER MASTER
+
+Columns:
+- Customer ID.
+- Name.
+- Phone.
+- Address.
+- Cable charge.
+- Internet charge.
+- Monthly total.
+- Customer status.
+
+SHEET 3: DAILY COLLECTIONS
+
+Columns:
+- Date.
+- Receipt number.
+- Customer ID.
+- Customer name.
+- Amount.
+- Payment method.
+- Worker name.
+- Transaction status.
+
+SHEET 4: CUSTOMER MONTHLY ACCOUNTS
+
+Columns:
+- Customer ID.
+- Customer name.
+- Opening balance.
+- Cable charge.
+- Internet charge.
+- Adjustments.
+- Current monthly bill.
+- Total payable.
+- Total paid.
+- Credit.
+- Closing outstanding.
+
+SHEET 5: CASH SUMMARY
+
+- Daily cash collection.
+- Total cash collected.
+- Worker cash summary.
+
+SHEET 6: UPI SUMMARY
+
+- Daily UPI collection.
+- Total UPI collected.
+- UPI reference details where available.
+
+SHEET 7: OUTSTANDING CUSTOMERS
+
+- Customer ID.
+- Customer name.
+- Phone.
+- Total outstanding.
+- Previous outstanding.
+- Current month due.
+
+SHEET 8: APPROVAL AND AUDIT
+
+- Owner name.
+- Approval date.
+- Finalization date.
+- Snapshot ID.
+- Number of transactions.
+- Reconciliation status.
+- Audit reference.
+
+Excel formatting:
+
+- Professional headings.
+- Bold titles.
+- Currency formatting in INR.
+- Column widths.
+- Filters.
+- Frozen headers.
+- Total formulas or verified calculated totals.
+- Conditional formatting.
+- Date formatting.
+- Print-ready page setup.
+
+The export must use the finalized snapshot, not changing live database records.
+
+Provide an option to download previous finalized monthly reports.
+
+# PART 16 — PAYMENT RECEIPTS
+
+Build printable receipts.
+
+Include:
+- Business name.
+- Business contact details.
+- Receipt number.
+- Customer name.
+- Customer ID.
+- Date and time.
+- Amount.
+- Payment method.
+- Worker name.
+- Remarks.
+- Remaining balance.
+
+Allow:
+- Print receipt.
+- Save as PDF through browser printing.
+- Reprint old receipts.
+
+# PART 17 — NOTIFICATIONS
+
+Owner notifications:
+
+- New payment recorded.
+- Worker collection submitted.
+- Payment correction requested.
+- Month-end accounts ready.
+- Outstanding accounts.
+- Excel report finalized.
+- Database backup completed or failed.
+
+Worker notifications:
+
+- Payment successfully recorded.
+- Receipt generated.
+- Correction request status.
+- Owner announcement.
+
+Use an in-app notification center.
+
+# PART 18 — AUDIT LOGS
+
+Record sensitive operations.
+
+Audit log fields:
+
+- Event ID.
+- User ID.
+- User role.
+- Action type.
+- Entity type.
+- Entity ID.
+- Previous data.
+- New data.
+- Timestamp.
+- Reason.
+
+Audit:
+- Customer creation.
+- Customer updates.
+- Price changes.
+- Payment entry.
+- Payment corrections.
+- Payment voiding.
+- Manual adjustments.
+- Monthly approval.
+- Monthly finalization.
+- Excel export.
+- User creation.
+- Settings changes.
+
+Audit logs must be owner-only and append-only through the application.
+
+# PART 19 — BUSINESS SETTINGS
+
+Allow owner to configure:
+
+- Business name.
+- Business address.
+- Contact number.
+- Logo.
+- Default currency.
+- Timezone.
+- Financial year.
+- Monthly billing date.
+- Payment due date.
+- Default cable charge.
+- Default internet charge.
+- Receipt prefix.
+- Customer ID prefix.
+- Worker accounts.
+- Password settings.
+
+Support future multi-worker expansion.
+
+# PART 20 — DATABASE DESIGN
+
+Use SQLite with Prisma ORM.
+
+Create the following database models.
+
+1. User
+2. Role
+3. Customer
+4. ServicePlan
+5. CustomerSubscription
+6. Invoice
+7. InvoiceLine
+8. Payment
+9. PaymentAllocation
+10. CustomerCredit
+11. AccountAdjustment
+12. CollectionSession
+13. MonthlyClosing
+14. MonthlyClosingCustomerSnapshot
+15. MonthlyClosingTransactionSnapshot
+16. AuditLog
+17. Notification
+18. BusinessSettings
+19. BackupRecord
+
+Important relationships:
+
+- A customer can have multiple subscriptions.
+- A customer can have multiple invoices.
+- A customer can have multiple payments.
+- A payment can be allocated to one or multiple invoices.
+- A worker can create multiple payments.
+- An owner can approve multiple monthly closings.
+- Each monthly closing contains immutable customer and transaction snapshots.
+
+Database requirements:
+
+- Use foreign keys.
+- Add indexes.
+- Use unique customer IDs.
+- Use unique receipt numbers.
+- Use decimal-safe money representation, preferably integer paise.
+- Use database transactions for financial operations.
+- Add created_at and updated_at fields.
+- Add soft-delete or deactivation for customers.
+- Never physically delete financial transactions.
+- Prevent duplicate payment submissions using idempotency keys.
+
+# PART 21 — SECURITY REQUIREMENTS
+
+Implement:
+
+- Secure password hashing.
+- Session authentication.
+- Role-based access control.
+- Server-side permission validation.
+- Input validation.
+- SQL injection protection through Prisma.
+- CSRF protection where applicable.
+- Rate limiting.
+- Secure cookie configuration.
+- Audit trails.
+- Backup encryption where feasible.
+- Protection against duplicate payment submissions.
+
+Do not trust frontend role checks.
+
+Do not expose the SQLite database file publicly.
+
+Do not let a worker access owner-only APIs.
+
+# PART 22 — RESPONSIVE DESIGN AND PWA
+
+Desktop:
+- Sidebar navigation.
+- Top navigation.
+- Financial dashboard.
+- Data tables.
+- Charts.
+
+Mobile:
+- Compact navigation.
+- Mobile-friendly cards.
+- Bottom navigation or collapsible menu.
+- Large touch targets.
+- Fast customer search.
+- Easy payment entry.
+- Responsive receipt view.
+
+PWA:
+- Installable application.
+- Application icon.
+- Manifest.
+- Service worker.
+- Appropriate offline handling.
+
+Offline rules:
+
+Do not silently save payments as confirmed while offline.
+
+If offline collection entry is supported, store it as an explicitly pending, locally queued transaction with a unique idempotency key. Show its synchronization state and only mark it confirmed after server acceptance.
+
+# PART 23 — BACKUP AND RESTORE
+
+Implement database backup features.
+
+Owner can:
+- Create backup.
+- Download backup.
+- View backup history.
+- Restore from backup.
+- See backup date and size.
+
+Automated backup schedule should be configurable.
+
+Use safe SQLite backup mechanisms rather than copying a live database file unsafely.
+
+# PART 24 — COMPLETE UI PAGE REQUIREMENTS
+
+Build all these pages:
+
+AUTH:
+- Login
+- Forgot Password
+- Reset Password
+
+OWNER:
+- Dashboard
+- Customer List
+- Add Customer
+- Edit Customer
+- Customer Detail
+- Service Plans
+- Daily Collections
+- Payment Register
+- Payment Detail
+- Monthly Accounts
+- Customer Statement
+- Outstanding Accounts
+- Worker Monitoring
+- Month-End Closing
+- Closing Review
+- Approval Center
+- Finalized Reports
+- Excel Export
+- Receipt Viewer
+- Notifications
+- Audit Logs
+- Business Settings
+- User Management
+- Backup & Restore
+
+WORKER:
+- Worker Dashboard
+- Customer Search
+- Customer Detail
+- Record Payment
+- Payment Success
+- Print Receipt
+- Today's Collections
+- Payment History
+- Correction Request
+- Worker Profile
+
+# PART 25 — FUNCTIONAL REQUIREMENTS
+
+Every feature must work.
+
+Do not:
+- Leave non-functional buttons.
+- Use random financial figures.
+- Hardcode dashboard totals.
+- Create fake login security.
+- Save financial records only in React state.
+- Store authoritative financial data in browser localStorage.
+- Generate an Excel file containing unverified numbers.
+- Allow workers to finalize monthly accounts.
+- Silently modify historical records.
+
+Every page must have:
+- Loading state.
+- Error state.
+- Empty state.
+- Success feedback.
+- Form validation.
+- Appropriate confirmation dialogs.
+
+# PART 26 — DEVELOPMENT AND TESTING
+
+Build the application in the following sequence.
+
+PHASE 1:
+- Project architecture.
+- Design system.
+- Authentication.
+- Owner dashboard.
+- Worker dashboard.
+- Navigation.
+- Responsive layout.
+
+PHASE 2:
+- SQLite database.
+- Prisma schema.
+- Authentication persistence.
+- Customer management.
+- Excel customer import.
+
+PHASE 3:
+- Service management.
+- Payment entry.
+- Receipts.
+- Worker monitoring.
+- Payment register.
+
+PHASE 4:
+- Invoice generation.
+- Customer-wise monthly ledger.
+- Payment allocations.
+- Outstanding management.
+
+PHASE 5:
+- Month-end reconciliation.
+- Owner approval.
+- Immutable closing snapshots.
+- Excel workbook generation.
+
+PHASE 6:
+- Audit logs.
+- Notifications.
+- Backup and restore.
+- Security testing.
+- PWA testing.
+- Production deployment.
+
+Testing must include:
+
+- Owner login.
+- Worker login.
+- Unauthorized access rejection.
+- Customer creation.
+- Excel import.
+- Duplicate customer detection.
+- Cash payment entry.
+- UPI payment entry.
+- Partial payments.
+- Multiple payments per month.
+- Payment allocation.
+- Outstanding calculation.
+- Overpayment and customer credit.
+- Month-end closing.
+- Approval.
+- Finalized Excel export.
+- Historical report integrity.
+- Database backup and restore.
+
+# PART 27 — FINAL DELIVERABLES
+
+Provide:
+
+1. Complete source code.
+2. Fully working frontend.
+3. Backend APIs.
+4. SQLite database setup.
+5. Prisma schema.
+6. Database migrations.
+7. Seed data.
+8. Excel import module.
+9. Excel export module.
+10. Authentication and permissions.
+11. Owner dashboard.
+12. Worker dashboard.
+13. All required pages.
+14. Responsive mobile interface.
+15. PWA configuration.
+16. Environment configuration example.
+17. Installation instructions.
+18. Local development instructions.
+19. Production deployment instructions.
+20. Database backup instructions.
+21. Testing instructions.
+
+Create a README with exact commands.
+
+The application must start with:
+
+npm install
+npx prisma migrate dev
+npx prisma db seed
+npm run dev
+
+Adjust the commands if the project requires additional setup, and document all prerequisites.
+
+# FINAL DEVELOPMENT INSTRUCTION
+
+Do not attempt to create the entire application as one unstructured file.
+
+Build it using clean, modular, maintainable architecture.
+
+Start by inspecting the project directory.
+
+Then create the project structure and implement the application phase by phase.
+
+After every phase:
+- Run the application.
+- Check for TypeScript errors.
+- Test the workflows.
+- Fix errors before continuing.
+
+Do not stop after generating a design or a static frontend.
+
+The final objective is a complete business application where:
+
+THE OWNER CONTROLS THE DATABASE.
+THE WORKER RECORDS DAILY COLLECTIONS.
+THE SYSTEM MAINTAINS CUSTOMER-WISE ACCOUNTS.
+THE OWNER VERIFIES MONTHLY FINANCIAL RECORDS.
+THE OWNER APPROVES AND FINALIZES THE MONTH.
+THE SYSTEM GENERATES THE FINAL EXCEL WORKBOOK.
+
+Build CableNet Manager to work reliably for a real business with approximately 200 customers today and room to grow to thousands of customers in the future.

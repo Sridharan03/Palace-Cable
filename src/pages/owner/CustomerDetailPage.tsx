@@ -1,0 +1,442 @@
+import React, { useEffect, useState } from 'react';
+import { ArrowLeft, Edit, FileText, MessageSquare, Power } from 'lucide-react';
+import { apiFetch } from '../../lib/api.ts';
+import { formatDateDDMMYYYY, formatDateTimeIST, formatINR, formatMonthLabel } from '../../shared/date.ts';
+import { StatusText } from '../../components/ui/StatusText.tsx';
+import { ConfirmDialog } from '../../components/ui/ConfirmDialog.tsx';
+
+interface CustomerDetailResponse {
+  customer: {
+    id: number;
+    customerCode: string;
+    name: string;
+    mobile: string;
+    alternateMobile: string | null;
+    address: string;
+    area: string;
+    registrationDate: string;
+    status: string;
+    remarks: string | null;
+    cableEnabled: boolean;
+    cableChargePaise: number;
+    cableConnectionNo: string | null;
+    setTopBoxNo: string | null;
+    internetEnabled: boolean;
+    internetChargePaise: number;
+    internetUsername: string | null;
+    internetPlanName: string | null;
+    internetSpeed: string | null;
+    openingBalancePaise: number;
+    whatsappConsent?: boolean;
+    whatsappConsentAt?: string | null;
+    whatsappConsentSource?: string | null;
+    whatsappConsentRevokedAt?: string | null;
+    consentHistory?: Array<{
+      id: number;
+      consented: boolean;
+      source: string;
+      notes: string | null;
+      createdAt: string;
+    }>;
+    invoices: Array<{
+      id: number;
+      invoiceNumber: string;
+      accountingMonth: string;
+      openingBalancePaise: number;
+      currentBillPaise: number;
+      totalPayablePaise: number;
+      paidAmountPaise: number;
+      remainingDuePaise: number;
+      status: string;
+    }>;
+    payments: Array<{
+      id: number;
+      receiptNumber: string;
+      amountPaise: number;
+      method: string;
+      paymentDate: string;
+      status: string;
+      collectedBy: { fullName: string };
+    }>;
+    adjustments: Array<{
+      id: number;
+      accountingMonth: string;
+      adjustmentType: string;
+      amountPaise: number;
+      reason: string;
+      createdAt: string;
+      createdBy: { fullName: string };
+    }>;
+  };
+  currentLedger: {
+    accountingMonth: string;
+    openingBalancePaise: number;
+    cableChargePaise: number;
+    internetChargePaise: number;
+    adjustmentPaise: number;
+    currentBillPaise: number;
+    totalPayablePaise: number;
+    paidAmountPaise: number;
+    remainingDuePaise: number;
+    creditBalancePaise: number;
+    status: string;
+  };
+  auditHistory: Array<{
+    id: number;
+    eventId: string;
+    actionType: string;
+    reason: string | null;
+    createdAt: string;
+    user: { fullName: string } | null;
+  }>;
+}
+
+export const CustomerDetailPage: React.FC<{
+  customerId: number;
+  onNavigate: (route: string) => void;
+}> = ({ customerId, onNavigate }) => {
+  const [data, setData] = useState<CustomerDetailResponse | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [statusModal, setStatusModal] = useState(false);
+  const [newStatus, setNewStatus] = useState('INACTIVE');
+  const [waMsg, setWaMsg] = useState('');
+
+  const load = () => {
+    setLoading(true);
+    apiFetch<CustomerDetailResponse>(`/api/customers/${customerId}`)
+      .then((res) => {
+        setData(res);
+        setNewStatus(res.customer.status === 'ACTIVE' ? 'INACTIVE' : 'ACTIVE');
+      })
+      .catch((err) => setError(err.message))
+      .finally(() => setLoading(false));
+  };
+
+  useEffect(() => {
+    load();
+  }, [customerId]);
+
+  const handleToggleStatus = async () => {
+    await apiFetch(`/api/customers/${customerId}/status`, {
+      method: 'PATCH',
+      body: JSON.stringify({ status: newStatus, reason: 'Updated by owner from customer detail' }),
+    });
+    setStatusModal(false);
+    load();
+  };
+
+  if (loading) return <div className="bg-white border border-slate-200 rounded-xl p-8 text-sm text-slate-500">Loading customer profile...</div>;
+  if (error || !data) return <div className="bg-white border border-red-200 rounded-xl p-6 text-sm text-red-700">{error || 'Not found'}</div>;
+
+  const { customer: c, currentLedger: l, auditHistory } = data;
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div className="flex items-center gap-3">
+          <button
+            type="button"
+            onClick={() => onNavigate('/owner/customers')}
+            className="p-2 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer"
+          >
+            <ArrowLeft className="w-4 h-4 text-slate-700" />
+          </button>
+          <div>
+            <div className="flex items-center gap-3">
+              <h1 className="text-xl font-bold text-slate-900">{c.name}</h1>
+              <span className="font-mono text-sm text-slate-500">{c.customerCode}</span>
+              <StatusText status={c.status} />
+            </div>
+            <p className="text-xs text-slate-500 mt-0.5">
+              {c.area} · Registered {formatDateDDMMYYYY(c.registrationDate)}
+            </p>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={async () => {
+              setWaMsg('');
+              try {
+                const res = await apiFetch<{ sent: number; skipped: number; failed: number }>('/api/whatsapp/bill-reminders', {
+                  method: 'POST',
+                  body: JSON.stringify({
+                    accountingMonth: data.currentLedger.accountingMonth,
+                    templateName: 'monthly_bill',
+                    customerId: c.id,
+                  }),
+                });
+                setWaMsg(
+                  res.sent > 0
+                    ? 'WhatsApp monthly PDF bill sent.'
+                    : res.skipped > 0
+                    ? 'WhatsApp PDF bill skipped (customer has not opted in, invalid mobile, or already sent this month).'
+                    : 'WhatsApp credentials missing or Meta rejected template.'
+                );
+              } catch (err) {
+                setWaMsg(err instanceof Error ? err.message : 'Unable to send WhatsApp monthly PDF bill');
+              }
+            }}
+            className="inline-flex items-center gap-2 px-3 py-2 text-xs font-semibold text-emerald-800 bg-emerald-50 border border-emerald-300 rounded-lg hover:bg-emerald-100 cursor-pointer"
+          >
+            <MessageSquare className="w-4 h-4" />
+            Send PDF Bill on WhatsApp
+          </button>
+          <a
+            href={`/api/ledger/invoice-pdf/${c.id}?month=${encodeURIComponent(data.currentLedger.accountingMonth)}`}
+            target="_blank"
+            rel="noreferrer"
+            className="inline-flex items-center gap-2 px-3 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50"
+          >
+            <FileText className="w-4 h-4" />
+            Download PDF Bill
+          </a>
+          <button
+            type="button"
+            onClick={() => onNavigate(`/owner/statement/${c.id}`)}
+            className="inline-flex items-center gap-2 px-3 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer"
+          >
+            <FileText className="w-4 h-4" />
+            Monthly Statement
+          </button>
+          <button
+            type="button"
+            onClick={() => setStatusModal(true)}
+            className="inline-flex items-center gap-2 px-3 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer"
+          >
+            <Power className="w-4 h-4" />
+            {c.status === 'ACTIVE' ? 'Deactivate' : 'Activate'}
+          </button>
+          <button
+            type="button"
+            onClick={() => onNavigate(`/owner/customers/${c.id}/edit`)}
+            className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-blue-700 rounded-lg hover:bg-blue-800 cursor-pointer"
+          >
+            <Edit className="w-4 h-4" />
+            Edit Customer
+          </button>
+        </div>
+      </div>
+
+      {waMsg && (
+        <div className="rounded-lg border border-slate-200 bg-white px-4 py-2.5 text-xs text-slate-700">
+          {waMsg}
+        </div>
+      )}
+
+      {/* Top Grid: Contact + Services + Current Ledger */}
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+        <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-3 text-sm">
+          <h3 className="text-xs font-semibold text-slate-500 uppercase tracking-wider">Personal &amp; Contact</h3>
+          <div>
+            <p className="text-xs text-slate-500">Mobile</p>
+            <p className="font-mono font-medium text-slate-900">{c.mobile}</p>
+          </div>
+          {c.alternateMobile && (
+            <div>
+              <p className="text-xs text-slate-500">Alternate Mobile</p>
+              <p className="font-mono text-slate-700">{c.alternateMobile}</p>
+            </div>
+          )}
+          <div>
+            <p className="text-xs text-slate-500">Address</p>
+            <p className="text-slate-800">{c.address}</p>
+          </div>
+          {c.remarks && (
+            <div>
+              <p className="text-xs text-slate-500">Notes</p>
+              <p className="text-slate-700 text-xs">{c.remarks}</p>
+            </div>
+          )}
+          <div className="pt-2 border-t border-slate-100">
+            <p className="text-xs text-slate-500">WhatsApp Opt-In Consent</p>
+            <p className={`text-xs font-semibold ${c.whatsappConsent ? 'text-emerald-700' : 'text-amber-700'}`}>
+              {c.whatsappConsent ? 'Opted In (Active)' : 'Not Opted In (Messages Blocked)'}
+            </p>
+            {c.whatsappConsentAt && (
+              <p className="text-[11px] text-slate-500">
+                Opted in {formatDateTimeIST(c.whatsappConsentAt)} ({c.whatsappConsentSource || 'OWNER_FORM'})
+              </p>
+            )}
+            {c.whatsappConsentRevokedAt && (
+              <p className="text-[11px] text-red-700">
+                Revoked {formatDateTimeIST(c.whatsappConsentRevokedAt)}
+              </p>
+            )}
+          </div>
+        </div>
+
+        <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-3 text-sm">
+          <h3 className="text-xs font-semibold text-slate-500 uppercase tracking-wider">Active Subscriptions</h3>
+          <div className="space-y-3">
+            <div className="flex items-center justify-between border-b border-slate-100 pb-2">
+              <div>
+                <p className="font-medium text-slate-900">Cable TV</p>
+                <p className="text-xs text-slate-500 font-mono">
+                  {c.cableEnabled ? `${c.cableConnectionNo || 'STB Active'}` : 'Not subscribed'}
+                </p>
+              </div>
+              <span className="font-mono font-semibold text-slate-900 tabular-nums">
+                {c.cableEnabled ? formatINR(c.cableChargePaise) : '—'}
+              </span>
+            </div>
+            <div className="flex items-center justify-between">
+              <div>
+                <p className="font-medium text-slate-900">Internet Broadband</p>
+                <p className="text-xs text-slate-500">
+                  {c.internetEnabled ? `${c.internetPlanName || 'Broadband'} ${c.internetSpeed ? `(${c.internetSpeed})` : ''}` : 'Not subscribed'}
+                </p>
+              </div>
+              <span className="font-mono font-semibold text-slate-900 tabular-nums">
+                {c.internetEnabled ? formatINR(c.internetChargePaise) : '—'}
+              </span>
+            </div>
+          </div>
+        </div>
+
+        <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-2 text-sm">
+          <div className="flex items-center justify-between mb-1">
+            <h3 className="text-xs font-semibold text-slate-500 uppercase tracking-wider">
+              {formatMonthLabel(l.accountingMonth)} Ledger
+            </h3>
+            <StatusText status={l.status} />
+          </div>
+          <div className="flex justify-between">
+            <span className="text-slate-500">Opening Balance</span>
+            <span className="font-mono tabular-nums">{formatINR(l.openingBalancePaise)}</span>
+          </div>
+          <div className="flex justify-between">
+            <span className="text-slate-500">Current Monthly Bill</span>
+            <span className="font-mono tabular-nums">{formatINR(l.currentBillPaise)}</span>
+          </div>
+          <div className="flex justify-between font-semibold border-t border-slate-100 pt-2">
+            <span>Total Payable</span>
+            <span className="font-mono tabular-nums">{formatINR(l.totalPayablePaise)}</span>
+          </div>
+          <div className="flex justify-between text-emerald-700">
+            <span>Paid This Month</span>
+            <span className="font-mono tabular-nums">− {formatINR(l.paidAmountPaise)}</span>
+          </div>
+          <div className="flex justify-between font-bold border-t border-slate-100 pt-2 text-base">
+            <span>Remaining Balance</span>
+            <span className={`font-mono tabular-nums ${l.remainingDuePaise > 0 ? 'text-red-700' : 'text-emerald-700'}`}>
+              {formatINR(l.remainingDuePaise)}
+            </span>
+          </div>
+          {l.creditBalancePaise > 0 && (
+            <div className="flex justify-between text-blue-700 text-xs font-semibold">
+              <span>Customer Credit</span>
+              <span className="font-mono tabular-nums">{formatINR(l.creditBalancePaise)}</span>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Payment History & Monthly Invoices */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+          <div className="px-5 py-3.5 border-b border-slate-200">
+            <h3 className="text-sm font-semibold text-slate-900">Payment &amp; Worker Collection History</h3>
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-sm">
+              <thead className="bg-slate-50 border-b border-slate-200 text-xs text-slate-600">
+                <tr>
+                  <th className="px-4 py-2 font-semibold">Receipt</th>
+                  <th className="px-4 py-2 font-semibold">Date</th>
+                  <th className="px-4 py-2 font-semibold">Method</th>
+                  <th className="px-4 py-2 font-semibold text-right">Amount</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {c.payments.length === 0 ? (
+                  <tr>
+                    <td colSpan={4} className="px-4 py-6 text-center text-xs text-slate-500">No payments recorded yet.</td>
+                  </tr>
+                ) : (
+                  c.payments.map((p) => (
+                    <tr key={p.id} className="hover:bg-slate-50">
+                      <td className="px-4 py-2">
+                        <button
+                          type="button"
+                          onClick={() => onNavigate(`/owner/receipt/${p.id}`)}
+                          className="font-mono text-xs text-blue-700 hover:underline cursor-pointer"
+                        >
+                          {p.receiptNumber}
+                        </button>
+                      </td>
+                      <td className="px-4 py-2 font-mono text-xs text-slate-600 tabular-nums">{formatDateTimeIST(p.paymentDate)}</td>
+                      <td className="px-4 py-2 text-xs text-slate-700">{p.method} · {p.collectedBy.fullName}</td>
+                      <td className="px-4 py-2 text-right font-mono font-semibold tabular-nums">{formatINR(p.amountPaise)}</td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+          <div className="px-5 py-3.5 border-b border-slate-200">
+            <h3 className="text-sm font-semibold text-slate-900">Monthly Account Statements</h3>
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-sm">
+              <thead className="bg-slate-50 border-b border-slate-200 text-xs text-slate-600">
+                <tr>
+                  <th className="px-4 py-2 font-semibold">Month</th>
+                  <th className="px-4 py-2 font-semibold text-right">Payable</th>
+                  <th className="px-4 py-2 font-semibold text-right">Paid</th>
+                  <th className="px-4 py-2 font-semibold text-right">Due</th>
+                  <th className="px-4 py-2 font-semibold">Status</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {c.invoices.map((inv) => (
+                  <tr key={inv.id} className="hover:bg-slate-50">
+                    <td className="px-4 py-2 text-xs font-medium text-slate-900">{formatMonthLabel(inv.accountingMonth)}</td>
+                    <td className="px-4 py-2 text-right font-mono text-xs tabular-nums">{formatINR(inv.totalPayablePaise)}</td>
+                    <td className="px-4 py-2 text-right font-mono text-xs text-emerald-700 tabular-nums">{formatINR(inv.paidAmountPaise)}</td>
+                    <td className="px-4 py-2 text-right font-mono text-xs font-semibold text-red-700 tabular-nums">{formatINR(inv.remainingDuePaise)}</td>
+                    <td className="px-4 py-2"><StatusText status={inv.status} /></td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      {/* Audit History */}
+      {auditHistory.length > 0 && (
+        <div className="bg-white border border-slate-200 rounded-xl p-5">
+          <h3 className="text-sm font-semibold text-slate-900 mb-3">Customer Audit History</h3>
+          <div className="divide-y divide-slate-100 text-xs">
+            {auditHistory.map((a) => (
+              <div key={a.id} className="py-2 flex items-center justify-between gap-4">
+                <div>
+                  <span className="font-mono font-semibold text-slate-800">{a.actionType}</span>
+                  {a.reason && <span className="text-slate-600"> · {a.reason}</span>}
+                </div>
+                <span className="text-slate-500 font-mono">
+                  {a.user?.fullName || 'System'} · {formatDateTimeIST(a.createdAt)}
+                </span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      <ConfirmDialog
+        open={statusModal}
+        title={`${newStatus === 'ACTIVE' ? 'Activate' : 'Deactivate'} Customer`}
+        description={`Change ${c.name} (${c.customerCode}) account status from ${c.status} to ${newStatus}?`}
+        confirmLabel="Update Status"
+        onConfirm={handleToggleStatus}
+        onCancel={() => setStatusModal(false)}
+      />
+    </div>
+  );
+};
