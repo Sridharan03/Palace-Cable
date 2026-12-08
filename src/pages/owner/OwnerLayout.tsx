@@ -3,6 +3,7 @@ import {
   AlertCircle,
   Bell,
   CalendarCheck,
+  CalendarDays,
   CheckSquare,
   CreditCard,
   Database,
@@ -59,7 +60,8 @@ export const OWNER_NAV_GROUPS = [
     items: [
       { path: '/owner/closing', label: 'Monthly Closing', Icon: FileCheck },
       { path: '/owner/approvals', label: 'Approval Center', Icon: CheckSquare },
-      { path: '/owner/reports', label: 'Excel Reports', Icon: FileSpreadsheet },
+      { path: '/owner/reports', label: 'Reports (PDF & Excel)', Icon: FileSpreadsheet },
+      { path: '/owner/calendar', label: 'Indian Calendar', Icon: CalendarDays },
       { path: '/owner/receipts', label: 'Receipt Management', Icon: Printer },
     ],
   },

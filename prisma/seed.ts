@@ -113,7 +113,7 @@ export async function runSeed(force = false) {
       receiptPrefix: 'CN-RCP',
       customerIdPrefix: 'CN-',
       autoBackupSchedule: 'DAILY',
-      whatsappBusinessNumber: '+91 89037 58175',
+      whatsappBusinessNumber: '',
     },
   });
 
@@ -309,6 +309,173 @@ export async function runSeed(force = false) {
   return { seeded: true, customersCount: createdCustomers.length, internetPlansCount: internetPlans.length };
 }
 
+/**
+ * Safely restores any missing customers from PDF_CUSTOMER_DATASET if initial seeding
+ * was interrupted mid-loop (before DATASET_IMPORTED audit log was recorded).
+ * Never overwrites or deletes existing customer records, payments, or invoices.
+ */
+export async function repairIncompleteInitialSeed(): Promise<{ restored: number; totalCustomers: number }> {
+  const alreadyCompleted = await prisma.auditLog.findFirst({
+    where: { actionType: 'DATASET_IMPORTED', entityId: 'BULK_PDF_SEED' },
+    select: { id: true },
+  });
+  const totalBefore = await prisma.customer.count();
+  if (alreadyCompleted || totalBefore >= PDF_CUSTOMER_DATASET.length) {
+    return { restored: 0, totalCustomers: totalBefore };
+  }
+
+  // Only auto-repair if database clearly contains the partial CN-0001.. seed
+  const firstSeeded = await prisma.customer.findUnique({ where: { customerCode: 'CN-0001' } });
+  if (!firstSeeded) {
+    return { restored: 0, totalCustomers: totalBefore };
+  }
+
+  const [worker, owner, cablePlans, existingCustomers] = await Promise.all([
+    prisma.user.findFirst({ where: { role: { name: 'WORKER' } }, orderBy: { id: 'asc' } }),
+    prisma.user.findFirst({ where: { role: { name: 'OWNER' } }, orderBy: { id: 'asc' } }),
+    prisma.servicePlan.findMany({ where: { serviceType: 'CABLE' } }),
+    prisma.customer.findMany({ select: { id: true, customerCode: true } }),
+  ]);
+
+  const existingCodes = new Set(existingCustomers.map((c) => c.customerCode));
+  const istNow = getISTParts();
+  const currMonth = istNow.yearMonth;
+  const prevMonth = shiftYearMonth(currMonth, -1);
+  const prevMonthDate = new Date(`${prevMonth}-01T09:00:00.000+05:30`);
+  const currMonthDate = new Date(`${currMonth}-01T09:00:00.000+05:30`);
+  const currDueDate = new Date(`${currMonth}-10T23:59:59.000+05:30`);
+
+  const fallbackPlan = cablePlans[0] || (await prisma.servicePlan.create({
+    data: { serviceType: 'CABLE', name: 'Cable Family HD ₹300', monthlyPricePaise: 30000, description: 'Full family entertainment + HD channels', isActive: true },
+  }));
+
+  let restored = 0;
+
+  for (let idx = 0; idx < PDF_CUSTOMER_DATASET.length; idx++) {
+    const seq = idx + 1;
+    const customerCode = `CN-${String(seq).padStart(4, '0')}`;
+    if (existingCodes.has(customerCode)) continue;
+
+    const row = PDF_CUSTOMER_DATASET[idx];
+    const mobile = row.phone ? row.phone : 'Not Provided';
+    const amountRupees = row.amountRupees ?? 0;
+    const cableChargePaise = amountRupees * 100;
+    const cableEnabled = amountRupees > 0;
+
+    let status = 'ACTIVE';
+    if (row.isDA) status = 'DISCONNECTED';
+    else if (row.amountRupees === null) status = 'INACTIVE';
+
+    const matchedPlan =
+      cablePlans.find((p) => p.monthlyPricePaise === cableChargePaise) || fallbackPlan;
+    const regDate = new Date(prevMonthDate.getTime() - ((seq % 60) + 5) * 86400000);
+
+    const cust = await prisma.customer.create({
+      data: {
+        customerCode,
+        name: row.name,
+        mobile,
+        alternateMobile: null,
+        address: `${row.area} Zone${row.boxNo ? ` · Box ${row.boxNo}` : ''}`,
+        area: row.area,
+        registrationDate: regDate,
+        status,
+        remarks: row.remarks,
+        cableEnabled,
+        cableChargePaise,
+        cableConnectionNo: row.boxNo,
+        setTopBoxNo: row.boxNo,
+        internetEnabled: false,
+        internetChargePaise: 0,
+        internetUsername: null,
+        internetPlanName: null,
+        internetSpeed: null,
+        installationDate: regDate,
+        renewalDate: null,
+        openingBalancePaise: 0,
+        whatsappConsent: false,
+        assignedWorkerId: worker?.id ?? null,
+      },
+    });
+
+    if (cableEnabled) {
+      await prisma.customerSubscription.create({
+        data: {
+          customerId: cust.id,
+          servicePlanId: matchedPlan.id,
+          serviceType: 'CABLE',
+          customPricePaise: cableChargePaise,
+          startDate: regDate,
+          status: status === 'ACTIVE' ? 'ACTIVE' : 'INACTIVE',
+        },
+      });
+    }
+
+    const isActive = status === 'ACTIVE';
+    const cable = isActive ? cableChargePaise : 0;
+    const invoiceNumber = `INV-${currMonth.replace('-', '')}-${String(seq).padStart(4, '0')}`;
+    const existingInv = await prisma.invoice.findFirst({
+      where: { OR: [{ customerId: cust.id, accountingMonth: currMonth }, { invoiceNumber }] },
+    });
+    if (!existingInv) {
+      await prisma.invoice.create({
+        data: {
+          invoiceNumber,
+          customerId: cust.id,
+          accountingMonth: currMonth,
+          billingDate: currMonthDate,
+          dueDate: currDueDate,
+          openingBalancePaise: 0,
+          cableChargePaise: cable,
+          internetChargePaise: 0,
+          adjustmentPaise: 0,
+          currentBillPaise: cable,
+          totalPayablePaise: cable,
+          paidAmountPaise: 0,
+          creditAppliedPaise: 0,
+          remainingDuePaise: cable,
+          status: cable === 0 ? 'PAID' : 'UNPAID',
+          isFinalized: false,
+          lines: {
+            create: [
+              ...(cable > 0 ? [{ serviceType: 'CABLE', description: 'Monthly Cable TV Subscription', amountPaise: cable }] : []),
+            ],
+          },
+        },
+      });
+    }
+
+    restored++;
+  }
+
+  const totalAfter = await prisma.customer.count();
+  await prisma.auditLog.create({
+    data: {
+      eventId: `AUD-${crypto.randomBytes(4).toString('hex').toUpperCase()}`,
+      userId: owner?.id ?? null,
+      userRole: 'SYSTEM',
+      actionType: 'DATASET_IMPORTED',
+      entityType: 'Customer',
+      entityId: 'BULK_PDF_SEED',
+      newDataJson: JSON.stringify({
+        totalRows: totalAfter,
+        restoredRows: restored,
+        repairedPartialSeed: true,
+      }),
+      reason: `Restored ${restored} missing customer records from interrupted initial dataset (${totalAfter} total subscribers)`,
+    },
+  });
+
+  // Update open billing period invoice count if present
+  const invoiceCount = await prisma.invoice.count({ where: { accountingMonth: currMonth } });
+  await prisma.billingPeriod.updateMany({
+    where: { billingPeriod: currMonth, status: 'OPEN' },
+    data: { totalInvoicesCreated: invoiceCount },
+  });
+
+  return { restored, totalCustomers: totalAfter };
+}
+
 const isMain = process.argv[1]?.endsWith('seed.ts');
 if (isMain) {
   const force = process.argv.includes('--force');
@@ -322,3 +489,4 @@ if (isMain) {
       process.exit(1);
     });
 }
+

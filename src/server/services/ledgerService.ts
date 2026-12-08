@@ -2,7 +2,7 @@ import crypto from 'crypto';
 import type { Prisma } from '@prisma/client';
 import { getPrisma } from '../db.ts';
 import { createNotification, writeAuditLog } from '../audit.ts';
-import { formatMonthLabel, getISTParts, shiftYearMonth } from '../../shared/date.ts';
+import { addISTCalendarDays, formatMonthLabel, getISTParts, shiftYearMonth } from '../../shared/date.ts';
 
 type Tx = Prisma.TransactionClient;
 
@@ -158,7 +158,14 @@ export async function ensureMonthlyInvoiceForCustomer(
 export async function generateMonthlyInvoicesForAllActive(accountingMonth: string) {
   const prisma = getPrisma();
   const customers = await prisma.customer.findMany({
-    where: { isDeleted: false, OR: [{ status: 'ACTIVE' }, { openingBalancePaise: { gt: 0 } }] },
+    where: {
+      isDeleted: false,
+      OR: [
+        { status: 'ACTIVE' },
+        { openingBalancePaise: { gt: 0 } },
+        { invoices: { some: { accountingMonth: { lt: accountingMonth }, remainingDuePaise: { gt: 0 } } } },
+      ],
+    },
     select: { id: true },
   });
 
@@ -221,12 +228,16 @@ export async function recordPaymentTx(input: RecordPaymentInput) {
       throw new Error('Customer not found');
     }
 
-    // Check if accountingMonth is already finalized
-    const finalizedClosing = await tx.monthlyClosing.findUnique({
-      where: { accountingMonth },
-    });
+    // Check if accountingMonth is closed or finalized
+    const [finalizedClosing, billingPeriod] = await Promise.all([
+      tx.monthlyClosing.findUnique({ where: { accountingMonth } }),
+      tx.billingPeriod.findUnique({ where: { billingPeriod: accountingMonth } }),
+    ]);
     if (finalizedClosing && (finalizedClosing.status === 'FINALIZED' || finalizedClosing.status === 'APPROVED')) {
       throw new Error(`Accounting month ${formatMonthLabel(accountingMonth)} is ${finalizedClosing.status.toLowerCase()}. Reopen month before recording payments for that period.`);
+    }
+    if (billingPeriod && billingPeriod.status === 'CLOSED') {
+      throw new Error(`Accounting month ${formatMonthLabel(accountingMonth)} is closed after month-end cutoff. Reopen month to record entries in that period.`);
     }
 
     // Ensure invoice exists for current accounting month
@@ -275,6 +286,25 @@ export async function recordPaymentTx(input: RecordPaymentInput) {
         status: 'CONFIRMED',
       },
     });
+
+    // Rolling 30-day payment cycle: update customer cycle only when this confirmed payment
+    // is on or after the customer's existing lastPaymentDate (backdated older entries do not overwrite)
+    const existingLastIst = customer.lastPaymentDate ? getISTParts(customer.lastPaymentDate).isoDate : null;
+    const incomingIst = istParts.isoDate;
+    const shouldUpdateRollingCycle =
+      !customer.lastPaymentDate ||
+      incomingIst > existingLastIst! ||
+      (incomingIst === existingLastIst && paymentDate.getTime() >= customer.lastPaymentDate.getTime());
+
+    if (shouldUpdateRollingCycle) {
+      await tx.customer.update({
+        where: { id: customer.id },
+        data: {
+          lastPaymentDate: paymentDate,
+          nextPaymentDueDate: addISTCalendarDays(paymentDate, 30),
+        },
+      });
+    }
 
     // Allocate payment FIFO across unpaid invoices
     const openInvoices = await tx.invoice.findMany({
@@ -390,9 +420,15 @@ export async function applyAccountAdjustmentTx(params: {
 }) {
   const prisma = getPrisma();
   return prisma.$transaction(async (tx) => {
-    const closing = await tx.monthlyClosing.findUnique({ where: { accountingMonth: params.accountingMonth } });
+    const [closing, billingPeriod] = await Promise.all([
+      tx.monthlyClosing.findUnique({ where: { accountingMonth: params.accountingMonth } }),
+      tx.billingPeriod.findUnique({ where: { billingPeriod: params.accountingMonth } }),
+    ]);
     if (closing && (closing.status === 'FINALIZED' || closing.status === 'APPROVED')) {
       throw new Error('Cannot apply adjustment to an approved or finalized month without reopening.');
+    }
+    if (billingPeriod && billingPeriod.status === 'CLOSED') {
+      throw new Error('Cannot apply adjustment to a closed month without reopening.');
     }
 
     const inv = await ensureMonthlyInvoiceForCustomer(tx, params.customerId, params.accountingMonth);

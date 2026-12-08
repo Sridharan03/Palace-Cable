@@ -2,9 +2,11 @@ import React, { useEffect, useState } from 'react';
 import {
   AlertTriangle,
   BellRing,
+  CalendarClock,
   Check,
   CheckCircle2,
   Copy,
+  ExternalLink,
   MessageSquare,
   RefreshCw,
   Send,
@@ -12,18 +14,20 @@ import {
   Ticket,
 } from 'lucide-react';
 import { apiFetch } from '../../lib/api.ts';
-import { formatDateTimeIST, getISTParts } from '../../shared/date.ts';
+import { formatDateDDMMYYYY, formatDateTimeIST, formatINR, getISTParts } from '../../shared/date.ts';
 import { StatusText } from '../../components/ui/StatusText.tsx';
 
 interface WhatsAppConfigResponse {
   env: {
     hasAccessToken: boolean;
     hasPhoneNumberId: boolean;
+    isPhoneNumberIdNumeric?: boolean;
     hasVerifyToken: boolean;
     hasAppSecret: boolean;
     isSendConfigured: boolean;
     isWebhookConfigured: boolean;
     apiVersion: string;
+    isApiVersionValid?: boolean;
     schedulerEnabled?: boolean;
     schedulerHourIST?: number;
   };
@@ -51,6 +55,28 @@ interface WhatsAppConfigResponse {
   };
 }
 
+interface WhatsAppConnectionTestResult {
+  ok: boolean;
+  checkedAt: string;
+  apiVersion: string;
+  savedBusinessNumber: string;
+  numberMatchesSaved: boolean | null;
+  meta?: {
+    phoneNumberId: string;
+    displayPhoneNumber: string | null;
+    verifiedName: string | null;
+    qualityRating: string | null;
+    codeVerificationStatus: string | null;
+    nameStatus: string | null;
+  };
+  errorCode?: string;
+  metaErrorCode?: number | null;
+  metaErrorSubcode?: number | null;
+  title?: string;
+  explanation?: string;
+  rawMetaMessage?: string;
+}
+
 interface WhatsAppMessageRow {
   id: number;
   direction: string;
@@ -75,6 +101,32 @@ interface SimpleCustomerOption {
   name: string;
   mobile: string;
   whatsappConsent: boolean;
+}
+
+interface RollingDueCustomerItem {
+  id: number;
+  customerCode: string;
+  name: string;
+  mobile: string;
+  normalizedPhone: string | null;
+  area: string;
+  lastPaymentDate: string | null;
+  nextPaymentDueDate: string;
+  lastPaymentFormatted: string;
+  nextPaymentDueFormatted: string;
+  monthlyChargePaise: number;
+  remainingDuePaise: number;
+  messageText: string;
+  clickToChatUrl: string | null;
+}
+
+interface RollingDueRemindersResponse {
+  todayIstDate: string;
+  threeDaysIstDate: string;
+  dueToday: RollingDueCustomerItem[];
+  dueIn3Days: RollingDueCustomerItem[];
+  activeCustomersWithRollingCycle: number;
+  optedInWithRollingCycle: number;
 }
 
 interface SupportTicketRow {
@@ -108,7 +160,7 @@ export const WhatsAppPage: React.FC = () => {
 
   // Settings form state
   const [whatsappEnabled, setWhatsappEnabled] = useState(false);
-  const [whatsappBusinessNumber, setWhatsappBusinessNumber] = useState('+91 89037 58175');
+  const [whatsappBusinessNumber, setWhatsappBusinessNumber] = useState('');
   const [whatsappAutoReceipt, setWhatsappAutoReceipt] = useState(true);
   const [whatsappAutoBillReminder, setWhatsappAutoBillReminder] = useState(false);
   const [whatsappAutoWelcome, setWhatsappAutoWelcome] = useState(false);
@@ -116,6 +168,8 @@ export const WhatsAppPage: React.FC = () => {
   const [whatsappDefaultLanguage, setWhatsappDefaultLanguage] = useState('en');
   const [whatsappAutoReplyText, setWhatsappAutoReplyText] = useState('');
   const [savingSettings, setSavingSettings] = useState(false);
+  const [testingConnection, setTestingConnection] = useState(false);
+  const [connectionTestResult, setConnectionTestResult] = useState<WhatsAppConnectionTestResult | null>(null);
 
   // Broadcast / Send state
   const [billMonth, setBillMonth] = useState(getISTParts().yearMonth);
@@ -129,6 +183,7 @@ export const WhatsAppPage: React.FC = () => {
   const [manualPhone, setManualPhone] = useState('');
   const [manualTemplate, setManualTemplate] = useState('payment_reminder');
   const [manualParams, setManualParams] = useState('Customer Name,Current Month,300,10/12/2026');
+  const [rollingDue, setRollingDue] = useState<RollingDueRemindersResponse | null>(null);
   const [busyAction, setBusyAction] = useState(false);
 
   // Ticket filters & reply state
@@ -146,7 +201,7 @@ export const WhatsAppPage: React.FC = () => {
     setLoading(true);
     setError('');
     try {
-      const [cfgRes, areasRes, msgsRes, tktRes, custRes] = await Promise.all([
+      const [cfgRes, areasRes, msgsRes, tktRes, custRes, rollingRes] = await Promise.all([
         apiFetch<WhatsAppConfigResponse>('/api/whatsapp/config'),
         apiFetch<{ areas: string[] }>('/api/customers/areas'),
         apiFetch<{ messages: WhatsAppMessageRow[]; counts: Array<{ status: string; _count: { id: number } }> }>(
@@ -154,10 +209,11 @@ export const WhatsAppPage: React.FC = () => {
         ),
         apiFetch<{ tickets: SupportTicketRow[] }>(`/api/whatsapp/tickets?status=${ticketFilter}`),
         apiFetch<{ customers: SimpleCustomerOption[] }>('/api/customers?status=ACTIVE&pageSize=250'),
+        apiFetch<RollingDueRemindersResponse>('/api/whatsapp/rolling-due-reminders'),
       ]);
       setConfig(cfgRes);
       setWhatsappEnabled(cfgRes.settings.whatsappEnabled);
-      setWhatsappBusinessNumber(cfgRes.settings.whatsappBusinessNumber || '+91 89037 58175');
+      setWhatsappBusinessNumber(cfgRes.settings.whatsappBusinessNumber || '');
       setWhatsappAutoReceipt(cfgRes.settings.whatsappAutoReceipt);
       setWhatsappAutoBillReminder(cfgRes.settings.whatsappAutoBillReminder);
       setWhatsappAutoWelcome(cfgRes.settings.whatsappAutoWelcome);
@@ -169,6 +225,7 @@ export const WhatsAppPage: React.FC = () => {
       setCounts(msgsRes.counts);
       setTickets(tktRes.tickets);
       setCustomerOptions(custRes.customers || []);
+      setRollingDue(rollingRes);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load WhatsApp integration data');
     } finally {
@@ -205,6 +262,21 @@ export const WhatsAppPage: React.FC = () => {
       setError(err instanceof Error ? err.message : 'Failed to save settings');
     } finally {
       setSavingSettings(false);
+    }
+  };
+
+  const handleTestConnection = async () => {
+    setTestingConnection(true);
+    setError('');
+    try {
+      const res = await apiFetch<WhatsAppConnectionTestResult>('/api/whatsapp/test-connection', {
+        method: 'POST',
+      });
+      setConnectionTestResult(res);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to test WhatsApp connection');
+    } finally {
+      setTestingConnection(false);
     }
   };
 
@@ -380,7 +452,11 @@ export const WhatsAppPage: React.FC = () => {
         <div>
           <h1 className="text-xl font-bold text-slate-900">WhatsApp Cloud &amp; Customer Support</h1>
           <p className="text-xs text-slate-500 mt-0.5">
-            Business WhatsApp: <span className="font-mono font-semibold text-slate-800">{whatsappBusinessNumber}</span> · Meta WhatsApp Business connection, receipts, reminders, outage alerts &amp; complaints
+            Business Sender Number (FROM):{' '}
+            <span className="font-mono font-semibold text-slate-800">
+              {whatsappBusinessNumber || 'Not configured'}
+            </span>{' '}
+            · Meta WhatsApp Business connection, receipts, reminders, outage alerts &amp; complaints
           </p>
         </div>
 
@@ -438,20 +514,147 @@ export const WhatsAppPage: React.FC = () => {
               </p>
             </div>
 
-            <div className="rounded-lg bg-slate-50 border border-slate-200 px-3.5 py-2.5 flex items-center justify-between gap-3">
-              <div>
-                <p className="text-[11px] font-medium text-slate-500">Registered Business WhatsApp Number</p>
-                <p className="text-sm font-mono font-bold text-slate-900">{config.settings.whatsappBusinessNumber}</p>
+            <div className="rounded-lg bg-slate-50 border border-slate-200 px-3.5 py-2.5 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <p className="text-[11px] font-medium text-slate-500">Business WhatsApp Sender Number (Sent FROM)</p>
+                  <p className="text-sm font-mono font-bold text-slate-900">
+                    {config.settings.whatsappBusinessNumber || 'Not configured'}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleTestConnection}
+                  disabled={testingConnection}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg disabled:opacity-60 cursor-pointer"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${testingConnection ? 'animate-spin' : ''}`} />
+                  {testingConnection ? 'Checking Meta...' : 'Test WhatsApp Number Connection'}
+                </button>
               </div>
-              <span className="text-[11px] text-slate-500 text-right">
-                Link Meta&apos;s numeric <code>WHATSAPP_PHONE_NUMBER_ID</code> for this number
-              </span>
+              <p className="text-[11px] text-slate-500">
+                Runs a read-only Meta Graph API check of <code>WHATSAPP_ACCESS_TOKEN</code> and{' '}
+                <code>WHATSAPP_PHONE_NUMBER_ID</code>. It never registers or migrates your phone number.
+              </p>
             </div>
 
+            {connectionTestResult && (
+              <div
+                className={`rounded-lg border p-3.5 space-y-2 text-xs ${
+                  connectionTestResult.ok
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-950'
+                    : 'bg-red-50 border-red-200 text-red-950'
+                }`}
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="flex items-center gap-2 font-semibold">
+                    {connectionTestResult.ok ? (
+                      <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" />
+                    ) : (
+                      <AlertTriangle className="w-4 h-4 text-red-700 shrink-0" />
+                    )}
+                    <span>
+                      {connectionTestResult.ok
+                        ? 'Meta WhatsApp Connection Verified'
+                        : connectionTestResult.title || 'WhatsApp Connection Check Failed'}
+                    </span>
+                  </div>
+                  <span className="text-[10px] font-mono opacity-75">
+                    API {connectionTestResult.apiVersion}
+                  </span>
+                </div>
+
+                {connectionTestResult.ok && connectionTestResult.meta ? (
+                  <div className="space-y-1.5 text-[11px]">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 bg-white/70 border border-emerald-200 rounded-md p-2.5">
+                      <div>
+                        <span className="text-slate-500">Meta Display Number: </span>
+                        <span className="font-mono font-bold text-slate-900">
+                          {connectionTestResult.meta.displayPhoneNumber || '—'}
+                        </span>
+                      </div>
+                      <div>
+                        <span className="text-slate-500">Verified Name: </span>
+                        <span className="font-semibold text-slate-900">
+                          {connectionTestResult.meta.verifiedName || '—'}
+                        </span>
+                      </div>
+                      <div>
+                        <span className="text-slate-500">Phone Number ID: </span>
+                        <span className="font-mono text-slate-800">{connectionTestResult.meta.phoneNumberId}</span>
+                      </div>
+                      <div>
+                        <span className="text-slate-500">Quality / Verification: </span>
+                        <span className="font-mono text-slate-800">
+                          {connectionTestResult.meta.qualityRating || '—'} ·{' '}
+                          {connectionTestResult.meta.codeVerificationStatus || '—'}
+                        </span>
+                      </div>
+                    </div>
+                    {!connectionTestResult.savedBusinessNumber && connectionTestResult.meta.displayPhoneNumber && (
+                      <p className="text-amber-900 bg-amber-50 border border-amber-200 rounded px-2.5 py-1.5">
+                        Enter <code className="font-mono">{connectionTestResult.meta.displayPhoneNumber}</code> in{' '}
+                        <strong>Business WhatsApp Sender Number (FROM)</strong> on the right and click{' '}
+                        <strong>Save WhatsApp Settings</strong>.
+                      </p>
+                    )}
+                    {connectionTestResult.numberMatchesSaved === false && (
+                      <p className="text-amber-900 bg-amber-50 border border-amber-200 rounded px-2.5 py-1.5">
+                        Note: Meta returned{' '}
+                        <code className="font-mono">{connectionTestResult.meta.displayPhoneNumber}</code>, which differs
+                        from your saved sender number (
+                        <code className="font-mono">{connectionTestResult.savedBusinessNumber}</code>). Verify both refer
+                        to the same business sender line.
+                      </p>
+                    )}
+                    {connectionTestResult.numberMatchesSaved === true && (
+                      <p className="text-emerald-800 font-medium">
+                        Verified number matches your saved Business WhatsApp Sender Number.
+                      </p>
+                    )}
+                  </div>
+                ) : (
+                  <div className="space-y-1.5 text-[11px]">
+                    <p>{connectionTestResult.explanation}</p>
+                    {(connectionTestResult.metaErrorCode || connectionTestResult.rawMetaMessage) && (
+                      <p className="font-mono bg-white/70 border border-red-200 rounded px-2 py-1 text-red-900 break-words">
+                        {connectionTestResult.metaErrorCode ? `Meta Code ${connectionTestResult.metaErrorCode}` : ''}
+                        {connectionTestResult.metaErrorSubcode ? ` (Subcode ${connectionTestResult.metaErrorSubcode})` : ''}
+                        {connectionTestResult.metaErrorCode && connectionTestResult.rawMetaMessage ? ': ' : ''}
+                        {connectionTestResult.rawMetaMessage}
+                      </p>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
             <div className="space-y-2.5 text-xs">
+              <div className="flex items-center justify-between py-2 border-b border-slate-100">
+                <span className="font-mono text-slate-800">WHATSAPP_ACCESS_TOKEN</span>
+                <span className={`font-semibold ${config.env.hasAccessToken ? 'text-emerald-700' : 'text-amber-700'}`}>
+                  {config.env.hasAccessToken ? 'Configured' : 'Missing in Server Env'}
+                </span>
+              </div>
+              <div className="flex items-center justify-between py-2 border-b border-slate-100">
+                <span className="font-mono text-slate-800">WHATSAPP_PHONE_NUMBER_ID</span>
+                <span
+                  className={`font-semibold ${
+                    !config.env.hasPhoneNumberId
+                      ? 'text-amber-700'
+                      : config.env.isPhoneNumberIdNumeric === false
+                      ? 'text-red-700'
+                      : 'text-emerald-700'
+                  }`}
+                >
+                  {!config.env.hasPhoneNumberId
+                    ? 'Missing in Server Env'
+                    : config.env.isPhoneNumberIdNumeric === false
+                    ? 'Invalid (Must be numeric Meta ID)'
+                    : 'Configured'}
+                </span>
+              </div>
               {[
-                { label: 'WHATSAPP_ACCESS_TOKEN', ok: config.env.hasAccessToken },
-                { label: 'WHATSAPP_PHONE_NUMBER_ID', ok: config.env.hasPhoneNumberId },
                 { label: 'WHATSAPP_VERIFY_TOKEN', ok: config.env.hasVerifyToken },
                 { label: 'WHATSAPP_APP_SECRET', ok: config.env.hasAppSecret },
               ].map((item) => (
@@ -497,17 +700,33 @@ export const WhatsAppPage: React.FC = () => {
               </div>
             )}
 
+            <div className="rounded-lg bg-amber-50 border border-amber-200 p-3.5 space-y-1.5 text-[11px] text-amber-950">
+              <p className="font-semibold">Three Distinct Numbers — Sender vs Meta ID vs Recipient:</p>
+              <p>
+                <strong>1. Meta Phone Number ID</strong> (<code>WHATSAPP_PHONE_NUMBER_ID</code> in <code>.env</code>): Meta&apos;s numeric API ID from WhatsApp → API Setup (never enter a mobile phone number here).
+              </p>
+              <p>
+                <strong>2. Business Sender Number (FROM)</strong> (setting on the right): Your real business mobile number that sends messages. Leave blank until ready; no demo number is prefilled.
+              </p>
+              <p>
+                <strong>3. Customer / Test Recipient (TO)</strong> (customer profile or manual Send Template form): The customer mobile number receiving messages.
+              </p>
+              <p>
+                <strong>Coexistence note:</strong> If keeping your existing number in the WhatsApp Business mobile app, verify Meta&apos;s Coexistence eligibility first — never deregister or migrate a live number experimentally.
+              </p>
+            </div>
+
             <div className="rounded-lg bg-blue-50 border border-blue-200 p-3.5 space-y-1.5 text-[11px] text-blue-950">
-              <p className="font-semibold">Meta Template &amp; PDF Invoice Requirements:</p>
+              <p className="font-semibold">Meta Template, Consent &amp; PDF Invoice Setup:</p>
               <p>
                 1. Approve <code>monthly_bill</code> in WhatsApp Manager with a <strong>DOCUMENT header</strong> and 4 body parameters in exact order:{' '}
                 <code>[Customer Name, Billing Month, Balance Due (INR), Due Date]</code>.
               </p>
               <p>
-                2. Day 1 of each month generates missing bills &amp; sends PDF invoices; the last 5 calendar days send daily <code>payment_reminder</code> alerts; payment receipts send automatically on payment.
+                2. Save your real sender number, click <strong>Test WhatsApp Number Connection</strong>, then test with a single internal opted-in recipient before enabling bulk schedules.
               </p>
               <p>
-                3. Consent defaults to <strong>OFF</strong> — only customers with explicit opt-in recorded in their profile receive automated messages.
+                3. Day 1 of each month generates missing bills &amp; sends PDF invoices; the last 5 calendar days send daily <code>payment_reminder</code> alerts; consent defaults to <strong>OFF</strong>.
               </p>
             </div>
 
@@ -590,14 +809,19 @@ export const WhatsAppPage: React.FC = () => {
 
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">Business WhatsApp Number</label>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Business WhatsApp Sender Number (FROM)
+                </label>
                 <input
                   type="text"
-                  required
+                  placeholder="e.g. +91 98XXXXXXXX"
                   value={whatsappBusinessNumber}
                   onChange={(e) => setWhatsappBusinessNumber(e.target.value)}
                   className="w-full px-3 py-2 text-xs font-mono border border-slate-300 rounded-lg"
                 />
+                <p className="text-[10px] text-slate-500 mt-1">
+                  Number messages send FROM (separate from Meta&apos;s numeric ID).
+                </p>
               </div>
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">Template Language</label>
@@ -635,7 +859,119 @@ export const WhatsAppPage: React.FC = () => {
       )}
 
       {tab === 'broadcasts' && (
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <div className="space-y-6">
+          {/* Rolling 30-Day Cycle Click-to-Chat Lists */}
+          <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <div className="flex items-center gap-2">
+                  <CalendarClock className="w-4 h-4 text-blue-700" />
+                  <h2 className="text-sm font-semibold text-slate-900">
+                    Rolling 30-Day Cycle Reminders (WhatsApp Click-to-Chat)
+                  </h2>
+                </div>
+                <p className="text-xs text-slate-500 mt-1">
+                  Shows active customers with explicit WhatsApp opt-in whose 30-day due date falls{' '}
+                  <strong>today</strong> or <strong>in 3 days</strong>. Clicking a customer&apos;s link opens WhatsApp
+                  with a pre-filled reminder for you to review and press <strong>Send</strong> manually — no background
+                  messages are sent.
+                </p>
+              </div>
+              <div className="text-right text-[11px] text-slate-500">
+                <div>
+                  Customers on rolling cycle: <span className="font-mono font-semibold text-slate-800">{rollingDue?.activeCustomersWithRollingCycle ?? 0}</span> active ({rollingDue?.optedInWithRollingCycle ?? 0} opted in)
+                </div>
+                {rollingDue && (
+                  <div className="font-mono">
+                    Today (IST): {formatDateDDMMYYYY(`${rollingDue.todayIstDate}T12:00:00+05:30`)} · +3 Days:{' '}
+                    {formatDateDDMMYYYY(`${rollingDue.threeDaysIstDate}T12:00:00+05:30`)}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              {[
+                {
+                  key: 'due-today',
+                  title: 'Due today',
+                  emptyText: 'No opted-in active customers have a rolling 30-day due date today.',
+                  rows: rollingDue?.dueToday ?? [],
+                  accentClass: 'border-red-200 bg-red-50/40',
+                  countClass: 'text-red-700',
+                },
+                {
+                  key: 'due-3-days',
+                  title: 'Due in 3 days',
+                  emptyText: 'No opted-in active customers have a rolling 30-day due date in 3 days.',
+                  rows: rollingDue?.dueIn3Days ?? [],
+                  accentClass: 'border-amber-200 bg-amber-50/40',
+                  countClass: 'text-amber-800',
+                },
+              ].map((section) => (
+                <div key={section.key} className={`rounded-xl border ${section.accentClass} p-4 space-y-3`}>
+                  <div className="flex items-center justify-between">
+                    <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-800">{section.title}</h3>
+                    <span className={`font-mono text-xs font-bold ${section.countClass}`}>
+                      {section.rows.length} customer{section.rows.length === 1 ? '' : 's'}
+                    </span>
+                  </div>
+
+                  {section.rows.length === 0 ? (
+                    <p className="text-xs text-slate-500 py-3">{section.emptyText}</p>
+                  ) : (
+                    <div className="space-y-2 max-h-80 overflow-y-auto pr-1">
+                      {section.rows.map((item) => (
+                        <div
+                          key={item.id}
+                          className="bg-white border border-slate-200 rounded-lg p-3 flex flex-wrap items-center justify-between gap-3"
+                        >
+                          <div className="min-w-0 space-y-0.5">
+                            <div className="flex items-center gap-2">
+                              <span className="text-xs font-semibold text-slate-900 truncate">{item.name}</span>
+                              <span className="font-mono text-[11px] text-slate-500">{item.customerCode}</span>
+                            </div>
+                            <p className="text-[11px] text-slate-500 font-mono">
+                              {item.mobile} · {item.area}
+                            </p>
+                            <p className="text-[11px] text-slate-600">
+                              Last paid: <span className="font-mono">{item.lastPaymentFormatted}</span> · Due:{' '}
+                              <span className="font-mono font-semibold text-slate-900">{item.nextPaymentDueFormatted}</span>
+                              {item.remainingDuePaise > 0 && (
+                                <>
+                                  {' '}· Balance:{' '}
+                                  <span className="font-mono font-semibold text-red-700">
+                                    {formatINR(item.remainingDuePaise)}
+                                  </span>
+                                </>
+                              )}
+                            </p>
+                          </div>
+
+                          {item.clickToChatUrl ? (
+                            <a
+                              href={item.clickToChatUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              title={item.messageText}
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-emerald-800 bg-emerald-50 border border-emerald-300 rounded-lg hover:bg-emerald-100 shrink-0"
+                            >
+                              <ExternalLink className="w-3.5 h-3.5" />
+                              WhatsApp Click-to-Chat
+                            </a>
+                          ) : (
+                            <span className="text-[11px] font-medium text-amber-700">Invalid mobile number</span>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
           {/* Bill & Renewal Reminders */}
           <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-5">
             <div>
@@ -805,12 +1141,17 @@ export const WhatsAppPage: React.FC = () => {
             </form>
 
             <form onSubmit={handleManualTemplate} className="bg-white border border-slate-200 rounded-xl p-6 space-y-3">
-              <h2 className="text-sm font-semibold text-slate-900">Test / Send Single Approved Template</h2>
+              <div>
+                <h2 className="text-sm font-semibold text-slate-900">Test / Send Single Approved Template</h2>
+                <p className="text-[11px] text-slate-500 mt-0.5">
+                  Enter the <strong>recipient</strong> customer or test phone number (sent TO), not your Business Sender Number.
+                </p>
+              </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <input
                   type="text"
                   required
-                  placeholder="Phone (e.g. 9940005550)"
+                  placeholder="Recipient mobile (e.g. 98XXXXXXXX)"
                   value={manualPhone}
                   onChange={(e) => setManualPhone(e.target.value)}
                   className="px-3 py-2 text-xs font-mono border border-slate-300 rounded-lg"
@@ -843,6 +1184,7 @@ export const WhatsAppPage: React.FC = () => {
                 Send Approved Template
               </button>
             </form>
+          </div>
           </div>
         </div>
       )}

@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
-import { ArrowLeft, IndianRupee, MapPin, Phone, Search } from 'lucide-react';
+import { ArrowLeft, CalendarClock, ExternalLink, IndianRupee, MapPin, Phone, Search } from 'lucide-react';
 import { apiFetch } from '../../lib/api.ts';
-import { formatDateTimeIST, formatINR, getISTParts } from '../../shared/date.ts';
+import { formatDateDDMMYYYY, formatDateTimeIST, formatINR, getISTParts } from '../../shared/date.ts';
 import { StatusText } from '../../components/ui/StatusText.tsx';
 
 interface WorkerCustomer {
@@ -16,6 +16,14 @@ interface WorkerCustomer {
   monthlyBillPaise: number;
   remainingDuePaise: number;
   invoiceStatus: string;
+  lastPaymentDate?: string | null;
+  nextPaymentDueDate?: string | null;
+  previousPayment?: {
+    paymentDate: string;
+    amountPaise: number;
+    method: string;
+    receiptNumber: string;
+  } | null;
 }
 
 export const WorkerCustomerSearch: React.FC<{ onNavigate: (path: string) => void }> = ({ onNavigate }) => {
@@ -86,6 +94,24 @@ export const WorkerCustomerSearch: React.FC<{ onNavigate: (path: string) => void
                     {formatINR(c.remainingDuePaise)}
                   </span>
                 </p>
+                <p className="text-[11px] text-slate-600 mt-0.5">
+                  Previous Payment:{' '}
+                  <span className="font-mono font-medium">
+                    {c.previousPayment
+                      ? `${formatDateDDMMYYYY(c.previousPayment.paymentDate)} (${formatINR(c.previousPayment.amountPaise)} · ${c.previousPayment.method})`
+                      : c.lastPaymentDate
+                      ? formatDateDDMMYYYY(c.lastPaymentDate)
+                      : 'No payments yet'}
+                  </span>
+                  {c.nextPaymentDueDate && (
+                    <>
+                      {' '}· Next 30d Due:{' '}
+                      <span className="font-mono font-semibold text-slate-900">
+                        {formatDateDDMMYYYY(c.nextPaymentDueDate)}
+                      </span>
+                    </>
+                  )}
+                </p>
               </div>
 
               <button
@@ -121,7 +147,10 @@ export const WorkerCustomerDetail: React.FC<{
       internetEnabled: boolean;
       internetChargePaise: number;
       internetPlanName: string | null;
-      payments: Array<{ id: number; receiptNumber: string; amountPaise: number; method: string; paymentDate: string }>;
+      whatsappConsent?: boolean;
+      lastPaymentDate?: string | null;
+      nextPaymentDueDate?: string | null;
+      payments: Array<{ id: number; receiptNumber: string; amountPaise: number; method: string; paymentDate: string; status: string }>;
     };
     currentLedger: {
       openingBalancePaise: number;
@@ -204,6 +233,58 @@ export const WorkerCustomerDetail: React.FC<{
         </button>
       </div>
 
+      {/* Previous Payment & Rolling 30-Day Cycle Card */}
+      {(() => {
+        const latestValidPayment = c.payments.find((p) => p.status === 'CONFIRMED' || p.status === 'FLAGGED') || c.payments[0];
+        const digits = c.mobile.replace(/\D/g, '');
+        const waPhone = digits.length === 10 || digits.length === 9 ? `91${digits}` : digits.length >= 11 ? digits : '';
+        const waDueText = c.nextPaymentDueDate ? formatDateDDMMYYYY(c.nextPaymentDueDate) : null;
+        const waAmount = Math.round(Math.max(0, l.remainingDuePaise) / 100);
+        const waMsg = `Hello ${c.name} (${c.customerCode}), payment reminder from CableNet.${waDueText ? ` Your 30-day due date is ${waDueText}.` : ''}${waAmount > 0 ? ` Current payable amount: ₹${waAmount}.` : ''} Thank you!`;
+        const waHref = c.whatsappConsent && waPhone ? `https://wa.me/${waPhone}?text=${encodeURIComponent(waMsg)}` : null;
+
+        return (
+          <div className="bg-white border border-slate-200 rounded-2xl p-5 space-y-2.5 text-sm">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <CalendarClock className="w-4 h-4 text-blue-700" />
+                <h2 className="text-sm font-semibold text-slate-900">Previous Payment &amp; 30-Day Due Cycle</h2>
+              </div>
+              {waHref && (
+                <a
+                  href={waHref}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-emerald-800 bg-emerald-50 border border-emerald-300 rounded-lg hover:bg-emerald-100"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  WhatsApp Reminder
+                </a>
+              )}
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs bg-slate-50 rounded-xl p-3">
+              <div>
+                <p className="text-slate-500">Previous Payment</p>
+                {latestValidPayment ? (
+                  <p className="font-mono font-semibold text-slate-900 mt-0.5">
+                    {formatDateDDMMYYYY(latestValidPayment.paymentDate)} · {formatINR(latestValidPayment.amountPaise)} ({latestValidPayment.method})
+                  </p>
+                ) : (
+                  <p className="text-slate-500 mt-0.5">No previous payments recorded</p>
+                )}
+              </div>
+              <div>
+                <p className="text-slate-500">Next Rolling 30-Day Due</p>
+                <p className="font-mono font-semibold text-slate-900 mt-0.5">
+                  {c.nextPaymentDueDate ? formatDateDDMMYYYY(c.nextPaymentDueDate) : 'Starts on next payment'}
+                </p>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
       <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden">
         <div className="px-5 py-3 border-b border-slate-200">
           <h2 className="text-sm font-semibold text-slate-900">Recent Payments</h2>
@@ -240,37 +321,175 @@ export const WorkerPendingCollections: React.FC<{ onNavigate: (path: string) => 
     mobile: string;
     area: string;
     remainingDuePaise: number;
+    lastPaymentDate: string;
+    lastPaymentAmountPaise?: number | null;
+    lastPaymentMethod?: string | null;
+    nextPaymentDueDate?: string | null;
+    nextPaymentDueIso?: string | null;
+    dueDate: string;
     status: string;
   }>>([]);
+  const [upcomingDue, setUpcomingDue] = useState<Array<{
+    id: number;
+    customerCode: string;
+    name: string;
+    mobile: string;
+    area: string;
+    lastPaymentFormatted: string;
+    lastPaymentAmountPaise: number | null;
+    nextPaymentDueFormatted: string;
+    dueBucket: 'OVERDUE' | 'DUE_TODAY' | 'DUE_SOON' | 'DUE_IN_3_DAYS';
+    remainingDuePaise: number;
+    messageText: string;
+    clickToChatUrl: string | null;
+  }>>([]);
+  const [filterMode, setFilterMode] = useState<'ALL' | 'HAS_PREV' | 'ROLLING_DUE'>('ALL');
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
     const m = getISTParts().yearMonth;
-    apiFetch<{ records: typeof records }>(`/api/ledger/outstanding?month=${m}&filter=ALL_OUTSTANDING&sortBy=highest_due`)
-      .then((r) => setRecords(r.records))
+    Promise.all([
+      apiFetch<{ records: typeof records }>(`/api/ledger/outstanding?month=${m}&filter=ALL_OUTSTANDING&sortBy=highest_due`),
+      apiFetch<{ upcomingCollectionDue: typeof upcomingDue }>('/api/whatsapp/rolling-due-reminders').catch(() => ({ upcomingCollectionDue: [] })),
+    ])
+      .then(([outRes, rollingRes]) => {
+        setRecords(outRes.records || []);
+        setUpcomingDue(rollingRes?.upcomingCollectionDue || []);
+      })
       .finally(() => setLoading(false));
   }, []);
 
+  const filteredRecords = records.filter((r) => {
+    if (filterMode === 'HAS_PREV') return r.lastPaymentDate && r.lastPaymentDate !== '—';
+    if (filterMode === 'ROLLING_DUE') return Boolean(r.nextPaymentDueDate);
+    return true;
+  });
+
   return (
     <div className="space-y-4">
-      <div>
-        <h1 className="text-lg font-bold text-slate-900">Pending Collections ({records.length})</h1>
-        <p className="text-xs text-slate-500">Customers with unpaid or partial balances this month</p>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h1 className="text-lg font-bold text-slate-900">Pending &amp; Previous Payment Collections ({filteredRecords.length})</h1>
+          <p className="text-xs text-slate-500">Review previous payments, 30-day cycle due dates, and pending balances</p>
+        </div>
+        <div className="flex flex-wrap gap-1.5">
+          {[
+            { id: 'ALL', label: 'All Pending' },
+            { id: 'HAS_PREV', label: 'With Previous Payment' },
+            { id: 'ROLLING_DUE', label: 'On 30-Day Cycle' },
+          ].map((f) => (
+            <button
+              key={f.id}
+              type="button"
+              onClick={() => setFilterMode(f.id as 'ALL' | 'HAS_PREV' | 'ROLLING_DUE')}
+              className={`min-h-[36px] px-3 py-1.5 text-xs font-semibold rounded-xl border cursor-pointer ${
+                filterMode === f.id
+                  ? 'bg-slate-900 text-white border-slate-900'
+                  : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
+              }`}
+            >
+              {f.label}
+            </button>
+          ))}
+        </div>
       </div>
+
+      {upcomingDue.length > 0 && (
+        <div className="bg-amber-50/60 border border-amber-200 rounded-2xl p-4 space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <CalendarClock className="w-4 h-4 text-amber-800" />
+              <h2 className="text-xs font-semibold uppercase tracking-wider text-amber-950">
+                Due Today / In 3 Days / Overdue (30-Day Cycle)
+              </h2>
+            </div>
+            <span className="font-mono text-xs font-bold text-amber-900">{upcomingDue.length}</span>
+          </div>
+          <div className="space-y-2">
+            {upcomingDue.map((item) => (
+              <div key={item.id} className="bg-white border border-amber-200 rounded-xl p-3 flex flex-wrap items-center justify-between gap-3">
+                <div onClick={() => onNavigate(`/worker/customers/${item.id}`)} className="min-w-0 flex-1 cursor-pointer">
+                  <div className="flex items-center gap-2">
+                    <span className="font-semibold text-sm text-slate-900 truncate">{item.name}</span>
+                    <span className="text-[11px] font-semibold uppercase text-red-700">
+                      {item.dueBucket === 'OVERDUE'
+                        ? 'Overdue'
+                        : item.dueBucket === 'DUE_TODAY'
+                        ? 'Due Today'
+                        : item.dueBucket === 'DUE_IN_3_DAYS'
+                        ? 'Due in 3 Days'
+                        : 'Due Soon'}
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-500 font-mono">
+                    {item.customerCode} · {item.area} · {item.mobile}
+                  </p>
+                  <p className="text-xs text-slate-600 mt-0.5">
+                    Previous Payment: <span className="font-mono">{item.lastPaymentFormatted}</span>
+                    {item.lastPaymentAmountPaise != null && ` (${formatINR(item.lastPaymentAmountPaise)})`} · Due:{' '}
+                    <span className="font-mono font-semibold text-slate-900">{item.nextPaymentDueFormatted}</span>
+                  </p>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  {item.clickToChatUrl && (
+                    <a
+                      href={item.clickToChatUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      title={item.messageText}
+                      className="min-h-[44px] inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-emerald-800 bg-emerald-50 border border-emerald-300 rounded-xl hover:bg-emerald-100"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5" />
+                      WhatsApp
+                    </a>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => onNavigate(`/worker/collect/${item.id}`)}
+                    className="min-h-[44px] px-3.5 py-2 bg-blue-700 text-white text-xs font-semibold rounded-xl hover:bg-blue-800 cursor-pointer"
+                  >
+                    Collect
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
       <div className="bg-white border border-slate-200 rounded-2xl divide-y divide-slate-100">
         {loading ? (
           <div className="p-6 text-center text-xs text-slate-500">Loading pending list...</div>
-        ) : records.length === 0 ? (
-          <div className="p-8 text-center text-xs text-slate-500">All customers have cleared their balances!</div>
+        ) : filteredRecords.length === 0 ? (
+          <div className="p-8 text-center text-xs text-slate-500">No customers match this collection filter.</div>
         ) : (
-          records.map((r) => (
-            <div key={r.customerId} className="p-4 flex items-center justify-between gap-3">
+          filteredRecords.map((r) => (
+            <div key={r.customerId} className="p-4 flex flex-wrap items-center justify-between gap-3">
               <div onClick={() => onNavigate(`/worker/customers/${r.customerId}`)} className="min-w-0 flex-1 cursor-pointer">
                 <div className="flex items-center gap-2">
                   <span className="font-semibold text-sm text-slate-900 truncate">{r.customerName}</span>
                   <StatusText status={r.status} />
                 </div>
                 <p className="text-xs text-slate-500 font-mono">{r.customerCode} · {r.area} · {r.mobile}</p>
+                <p className="text-xs text-slate-600 mt-1">
+                  Previous Payment:{' '}
+                  <span className="font-mono font-medium">
+                    {r.lastPaymentDate}
+                    {r.lastPaymentAmountPaise != null
+                      ? ` (${formatINR(r.lastPaymentAmountPaise)}${r.lastPaymentMethod ? ` · ${r.lastPaymentMethod}` : ''})`
+                      : ''}
+                  </span>
+                  {' '}·{' '}
+                  {r.nextPaymentDueDate ? (
+                    <>
+                      30d Due: <span className="font-mono font-semibold text-slate-900">{r.nextPaymentDueDate}</span>
+                    </>
+                  ) : (
+                    <>
+                      Bill Due: <span className="font-mono">{r.dueDate}</span>
+                    </>
+                  )}
+                </p>
               </div>
               <div className="text-right shrink-0 flex items-center gap-3">
                 <span className="font-mono font-bold text-red-700 tabular-nums">{formatINR(r.remainingDuePaise)}</span>

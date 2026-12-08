@@ -8,6 +8,7 @@ import { getISTParts } from '../../shared/date.ts';
 import {
   ALLOWED_WHATSAPP_TEMPLATES,
   WhatsAppConfigError,
+  getRollingCycleDueReminders,
   getWhatsAppEnvStatus,
   getWhatsAppSchedulerStatus,
   processWhatsAppWebhook,
@@ -18,6 +19,7 @@ import {
   sendRenewalReminders,
   sendWhatsAppTemplate,
   sendWhatsAppText,
+  testWhatsAppConnection,
   verifyMetaWebhookSignature,
 } from '../services/whatsappService.ts';
 
@@ -89,7 +91,7 @@ router.get('/config', requireAuth, requireRole('OWNER'), async (req, res) => {
     webhookUrl,
     settings: {
       whatsappEnabled: settings?.whatsappEnabled ?? false,
-      whatsappBusinessNumber: settings?.whatsappBusinessNumber ?? '+91 89037 58175',
+      whatsappBusinessNumber: settings?.whatsappBusinessNumber || '',
       whatsappAutoReceipt: settings?.whatsappAutoReceipt ?? true,
       whatsappAutoBillReminder: settings?.whatsappAutoBillReminder ?? false,
       whatsappAutoWelcome: settings?.whatsappAutoWelcome ?? false,
@@ -102,11 +104,33 @@ router.get('/config', requireAuth, requireRole('OWNER'), async (req, res) => {
   });
 });
 
+// Owner: Read-only Meta Graph API check for WHATSAPP_ACCESS_TOKEN and WHATSAPP_PHONE_NUMBER_ID
+router.post('/test-connection', requireAuth, requireRole('OWNER'), async (req: AuthedRequest, res) => {
+  const result = await testWhatsAppConnection();
+
+  await writeAuditLog({
+    userId: req.authUser!.id,
+    userRole: 'OWNER',
+    actionType: 'WHATSAPP_CONNECTION_TESTED',
+    entityType: 'BusinessSettings',
+    entityId: '1',
+    newData: {
+      ok: result.ok,
+      errorCode: 'errorCode' in result ? result.errorCode : null,
+      displayPhoneNumber: 'meta' in result ? result.meta?.displayPhoneNumber : null,
+      verifiedName: 'meta' in result ? result.meta?.verifiedName : null,
+    },
+    ipAddress: req.ip,
+  });
+
+  return res.json(result);
+});
+
 // Owner: Update WhatsApp automation toggles
 router.put('/config', requireAuth, requireRole('OWNER'), async (req: AuthedRequest, res) => {
   const schema = z.object({
     whatsappEnabled: z.boolean(),
-    whatsappBusinessNumber: z.string().trim().min(8).max(25).optional(),
+    whatsappBusinessNumber: z.union([z.literal(''), z.string().trim().min(8).max(25)]).optional(),
     whatsappAutoReceipt: z.boolean(),
     whatsappAutoBillReminder: z.boolean(),
     whatsappAutoWelcome: z.boolean(),
@@ -222,6 +246,12 @@ router.post('/bill-reminders', requireAuth, requireRole('OWNER'), async (req: Au
   });
 
   return res.json({ accountingMonth: month, ...summary });
+});
+
+// Owner / Worker: Rolling 30-day cycle lists (Due today & Due in 3 days) with WhatsApp Click-to-Chat URLs
+router.get('/rolling-due-reminders', requireAuth, async (_req, res) => {
+  const data = await getRollingCycleDueReminders(new Date());
+  return res.json(data);
 });
 
 // Owner: Evaluate scheduled monthly tasks immediately

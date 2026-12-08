@@ -49,9 +49,12 @@ function configurePrintAndWidths(ws: ExcelJS.Worksheet, widths: number[], freeze
   };
 }
 
-export async function generateMonthlyClosingWorkbook(accountingMonth: string): Promise<{ buffer: Buffer; filename: string }> {
+export async function generateMonthlyClosingWorkbook(
+  accountingMonth: string,
+  options: { allowDraft?: boolean } = {}
+): Promise<{ buffer: Buffer; filename: string }> {
   const prisma = getPrisma();
-  const closing = await prisma.monthlyClosing.findUnique({
+  let closing = await prisma.monthlyClosing.findUnique({
     where: { accountingMonth },
     include: {
       approvedBy: { select: { fullName: true, email: true } },
@@ -60,8 +63,91 @@ export async function generateMonthlyClosingWorkbook(accountingMonth: string): P
     },
   });
 
-  if (!closing || closing.status !== 'FINALIZED') {
+  if (!closing && options.allowDraft) {
+    const { prepareMonthEndClosing } = await import('./closingService.ts');
+    await prepareMonthEndClosing(accountingMonth, 0, 'SYSTEM');
+    closing = await prisma.monthlyClosing.findUnique({
+      where: { accountingMonth },
+      include: {
+        approvedBy: { select: { fullName: true, email: true } },
+        customerSnapshots: { orderBy: { customerCode: 'asc' } },
+        transactionSnapshots: { orderBy: { paymentDate: 'asc' } },
+      },
+    });
+  }
+
+  if (!closing || (!options.allowDraft && closing.status !== 'FINALIZED')) {
     throw new Error('Official Excel export is only available after the Owner finalizes the monthly closing snapshot.');
+  }
+
+  // If exporting a non-finalized preview, materialize live customer & transaction rows in-memory
+  if (closing.status !== 'FINALIZED' && closing.customerSnapshots.length === 0) {
+    const [customers, invoices, payments, credits] = await Promise.all([
+      prisma.customer.findMany({ where: { isDeleted: false }, orderBy: { customerCode: 'asc' } }),
+      prisma.invoice.findMany({ where: { accountingMonth } }),
+      prisma.payment.findMany({
+        where: { accountingMonth, status: { in: ['CONFIRMED', 'FLAGGED'] } },
+        include: {
+          customer: { select: { customerCode: true, name: true } },
+          collectedBy: { select: { fullName: true } },
+        },
+        orderBy: { paymentDate: 'asc' },
+      }),
+      prisma.customerCredit.groupBy({
+        by: ['customerId'],
+        where: { remainingPaise: { gt: 0 } },
+        _sum: { remainingPaise: true },
+      }),
+    ]);
+    const invMap = new Map(invoices.map((i) => [i.customerId, i]));
+    const creditMap = new Map(credits.map((c) => [c.customerId, c._sum.remainingPaise || 0]));
+
+    closing = {
+      ...closing,
+      customerSnapshots: customers.map((c, idx) => {
+        const inv = invMap.get(c.id);
+        return {
+          id: idx + 1,
+          monthlyClosingId: closing!.id,
+          customerId: c.id,
+          customerCode: c.customerCode,
+          customerName: c.name,
+          phone: c.mobile,
+          address: c.address,
+          area: c.area,
+          customerStatus: c.status,
+          openingBalancePaise: inv?.openingBalancePaise ?? c.openingBalancePaise,
+          cableChargePaise: inv?.cableChargePaise ?? 0,
+          internetChargePaise: inv?.internetChargePaise ?? 0,
+          adjustmentsPaise: inv?.adjustmentPaise ?? 0,
+          currentMonthlyBillPaise: inv?.currentBillPaise ?? 0,
+          totalPayablePaise: inv?.totalPayablePaise ?? c.openingBalancePaise,
+          totalPaidPaise: inv ? inv.paidAmountPaise + inv.creditAppliedPaise : 0,
+          creditBalancePaise: creditMap.get(c.id) ?? 0,
+          closingOutstandingPaise: inv?.remainingDuePaise ?? c.openingBalancePaise,
+          createdAt: new Date(),
+        };
+      }),
+      transactionSnapshots: payments.map((p, idx) => ({
+        id: idx + 1,
+        monthlyClosingId: closing!.id,
+        paymentId: p.id,
+        transactionId: p.transactionId,
+        receiptNumber: p.receiptNumber,
+        customerId: p.customerId,
+        customerCode: p.customer.customerCode,
+        customerName: p.customer.name,
+        workerId: p.collectedById,
+        workerName: p.collectedBy.fullName,
+        amountPaise: p.amountPaise,
+        method: p.method,
+        upiReference: p.upiReference,
+        paymentDate: p.paymentDate,
+        status: p.status,
+        remarks: p.remarks,
+        createdAt: p.createdAt,
+      })),
+    };
   }
 
   const settings = await prisma.businessSettings.findUnique({ where: { id: 1 } });
@@ -72,7 +158,10 @@ export async function generateMonthlyClosingWorkbook(accountingMonth: string): P
   wb.created = new Date();
 
   const safeMonthFile = closing.monthLabel.replace(/\s+/g, '_');
-  const filename = `CableNet_Manager_${safeMonthFile}.xlsx`;
+  const filename =
+    closing.status === 'FINALIZED'
+      ? `CableNet_Manager_${safeMonthFile}.xlsx`
+      : `CableNet_Preview_${safeMonthFile}.xlsx`;
 
   // SHEET 1: BUSINESS SUMMARY
   const s1 = wb.addWorksheet('BUSINESS SUMMARY');

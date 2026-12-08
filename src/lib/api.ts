@@ -56,11 +56,28 @@ export async function apiFetch<T>(url: string, options: RequestInit = {}): Promi
     throw new ApiError(msg, res.status);
   }
 
+  if (res.status === 204) {
+    return undefined as T;
+  }
+
   const contentType = res.headers.get('content-type') || '';
   if (contentType.includes('application/json')) {
-    return res.json() as Promise<T>;
+    try {
+      return (await res.json()) as T;
+    } catch {
+      throw new ApiError('Server returned invalid JSON response.', res.status);
+    }
   }
-  return res as unknown as T;
+
+  const text = await res.text();
+  if (!text) {
+    return undefined as T;
+  }
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    throw new ApiError('Unexpected response from server. Please refresh or sign in again.', res.status);
+  }
 }
 
 export async function downloadFile(url: string, fallbackFilename: string): Promise<void> {

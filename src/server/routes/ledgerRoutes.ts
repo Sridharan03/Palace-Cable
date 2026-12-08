@@ -120,7 +120,7 @@ router.get('/outstanding', requireAuth, async (req, res) => {
       where: { status: { in: ['CONFIRMED', 'FLAGGED'] } },
       orderBy: { paymentDate: 'desc' },
       distinct: ['customerId'],
-      select: { customerId: true, paymentDate: true, amountPaise: true },
+      select: { customerId: true, paymentDate: true, amountPaise: true, method: true },
     }),
     prisma.customerCredit.groupBy({
       by: ['customerId'],
@@ -142,6 +142,7 @@ router.get('/outstanding', requireAuth, async (req, res) => {
       creditPaise > 0
     );
     const lp = lastPayMap.get(inv.customerId);
+    const nextDue = inv.customer.nextPaymentDueDate;
     return {
       customerId: inv.customerId,
       customerCode: inv.customer.customerCode,
@@ -156,6 +157,10 @@ router.get('/outstanding', requireAuth, async (req, res) => {
       remainingDuePaise: inv.remainingDuePaise,
       creditBalancePaise: creditPaise,
       lastPaymentDate: lp ? formatDateDDMMYYYY(lp.paymentDate) : '—',
+      lastPaymentAmountPaise: lp ? lp.amountPaise : null,
+      lastPaymentMethod: lp ? lp.method : null,
+      nextPaymentDueDate: nextDue ? formatDateDDMMYYYY(nextDue) : null,
+      nextPaymentDueIso: nextDue ? getISTParts(nextDue).isoDate : null,
       dueDate: formatDateDDMMYYYY(inv.dueDate),
       status: computedStatus,
     };

@@ -114,6 +114,9 @@ export const OwnerDashboard: React.FC<{
         params.set('to', customTo);
       }
       const res = await apiFetch<OwnerDashboardData>(`/api/dashboard/owner?${params.toString()}`);
+      if (!res || typeof res !== 'object' || !res.kpis || !res.charts) {
+        throw new Error('Dashboard data format was invalid. Please try again.');
+      }
       setData(res);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load dashboard');
@@ -140,40 +143,68 @@ export const OwnerDashboard: React.FC<{
     );
   }
 
-  if (error && !data) {
+  if (!data || !data.kpis || !data.charts) {
     return (
-      <div className="bg-white border border-red-200 rounded-xl p-6 text-sm text-red-700">
-        {error}
+      <div className="bg-white border border-red-200 rounded-xl p-6 text-sm text-red-700 flex items-center justify-between gap-4">
+        <span>{error || 'Unable to load owner dashboard data.'}</span>
+        <button
+          type="button"
+          onClick={loadData}
+          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer shrink-0"
+        >
+          <RefreshCw className="w-3.5 h-3.5" />
+          Retry
+        </button>
       </div>
     );
   }
 
-  if (!data) return null;
-
   const { kpis, charts } = data;
+  const dailyCollections = charts.dailyCollections ?? [];
+  const monthlyTrend = charts.monthlyTrend ?? [];
+  const cashVsUpi = charts.cashVsUpi ?? [];
+  const cableVsInternet = charts.cableVsInternet ?? [];
+  const paymentStatusChart = charts.paymentStatusChart ?? [];
+  const recentTransactions = data.recentTransactions ?? [];
+  const workerActivity = data.workerActivity ?? [];
+  const pendingCustomers = data.pendingCustomers ?? [];
+  const upcomingRenewals = data.upcomingRenewals ?? [];
+  const recentRegistrations = data.recentRegistrations ?? [];
 
   const kpiCards = [
-    { label: 'Total Customers', value: String(kpis.totalCustomers), sub: 'Master database' },
-    { label: 'Active Customers', value: String(kpis.activeCustomers), sub: 'Billed monthly', tone: 'text-emerald-700' },
-    { label: 'Inactive / Suspended', value: String(kpis.inactiveCustomers), sub: 'Non-active accounts' },
-    { label: 'Cable Connections', value: String(kpis.totalCableConnections), sub: 'Active Cable TV' },
-    { label: 'Internet Connections', value: String(kpis.totalInternetConnections), sub: 'Active Broadband' },
-    { label: 'Monthly Billing Value', value: formatINR(kpis.monthlyBillingValuePaise), sub: data.accountingMonthLabel },
-    { label: "Today's Collections", value: formatINR(kpis.todaysCollectionsPaise), sub: data.todayFormatted, tone: 'text-blue-700' },
-    { label: "This Month's Collections", value: formatINR(kpis.thisMonthCollectionsPaise), sub: data.accountingMonthLabel, tone: 'text-emerald-700' },
-    { label: 'Total Outstanding', value: formatINR(kpis.totalOutstandingPaise), sub: 'Pending recovery', tone: 'text-red-700' },
-    { label: 'Cash Collected', value: formatINR(kpis.cashCollectedPaise), sub: 'Selected period' },
-    { label: 'UPI Collected', value: formatINR(kpis.upiCollectedPaise), sub: 'Selected period' },
-    { label: 'Pending Month Approvals', value: String(kpis.pendingApprovalsCount), sub: 'Awaiting sign-off', tone: kpis.pendingApprovalsCount > 0 ? 'text-amber-700' : 'text-slate-900' },
+    { label: 'Total Customers', value: String(kpis.totalCustomers ?? 0), sub: 'Master database' },
+    { label: 'Active Customers', value: String(kpis.activeCustomers ?? 0), sub: 'Billed monthly', tone: 'text-emerald-700' },
+    { label: 'Inactive / Suspended', value: String(kpis.inactiveCustomers ?? 0), sub: 'Non-active accounts' },
+    { label: 'Cable Connections', value: String(kpis.totalCableConnections ?? 0), sub: 'Active Cable TV' },
+    { label: 'Internet Connections', value: String(kpis.totalInternetConnections ?? 0), sub: 'Active Broadband' },
+    { label: 'Monthly Billing Value', value: formatINR(kpis.monthlyBillingValuePaise ?? 0), sub: data.accountingMonthLabel },
+    { label: "Today's Collections", value: formatINR(kpis.todaysCollectionsPaise ?? 0), sub: data.todayFormatted, tone: 'text-blue-700' },
+    { label: "This Month's Collections", value: formatINR(kpis.thisMonthCollectionsPaise ?? 0), sub: data.accountingMonthLabel, tone: 'text-emerald-700' },
+    { label: 'Total Outstanding', value: formatINR(kpis.totalOutstandingPaise ?? 0), sub: 'Pending recovery', tone: 'text-red-700' },
+    { label: 'Cash Collected', value: formatINR(kpis.cashCollectedPaise ?? 0), sub: 'Selected period' },
+    { label: 'UPI Collected', value: formatINR(kpis.upiCollectedPaise ?? 0), sub: 'Selected period' },
+    { label: 'Pending Month Approvals', value: String(kpis.pendingApprovalsCount ?? 0), sub: 'Awaiting sign-off', tone: (kpis.pendingApprovalsCount ?? 0) > 0 ? 'text-amber-700' : 'text-slate-900' },
   ];
 
   const collectionRate =
-    kpis.monthlyBillingValuePaise > 0
-      ? Math.min(100, Math.round((kpis.thisMonthCollectionsPaise / (kpis.monthlyBillingValuePaise + kpis.totalOutstandingPaise)) * 100))
+    (kpis.monthlyBillingValuePaise ?? 0) > 0
+      ? Math.min(100, Math.round(((kpis.thisMonthCollectionsPaise ?? 0) / ((kpis.monthlyBillingValuePaise ?? 0) + (kpis.totalOutstandingPaise ?? 0))) * 100))
       : 0;
 
   return (
     <div className="space-y-6">
+      {error && (
+        <div className="bg-red-50 border border-red-200 rounded-xl px-4 py-3 text-xs text-red-700 flex items-center justify-between gap-3">
+          <span>{error}</span>
+          <button
+            type="button"
+            onClick={loadData}
+            className="font-semibold underline cursor-pointer shrink-0"
+          >
+            Retry
+          </button>
+        </div>
+      )}
       {/* Header & Date Range Filter */}
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
@@ -260,7 +291,7 @@ export const OwnerDashboard: React.FC<{
           </div>
           <div className="h-64">
             <ResponsiveContainer width="100%" height="100%">
-              <BarChart data={charts.dailyCollections}>
+              <BarChart data={dailyCollections}>
                 <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" />
                 <XAxis dataKey="label" tick={{ fontSize: 11, fill: '#64748B' }} />
                 <YAxis tick={{ fontSize: 11, fill: '#64748B' }} />
@@ -283,7 +314,7 @@ export const OwnerDashboard: React.FC<{
           </div>
           <div className="h-64">
             <ResponsiveContainer width="100%" height="100%">
-              <LineChart data={charts.monthlyTrend}>
+              <LineChart data={monthlyTrend}>
                 <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" />
                 <XAxis dataKey="month" tick={{ fontSize: 11, fill: '#64748B' }} />
                 <YAxis tick={{ fontSize: 11, fill: '#64748B' }} />
@@ -306,8 +337,8 @@ export const OwnerDashboard: React.FC<{
           <div className="h-52">
             <ResponsiveContainer width="100%" height="100%">
               <PieChart>
-                <Pie data={charts.cashVsUpi} dataKey="value" nameKey="name" innerRadius={46} outerRadius={72} paddingAngle={3}>
-                  {charts.cashVsUpi.map((_, i) => (
+                <Pie data={cashVsUpi} dataKey="value" nameKey="name" innerRadius={46} outerRadius={72} paddingAngle={3}>
+                  {cashVsUpi.map((_, i) => (
                     <Cell key={i} fill={i === 0 ? '#059669' : '#1D4ED8'} />
                   ))}
                 </Pie>
@@ -324,8 +355,8 @@ export const OwnerDashboard: React.FC<{
           <div className="h-52">
             <ResponsiveContainer width="100%" height="100%">
               <PieChart>
-                <Pie data={charts.cableVsInternet} dataKey="value" nameKey="name" innerRadius={46} outerRadius={72} paddingAngle={3}>
-                  {charts.cableVsInternet.map((_, i) => (
+                <Pie data={cableVsInternet} dataKey="value" nameKey="name" innerRadius={46} outerRadius={72} paddingAngle={3}>
+                  {cableVsInternet.map((_, i) => (
                     <Cell key={i} fill={i === 0 ? '#0F172A' : '#3B82F6'} />
                   ))}
                 </Pie>
@@ -341,13 +372,13 @@ export const OwnerDashboard: React.FC<{
           <p className="text-xs text-slate-500 mb-3">Invoice status counts</p>
           <div className="h-52">
             <ResponsiveContainer width="100%" height="100%">
-              <BarChart data={charts.paymentStatusChart} layout="vertical">
+              <BarChart data={paymentStatusChart} layout="vertical">
                 <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" />
                 <XAxis type="number" tick={{ fontSize: 11, fill: '#64748B' }} />
                 <YAxis dataKey="status" type="category" width={72} tick={{ fontSize: 11, fill: '#475569' }} />
                 <Tooltip />
                 <Bar dataKey="count" name="Customers" radius={[0, 4, 4, 0]}>
-                  {charts.paymentStatusChart.map((_, i) => (
+                  {paymentStatusChart.map((_, i) => (
                     <Cell key={i} fill={CHART_COLORS[i % CHART_COLORS.length]} />
                   ))}
                 </Bar>
@@ -382,14 +413,14 @@ export const OwnerDashboard: React.FC<{
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {data.recentTransactions.length === 0 ? (
+                {recentTransactions.length === 0 ? (
                   <tr>
                     <td colSpan={5} className="px-4 py-8 text-center text-xs text-slate-500">
                       No transactions in selected date range.
                     </td>
                   </tr>
                 ) : (
-                  data.recentTransactions.map((tx) => (
+                  recentTransactions.map((tx) => (
                     <tr key={tx.id} className="hover:bg-slate-50">
                       <td className="px-4 py-2.5">
                         <button
@@ -432,7 +463,7 @@ export const OwnerDashboard: React.FC<{
             </button>
           </div>
           <div className="divide-y divide-slate-100">
-            {data.workerActivity.map((w) => (
+            {workerActivity.map((w) => (
               <div key={w.id} className="py-3 first:pt-0 last:pb-0">
                 <div className="flex items-center justify-between">
                   <span className="text-sm font-semibold text-slate-900">{w.fullName}</span>
@@ -476,7 +507,7 @@ export const OwnerDashboard: React.FC<{
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {data.pendingCustomers.map((pc) => (
+                {pendingCustomers.map((pc) => (
                   <tr
                     key={pc.customerId}
                     onClick={() => onNavigate(`/owner/customers/${pc.customerId}`)}
@@ -502,10 +533,10 @@ export const OwnerDashboard: React.FC<{
           <div>
             <h3 className="text-sm font-semibold text-slate-900 mb-2">Upcoming Renewals</h3>
             <div className="divide-y divide-slate-100 text-xs">
-              {data.upcomingRenewals.length === 0 ? (
+              {upcomingRenewals.length === 0 ? (
                 <p className="text-slate-500 py-2">No internet renewals due in the next 15 days.</p>
               ) : (
-                data.upcomingRenewals.map((r) => (
+                upcomingRenewals.map((r) => (
                   <div key={r.id} className="py-2 flex items-center justify-between gap-2">
                     <div>
                       <p className="font-medium text-slate-900">{r.name}</p>
@@ -523,7 +554,7 @@ export const OwnerDashboard: React.FC<{
           <div className="pt-4 border-t border-slate-200">
             <h3 className="text-sm font-semibold text-slate-900 mb-2">Recent Registrations</h3>
             <div className="divide-y divide-slate-100 text-xs">
-              {data.recentRegistrations.slice(0, 4).map((reg) => (
+              {recentRegistrations.slice(0, 4).map((reg) => (
                 <div key={reg.id} className="py-2 flex items-center justify-between gap-2">
                   <div>
                     <p className="font-medium text-slate-900">{reg.name}</p>

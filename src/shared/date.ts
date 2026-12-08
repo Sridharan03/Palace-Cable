@@ -116,3 +116,20 @@ export function istMonthRangeToUTC(yearMonth: string): { start: Date; end: Date 
   const end = new Date(`${yearMonth}-${String(lastDay).padStart(2, '0')}T23:59:59.999+05:30`);
   return { start, end };
 }
+
+export function addISTDaysToIsoDate(isoDate: string, days: number): string {
+  const [y, m, d] = isoDate.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d + days));
+  const ny = dt.getUTCFullYear();
+  const nm = String(dt.getUTCMonth() + 1).padStart(2, '0');
+  const nd = String(dt.getUTCDate()).padStart(2, '0');
+  return `${ny}-${nm}-${nd}`;
+}
+
+export function addISTCalendarDays(input: Date | string, days: number): Date {
+  const d = typeof input === 'string' ? new Date(input) : input;
+  const { isoDate } = getISTParts(d);
+  const targetIso = addISTDaysToIsoDate(isoDate, days);
+  return new Date(`${targetIso}T12:00:00.000+05:30`);
+}
+

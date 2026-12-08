@@ -178,7 +178,7 @@ export async function generateMonthlyInvoicePdf(
   const businessName = settings?.businessName || 'CableNet Manager';
   const businessAddress = settings?.businessAddress || 'Local Cable & Broadband Services';
   const contactNumber = settings?.contactNumber || '+91 98450 12345';
-  const whatsappNumber = settings?.whatsappBusinessNumber || '+91 89037 58175';
+  const whatsappNumber = settings?.whatsappBusinessNumber?.trim() || '';
   const monthLabel = formatMonthLabel(month);
   const dueDateFormatted = formatDateDDMMYYYY(invoice.dueDate);
   const billingDateFormatted = formatDateDDMMYYYY(invoice.billingDate);
@@ -196,7 +196,10 @@ export async function generateMonthlyInvoicePdf(
   addrLines.forEach((ln, idx) => {
     pdf.text(42, 62 + idx * 14, ln, { font: 'F1', size: 9.5, color: [0.80, 0.84, 0.90] });
   });
-  pdf.text(42, 92, `Support: ${contactNumber}  |  WhatsApp: ${whatsappNumber}`, {
+  const headerContact = whatsappNumber
+    ? `Support: ${contactNumber}  |  WhatsApp: ${whatsappNumber}`
+    : `Support: ${contactNumber}`;
+  pdf.text(42, 92, headerContact, {
     font: 'F1',
     size: 9,
     color: [0.70, 0.78, 0.88],

@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { CalendarCheck, CloudUpload, History, IndianRupee, Search } from 'lucide-react';
+import { CalendarCheck, CalendarClock, CloudUpload, ExternalLink, History, IndianRupee, Search } from 'lucide-react';
 import { apiFetch } from '../../lib/api.ts';
 import { formatDateTimeIST, formatINR } from '../../shared/date.ts';
 import {
@@ -33,17 +33,55 @@ interface WorkerDashboardData {
   }>;
 }
 
+interface RollingDueCustomerItem {
+  id: number;
+  customerCode: string;
+  name: string;
+  mobile: string;
+  area: string;
+  whatsappConsent: boolean;
+  lastPaymentAmountPaise: number | null;
+  lastPaymentMethod: string | null;
+  lastPaymentFormatted: string;
+  nextPaymentDueFormatted: string;
+  dueBucket: 'OVERDUE' | 'DUE_TODAY' | 'DUE_SOON' | 'DUE_IN_3_DAYS';
+  remainingDuePaise: number;
+  messageText: string;
+  clickToChatUrl: string | null;
+}
+
+interface RollingDueResponse {
+  dueToday: RollingDueCustomerItem[];
+  dueIn3Days: RollingDueCustomerItem[];
+  upcomingCollectionDue: RollingDueCustomerItem[];
+}
+
 export const WorkerDashboard: React.FC<{ onNavigate: (path: string) => void }> = ({ onNavigate }) => {
   const isOnline = useOnlineStatus();
   const [data, setData] = useState<WorkerDashboardData | null>(null);
+  const [rollingDue, setRollingDue] = useState<RollingDueResponse | null>(null);
   const [queue, setQueue] = useState<QueuedCollection[]>(getOfflineQueue());
   const [syncing, setSyncing] = useState(false);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
 
   const load = () => {
     setLoading(true);
-    apiFetch<WorkerDashboardData>('/api/dashboard/worker')
-      .then(setData)
+    setError('');
+    Promise.all([
+      apiFetch<WorkerDashboardData>('/api/dashboard/worker'),
+      apiFetch<RollingDueResponse>('/api/whatsapp/rolling-due-reminders').catch(() => null),
+    ])
+      .then(([res, rollingRes]) => {
+        if (!res || typeof res !== 'object' || !res.kpis) {
+          throw new Error('Invalid worker dashboard response');
+        }
+        setData(res);
+        setRollingDue(rollingRes);
+      })
+      .catch((err) => {
+        setError(err instanceof Error ? err.message : 'Failed to load dashboard');
+      })
       .finally(() => setLoading(false));
   };
 
@@ -82,8 +120,33 @@ export const WorkerDashboard: React.FC<{ onNavigate: (path: string) => void }> =
     return <div className="bg-white border border-slate-200 rounded-2xl p-8 text-sm text-slate-500">Loading worker dashboard...</div>;
   }
 
+  if (error && !data) {
+    return (
+      <div className="bg-white border border-red-200 rounded-2xl p-6 text-sm text-red-700 flex items-center justify-between gap-3">
+        <span>{error}</span>
+        <button
+          type="button"
+          onClick={load}
+          className="px-3 py-1.5 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer shrink-0"
+        >
+          Retry
+        </button>
+      </div>
+    );
+  }
+
+  const recentCollections = data?.recentCollections ?? [];
+
   return (
     <div className="space-y-5">
+      {error && (
+        <div className="bg-red-50 border border-red-200 rounded-xl px-4 py-3 text-xs text-red-700 flex items-center justify-between gap-3">
+          <span>{error}</span>
+          <button type="button" onClick={load} className="font-semibold underline cursor-pointer shrink-0">
+            Retry
+          </button>
+        </div>
+      )}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
           <h1 className="text-xl font-bold text-slate-900">Field Collection Home</h1>
@@ -118,42 +181,42 @@ export const WorkerDashboard: React.FC<{ onNavigate: (path: string) => void }> =
       )}
 
       {/* 6 Worker Dashboard Cards */}
-      {data && (
+      {data?.kpis && (
         <div className="grid grid-cols-2 lg:grid-cols-3 gap-3 sm:gap-4">
           <div className="bg-white border border-slate-200 rounded-2xl p-4">
             <p className="text-xs text-slate-500">Today&apos;s Collection</p>
             <p className="mt-1 text-2xl font-bold font-mono text-emerald-700 tabular-nums">
-              {formatINR(data.kpis.todayTotalPaise)}
+              {formatINR(data.kpis.todayTotalPaise ?? 0)}
             </p>
           </div>
           <div className="bg-white border border-slate-200 rounded-2xl p-4">
             <p className="text-xs text-slate-500">Cash Collected</p>
             <p className="mt-1 text-2xl font-bold font-mono text-slate-900 tabular-nums">
-              {formatINR(data.kpis.todayCashPaise)}
+              {formatINR(data.kpis.todayCashPaise ?? 0)}
             </p>
           </div>
           <div className="bg-white border border-slate-200 rounded-2xl p-4">
             <p className="text-xs text-slate-500">UPI Collected</p>
             <p className="mt-1 text-2xl font-bold font-mono text-blue-700 tabular-nums">
-              {formatINR(data.kpis.todayUpiPaise)}
+              {formatINR(data.kpis.todayUpiPaise ?? 0)}
             </p>
           </div>
           <div className="bg-white border border-slate-200 rounded-2xl p-4">
             <p className="text-xs text-slate-500">Today&apos;s Transactions</p>
             <p className="mt-1 text-2xl font-bold font-mono text-slate-900 tabular-nums">
-              {data.kpis.todayTransactionsCount}
+              {data.kpis.todayTransactionsCount ?? 0}
             </p>
           </div>
           <div className="bg-white border border-slate-200 rounded-2xl p-4">
             <p className="text-xs text-slate-500">Pending Customers</p>
             <p className="mt-1 text-2xl font-bold font-mono text-amber-700 tabular-nums">
-              {data.kpis.remainingAssignedCustomers}
+              {data.kpis.remainingAssignedCustomers ?? 0}
             </p>
           </div>
           <div className="bg-white border border-slate-200 rounded-2xl p-4">
             <p className="text-xs text-slate-500">Monthly Total</p>
             <p className="mt-1 text-2xl font-bold font-mono text-slate-900 tabular-nums">
-              {formatINR(data.kpis.monthTotalPaise)}
+              {formatINR(data.kpis.monthTotalPaise ?? 0)}
             </p>
           </div>
         </div>
@@ -195,6 +258,107 @@ export const WorkerDashboard: React.FC<{ onNavigate: (path: string) => void }> =
         </button>
       </div>
 
+      {/* Rolling 30-Day Due & Previous Payment Reminders */}
+      <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden">
+        <div className="px-5 py-3.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <CalendarClock className="w-4 h-4 text-blue-700" />
+            <h2 className="text-sm font-semibold text-slate-900">
+              Previous Payment &amp; 30-Day Due Reminders ({rollingDue?.upcomingCollectionDue?.length ?? 0})
+            </h2>
+          </div>
+          <button
+            type="button"
+            onClick={() => onNavigate('/worker/pending')}
+            className="text-xs font-semibold text-blue-700 hover:underline cursor-pointer"
+          >
+            All Pending &amp; Previous Payments →
+          </button>
+        </div>
+
+        <div className="divide-y divide-slate-100">
+          {!rollingDue || rollingDue.upcomingCollectionDue.length === 0 ? (
+            <div className="px-5 py-5 text-xs text-slate-500 flex flex-wrap items-center justify-between gap-2">
+              <span>No active customers are due within the next 3 days on the 30-day rolling cycle.</span>
+              <button
+                type="button"
+                onClick={() => onNavigate('/worker/pending')}
+                className="font-semibold text-blue-700 hover:underline cursor-pointer"
+              >
+                View Pending Collections →
+              </button>
+            </div>
+          ) : (
+            rollingDue.upcomingCollectionDue.slice(0, 8).map((item) => (
+              <div key={item.id} className="px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 hover:bg-slate-50">
+                <div
+                  onClick={() => onNavigate(`/worker/customers/${item.id}`)}
+                  className="min-w-0 flex-1 cursor-pointer space-y-0.5"
+                >
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-sm font-semibold text-slate-900 truncate">{item.name}</span>
+                    <span className="font-mono text-xs text-slate-500">{item.customerCode}</span>
+                    <span
+                      className={`text-[11px] font-semibold uppercase ${
+                        item.dueBucket === 'OVERDUE' || item.dueBucket === 'DUE_TODAY'
+                          ? 'text-red-700'
+                          : 'text-amber-700'
+                      }`}
+                    >
+                      {item.dueBucket === 'OVERDUE'
+                        ? 'Overdue'
+                        : item.dueBucket === 'DUE_TODAY'
+                        ? 'Due Today'
+                        : item.dueBucket === 'DUE_IN_3_DAYS'
+                        ? 'Due in 3 Days'
+                        : 'Due Soon'}
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-500 font-mono">
+                    {item.mobile} · {item.area}
+                  </p>
+                  <p className="text-xs text-slate-600">
+                    Previous Payment: <span className="font-mono font-medium">{item.lastPaymentFormatted}</span>
+                    {item.lastPaymentAmountPaise != null && (
+                      <span className="font-mono"> ({formatINR(item.lastPaymentAmountPaise)})</span>
+                    )}{' '}
+                    · Due: <span className="font-mono font-semibold text-slate-900">{item.nextPaymentDueFormatted}</span>
+                    {item.remainingDuePaise > 0 && (
+                      <>
+                        {' '}· Balance:{' '}
+                        <span className="font-mono font-bold text-red-700">{formatINR(item.remainingDuePaise)}</span>
+                      </>
+                    )}
+                  </p>
+                </div>
+
+                <div className="flex items-center gap-2 shrink-0">
+                  {item.clickToChatUrl && (
+                    <a
+                      href={item.clickToChatUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      title={item.messageText}
+                      className="min-h-[44px] inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-emerald-800 bg-emerald-50 border border-emerald-300 rounded-xl hover:bg-emerald-100"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5" />
+                      WhatsApp
+                    </a>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => onNavigate(`/worker/collect/${item.id}`)}
+                    className="min-h-[44px] px-3.5 py-2 bg-blue-700 text-white text-xs font-semibold rounded-xl hover:bg-blue-800 cursor-pointer"
+                  >
+                    Collect
+                  </button>
+                </div>
+              </div>
+            ))
+          )}
+        </div>
+      </div>
+
       {/* Recent Collection Activity */}
       <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden">
         <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between">
@@ -209,12 +373,12 @@ export const WorkerDashboard: React.FC<{ onNavigate: (path: string) => void }> =
         </div>
 
         <div className="divide-y divide-slate-100">
-          {!data || data.recentCollections.length === 0 ? (
+          {recentCollections.length === 0 ? (
             <p className="px-5 py-8 text-center text-xs text-slate-500">
               No collections recorded today yet. Tap &quot;Record Payment&quot; when visiting a customer.
             </p>
           ) : (
-            data.recentCollections.map((c) => (
+            recentCollections.map((c) => (
               <div
                 key={c.id}
                 onClick={() => onNavigate(`/worker/receipt/${c.id}`)}

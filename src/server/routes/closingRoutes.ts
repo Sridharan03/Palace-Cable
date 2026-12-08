@@ -126,7 +126,9 @@ router.post('/:month/reopen', async (req: AuthedRequest, res) => {
 router.get('/:month/export', async (req: AuthedRequest, res) => {
   try {
     const month = String(req.params.month);
-    const { buffer, filename } = await generateMonthlyClosingWorkbook(month);
+    const { buffer, filename } = await generateMonthlyClosingWorkbook(month, {
+      allowDraft: req.query.preview === 'true',
+    });
     await writeAuditLog({
       userId: req.authUser!.id,
       userRole: 'OWNER',
@@ -141,6 +143,28 @@ router.get('/:month/export', async (req: AuthedRequest, res) => {
     return res.send(buffer);
   } catch (err) {
     return res.status(400).json({ error: err instanceof Error ? err.message : 'Excel export failed' });
+  }
+});
+
+router.get('/:month/report-pdf', async (req: AuthedRequest, res) => {
+  try {
+    const month = String(req.params.month);
+    const { generateMonthlyReportPdf } = await import('../services/monthlyReportService.ts');
+    const { buffer, filename } = await generateMonthlyReportPdf(month);
+    await writeAuditLog({
+      userId: req.authUser!.id,
+      userRole: 'OWNER',
+      actionType: 'MONTHLY_REPORT_PDF_EXPORTED',
+      entityType: 'MonthlyClosing',
+      entityId: month,
+      newData: { filename },
+      ipAddress: req.ip,
+    });
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    return res.send(buffer);
+  } catch (err) {
+    return res.status(400).json({ error: err instanceof Error ? err.message : 'PDF export failed' });
   }
 });
 

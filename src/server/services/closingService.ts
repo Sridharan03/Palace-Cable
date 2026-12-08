@@ -217,7 +217,7 @@ export async function prepareMonthEndClosing(accountingMonth: string, actorId: n
   });
 
   await writeAuditLog({
-    userId: actorId,
+    userId: actorId > 0 ? actorId : null,
     userRole: actorRole,
     actionType: 'MONTHLY_PREPARED',
     entityType: 'MonthlyClosing',
@@ -370,6 +370,18 @@ export async function finalizeMonthEndClosing(accountingMonth: string, ownerId: 
       },
     });
 
+    await tx.billingPeriod.upsert({
+      where: { billingPeriod: accountingMonth },
+      update: { status: 'CLOSED', closedAt: new Date() },
+      create: {
+        billingPeriod: accountingMonth,
+        monthLabel: result.monthLabel,
+        status: 'CLOSED',
+        closedAt: new Date(),
+        reportGeneratedAt: new Date(),
+      },
+    });
+
     await writeAuditLog(
       {
         userId: ownerId,
@@ -421,6 +433,16 @@ export async function reopenMonthEndClosing(accountingMonth: string, ownerId: nu
       data: {
         status: 'REOPENED',
         reopenReason: reason,
+      },
+    });
+    await tx.billingPeriod.upsert({
+      where: { billingPeriod: accountingMonth },
+      update: { status: 'REOPENED', notes: `Reopened: ${reason}` },
+      create: {
+        billingPeriod: accountingMonth,
+        monthLabel: closing.monthLabel,
+        status: 'REOPENED',
+        notes: `Reopened: ${reason}`,
       },
     });
     await writeAuditLog(

@@ -19,7 +19,7 @@ export async function writeAuditLog(params: AuditParams, txClient?: ReturnType<t
   return client.auditLog.create({
     data: {
       eventId,
-      userId: params.userId ?? null,
+      userId: params.userId && params.userId > 0 ? params.userId : null,
       userRole: params.userRole,
       actionType: params.actionType,
       entityType: params.entityType,

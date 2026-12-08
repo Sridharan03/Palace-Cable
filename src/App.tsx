@@ -18,6 +18,7 @@ import { PaymentsRegisterPage } from './pages/owner/PaymentsPages.tsx';
 import { MonthlyAccountsPage, OutstandingPaymentsPage } from './pages/owner/LedgerPages.tsx';
 import { WorkerMonitoringPage } from './pages/owner/WorkerMonitoringPage.tsx';
 import { ClosingAndReportsPage } from './pages/owner/ClosingAndReportsPage.tsx';
+import { IndianCalendarPage } from './pages/owner/IndianCalendarPage.tsx';
 import { AuditLogsPage, NotificationsPage } from './pages/owner/NotificationsAndAuditPages.tsx';
 import {
   BackupRestorePage,
@@ -256,6 +257,10 @@ export default function App() {
 
       if (pathname === '/owner/reports') {
         return <ClosingAndReportsPage initialTab="reports" />;
+      }
+
+      if (pathname === '/owner/calendar') {
+        return <IndianCalendarPage onNavigate={navigate} />;
       }
 
       if (pathname === '/owner/notifications') {

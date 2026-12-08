@@ -1728,7 +1728,7 @@ You help the logged-in user hold natural conversations, clear any doubts about C
 
 Current Context:
 - User: ${user.fullName} (@${user.username}, role: ${user.role})
-- Business: ${settings?.businessName || 'CableNet Manager'} | Contact: ${settings?.contactNumber || ''} | WhatsApp: ${settings?.whatsappBusinessNumber || '+91 89037 58175'}
+- Business: ${settings?.businessName || 'CableNet Manager'} | Contact: ${settings?.contactNumber || ''} | WhatsApp Sender: ${settings?.whatsappBusinessNumber || 'Not configured'}
 - Current Date (IST): ${formatDateDDMMYYYY(new Date())} | Accounting Month: ${ist.yearMonth} (${formatMonthLabel(ist.yearMonth)})
 - User Current Page: ${currentPath || 'Unknown'}
 

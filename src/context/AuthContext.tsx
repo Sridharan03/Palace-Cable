@@ -37,8 +37,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const refreshSession = useCallback(async () => {
     try {
       const res = await apiFetch<{ user: AuthUser; business: BusinessSummary }>('/api/auth/me');
-      setUser(res.user);
-      setBusiness(res.business);
+      if (res?.user?.role) {
+        setUser(res.user);
+        setBusiness(res.business ?? null);
+      } else {
+        setUser(null);
+      }
     } catch {
       setUser(null);
     } finally {
@@ -60,19 +64,25 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     // Verify if HttpOnly cookie persisted (may be blocked by browser inside cross-origin iframe)
     try {
       const me = await apiFetch<{ user: AuthUser; business: BusinessSummary }>('/api/auth/me');
-      setUser(me.user);
-      setBusiness(me.business);
-      return me.user;
-    } catch {
-      if (res.sessionToken) {
-        setFallbackSessionToken(res.sessionToken);
-        const me = await apiFetch<{ user: AuthUser; business: BusinessSummary }>('/api/auth/me');
+      if (me?.user?.role) {
         setUser(me.user);
-        setBusiness(me.business);
+        setBusiness(me.business ?? null);
         return me.user;
       }
-      throw new Error('Sign in succeeded but session could not be established. Please check browser cookie settings.');
+    } catch {
+      // fall through to bearer token fallback
     }
+
+    if (res?.sessionToken) {
+      setFallbackSessionToken(res.sessionToken);
+      const me = await apiFetch<{ user: AuthUser; business: BusinessSummary }>('/api/auth/me');
+      if (me?.user?.role) {
+        setUser(me.user);
+        setBusiness(me.business ?? null);
+        return me.user;
+      }
+    }
+    throw new Error('Sign in succeeded but session could not be established. Please check browser cookie settings.');
   };
 
   const logout = async () => {

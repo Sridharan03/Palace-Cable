@@ -10,7 +10,7 @@ export const BusinessSettingsPage: React.FC<{ onUpdated?: () => void }> = ({ onU
     businessName: 'CableNet Manager',
     businessAddress: '',
     contactNumber: '',
-    whatsappBusinessNumber: '+91 89037 58175',
+    whatsappBusinessNumber: '',
     financialYear: '2026-27',
     monthlyBillingDay: 1,
     paymentDueDay: 10,
@@ -33,7 +33,7 @@ export const BusinessSettingsPage: React.FC<{ onUpdated?: () => void }> = ({ onU
             businessName: String(s.businessName || ''),
             businessAddress: String(s.businessAddress || ''),
             contactNumber: String(s.contactNumber || ''),
-            whatsappBusinessNumber: String(s.whatsappBusinessNumber || '+91 89037 58175'),
+            whatsappBusinessNumber: String(s.whatsappBusinessNumber || ''),
             financialYear: String(s.financialYear || '2026-27'),
             monthlyBillingDay: Number(s.monthlyBillingDay || 1),
             paymentDueDay: Number(s.paymentDueDay || 10),
@@ -90,8 +90,14 @@ export const BusinessSettingsPage: React.FC<{ onUpdated?: () => void }> = ({ onU
             <input type="text" required value={form.contactNumber} onChange={(e) => setForm({ ...form, contactNumber: e.target.value })} className="w-full px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg" />
           </div>
           <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">WhatsApp Business Number</label>
-            <input type="text" required value={form.whatsappBusinessNumber} onChange={(e) => setForm({ ...form, whatsappBusinessNumber: e.target.value })} className="w-full px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg" />
+            <label className="block text-xs font-medium text-slate-700 mb-1">Business WhatsApp Sender (FROM)</label>
+            <input
+              type="text"
+              placeholder="e.g. +91 98XXXXXXXX"
+              value={form.whatsappBusinessNumber}
+              onChange={(e) => setForm({ ...form, whatsappBusinessNumber: e.target.value })}
+              className="w-full px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg"
+            />
           </div>
         </div>
         <div>

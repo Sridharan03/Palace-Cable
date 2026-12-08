@@ -27,6 +27,8 @@ interface CustomerDetailResponse {
     internetPlanName: string | null;
     internetSpeed: string | null;
     openingBalancePaise: number;
+    lastPaymentDate?: string | null;
+    nextPaymentDueDate?: string | null;
     whatsappConsent?: boolean;
     whatsappConsentAt?: string | null;
     whatsappConsentSource?: string | null;
@@ -264,6 +266,24 @@ export const CustomerDetailPage: React.FC<{
               <p className="text-[11px] text-red-700">
                 Revoked {formatDateTimeIST(c.whatsappConsentRevokedAt)}
               </p>
+            )}
+          </div>
+          <div className="pt-2 border-t border-slate-100 space-y-1">
+            <p className="text-xs text-slate-500">Rolling 30-Day Payment Cycle</p>
+            {c.nextPaymentDueDate ? (
+              <div className="text-xs text-slate-700 space-y-0.5">
+                <p>
+                  Last Paid: <span className="font-mono font-medium">{formatDateDDMMYYYY(c.lastPaymentDate)}</span>
+                </p>
+                <p>
+                  Next Due (+30d):{' '}
+                  <span className="font-mono font-semibold text-slate-900">
+                    {formatDateDDMMYYYY(c.nextPaymentDueDate)}
+                  </span>
+                </p>
+              </div>
+            ) : (
+              <p className="text-xs text-slate-500">Starts automatically on next confirmed payment</p>
             )}
           </div>
         </div>

@@ -348,6 +348,26 @@ router.get('/', requireAuth, async (req, res) => {
     }),
   ]);
 
+  const customerIds = customers.map((c) => c.id);
+  const latestPayments = customerIds.length
+    ? await prisma.payment.findMany({
+        where: {
+          customerId: { in: customerIds },
+          status: { in: ['CONFIRMED', 'FLAGGED'] },
+        },
+        orderBy: { paymentDate: 'desc' },
+        distinct: ['customerId'],
+        select: {
+          customerId: true,
+          paymentDate: true,
+          amountPaise: true,
+          method: true,
+          receiptNumber: true,
+        },
+      })
+    : [];
+  const latestPayMap = new Map(latestPayments.map((p) => [p.customerId, p]));
+
   const enriched = customers.map((c) => {
     const inv = c.invoices[0];
     const creditPaise = c.credits.reduce((s, cr) => s + cr.remainingPaise, 0);
@@ -355,6 +375,7 @@ router.get('/', requireAuth, async (req, res) => {
     const remainingDuePaise = inv ? inv.remainingDuePaise : monthlyBillPaise + c.openingBalancePaise;
     const paidAmountPaise = inv ? inv.paidAmountPaise : 0;
     const totalPayablePaise = inv ? inv.totalPayablePaise : monthlyBillPaise + c.openingBalancePaise;
+    const prevPay = latestPayMap.get(c.id);
 
     return {
       ...c,
@@ -366,6 +387,14 @@ router.get('/', requireAuth, async (req, res) => {
       remainingDuePaise,
       creditPaise,
       invoiceStatus: inv?.status || (remainingDuePaise === 0 ? 'PAID' : 'UNPAID'),
+      previousPayment: prevPay
+        ? {
+            paymentDate: prevPay.paymentDate.toISOString(),
+            amountPaise: prevPay.amountPaise,
+            method: prevPay.method,
+            receiptNumber: prevPay.receiptNumber,
+          }
+        : null,
     };
   });
 

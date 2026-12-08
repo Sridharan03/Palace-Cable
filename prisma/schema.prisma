@@ -99,6 +99,8 @@ model Customer {
   installationDate    DateTime?
   renewalDate         DateTime?
   openingBalancePaise        Int                    @default(0)
+  lastPaymentDate            DateTime?
+  nextPaymentDueDate         DateTime?
   whatsappConsent            Boolean                @default(false)
   whatsappConsentAt          DateTime?
   whatsappConsentSource      String?
@@ -122,6 +124,7 @@ model Customer {
   @@index([mobile])
   @@index([assignedWorkerId])
   @@index([isDeleted])
+  @@index([nextPaymentDueDate])
 }
 
 model ServicePlan {
@@ -455,7 +458,7 @@ model BusinessSettings {
   customerIdPrefix           String   @default("CN-")
   autoBackupSchedule         String   @default("DAILY") // MANUAL | DAILY | WEEKLY
   whatsappEnabled            Boolean  @default(false)
-  whatsappBusinessNumber     String   @default("+91 89037 58175")
+  whatsappBusinessNumber     String   @default("")
   whatsappAutoReceipt        Boolean  @default(true)
   whatsappAutoBillReminder   Boolean  @default(false)
   whatsappAutoWelcome        Boolean  @default(false)
@@ -552,4 +555,35 @@ model WhatsAppWebhookEvent {
   eventType   String   // MESSAGE | STATUS
   payloadJson String
   processedAt DateTime @default(now())
+}
+
+model BillingPeriod {
+  id                   Int       @id @default(autoincrement())
+  billingPeriod        String    @unique // YYYY-MM e.g. 2026-12
+  monthLabel           String
+  status               String    @default("OPEN") // OPEN | CLOSING | CLOSED | REOPENED
+  startedAt            DateTime  @default(now())
+  closedAt             DateTime?
+  cutoffAt             DateTime?
+  reportGeneratedAt    DateTime?
+  remindersTriggeredAt DateTime?
+  totalInvoicesCreated Int       @default(0)
+  autoClosed           Boolean   @default(false)
+  autoStarted          Boolean   @default(false)
+  notes                String?
+  createdAt            DateTime  @default(now())
+  updatedAt            DateTime  @updatedAt
+
+  @@index([status])
+}
+
+model CalendarHolidayCache {
+  id           Int      @id @default(autoincrement())
+  year         Int
+  region       String   @default("IN-TN")
+  sourceUrl    String
+  holidaysJson String
+  fetchedAt    DateTime @default(now())
+
+  @@unique([year, region])
 }

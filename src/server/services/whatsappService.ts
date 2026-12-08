@@ -2,7 +2,7 @@ import crypto from 'crypto';
 import type { Prisma } from '@prisma/client';
 import { getPrisma } from '../db.ts';
 import { createNotification, writeAuditLog } from '../audit.ts';
-import { formatDateDDMMYYYY, formatMonthLabel, getISTParts } from '../../shared/date.ts';
+import { addISTDaysToIsoDate, formatDateDDMMYYYY, formatMonthLabel, getISTParts } from '../../shared/date.ts';
 import { generateMonthlyInvoicesForAllActive } from './ledgerService.ts';
 import { generateMonthlyInvoicePdf } from './pdfInvoiceService.ts';
 
@@ -47,13 +47,134 @@ export function getWhatsAppEnvStatus() {
   return {
     hasAccessToken: token.length > 0,
     hasPhoneNumberId: phoneNumberId.length > 0,
+    isPhoneNumberIdNumeric: phoneNumberId.length > 0 && /^\d+$/.test(phoneNumberId),
     hasVerifyToken: verifyToken.length > 0,
     hasAppSecret: appSecret.length > 0,
     isSendConfigured: token.length > 0 && phoneNumberId.length > 0,
     isWebhookConfigured: verifyToken.length > 0 && appSecret.length > 0,
     apiVersion,
+    isApiVersionValid: /^v\d+(\.\d+)?$/.test(apiVersion),
     schedulerEnabled: isSchedulerEnvEnabled(),
     schedulerHourIST: getSchedulerHourIST(),
+  };
+}
+
+export interface MetaGraphErrorBody {
+  message?: string;
+  type?: string;
+  code?: number;
+  error_subcode?: number;
+  fbtrace_id?: string;
+}
+
+export interface WhatsAppErrorExplanation {
+  errorCode: string;
+  metaErrorCode: number | null;
+  metaErrorSubcode: number | null;
+  title: string;
+  explanation: string;
+  rawMetaMessage: string;
+}
+
+export function explainMetaGraphError(status: number, errorPayload?: MetaGraphErrorBody | null): WhatsAppErrorExplanation {
+  const rawMessage = (errorPayload?.message || '').trim();
+  const lower = rawMessage.toLowerCase();
+  const code = typeof errorPayload?.code === 'number' ? errorPayload.code : null;
+  const subcode = typeof errorPayload?.error_subcode === 'number' ? errorPayload.error_subcode : null;
+  const type = (errorPayload?.type || '').trim();
+
+  if (
+    code === 190 ||
+    (type === 'OAuthException' && /access token|session|expired|malformed|invalid oauth|error validating/i.test(lower))
+  ) {
+    return {
+      errorCode: 'INVALID_OR_EXPIRED_TOKEN',
+      metaErrorCode: code,
+      metaErrorSubcode: subcode,
+      title: 'Invalid or expired WHATSAPP_ACCESS_TOKEN',
+      explanation:
+        'Meta rejected your access token (Error 190). Temporary 24-hour tokens from Meta API Setup expire automatically. Generate a permanent System User token in Meta Business Settings with access to this WhatsApp Business Account, update WHATSAPP_ACCESS_TOKEN in .env, and restart the server.',
+      rawMetaMessage: rawMessage,
+    };
+  }
+
+  if (
+    code === 10 ||
+    code === 200 ||
+    code === 294 ||
+    /permission|whatsapp_business_messaging|whatsapp_business_management|not authorized|capability/i.test(lower)
+  ) {
+    return {
+      errorCode: 'MISSING_PERMISSIONS',
+      metaErrorCode: code,
+      metaErrorSubcode: subcode,
+      title: 'Missing Meta WhatsApp API permissions',
+      explanation:
+        'Your Meta access token is missing required permissions (whatsapp_business_messaging and whatsapp_business_management) or has not been assigned to this WhatsApp Business Account / phone number asset in Meta Business Settings.',
+      rawMetaMessage: rawMessage,
+    };
+  }
+
+  if (
+    code === 100 &&
+    (subcode === 33 || /unsupported get request|does not exist|object with id|cannot be loaded|invalid parameter/i.test(lower))
+  ) {
+    return {
+      errorCode: 'INVALID_PHONE_NUMBER_ID',
+      metaErrorCode: code,
+      metaErrorSubcode: subcode,
+      title: 'Phone Number ID not found or inaccessible',
+      explanation:
+        'Meta could not find or access WHATSAPP_PHONE_NUMBER_ID (Error 100). Verify WHATSAPP_PHONE_NUMBER_ID in .env is Meta\'s numeric Phone Number ID from WhatsApp -> API Setup (not your mobile phone number and not your WABA ID), and confirm your token has access to it.',
+      rawMetaMessage: rawMessage,
+    };
+  }
+
+  if (code === 131030) {
+    return {
+      errorCode: 'RECIPIENT_NOT_ALLOWED',
+      metaErrorCode: code,
+      metaErrorSubcode: subcode,
+      title: 'Recipient number not in Meta test allowlist',
+      explanation:
+        'Meta rejected the recipient number because your Meta WhatsApp app/number is in sandbox/test mode and this recipient number has not been added to the allowed test recipients list in Meta API Setup.',
+      rawMetaMessage: rawMessage,
+    };
+  }
+
+  if (code === 132000 || code === 132001 || code === 132012 || /template/i.test(lower)) {
+    return {
+      errorCode: 'TEMPLATE_MISMATCH',
+      metaErrorCode: code,
+      metaErrorSubcode: subcode,
+      title: 'WhatsApp template or language mismatch',
+      explanation:
+        'Meta rejected the template payload. Confirm the template name is approved, the language code matches WhatsApp Manager, and monthly_bill has a DOCUMENT header with 4 body parameters.',
+      rawMetaMessage: rawMessage,
+    };
+  }
+
+  if (status === 401 || status === 403) {
+    return {
+      errorCode: 'AUTH_OR_PERMISSION_ERROR',
+      metaErrorCode: code,
+      metaErrorSubcode: subcode,
+      title: 'Meta authentication or permission denied',
+      explanation:
+        'Meta rejected the request due to token authorization or missing asset permissions. Check WHATSAPP_ACCESS_TOKEN, ensure whatsapp_business_messaging and whatsapp_business_management are granted, and assign the phone number asset to your System User.',
+      rawMetaMessage: rawMessage,
+    };
+  }
+
+  return {
+    errorCode: 'META_API_ERROR',
+    metaErrorCode: code,
+    metaErrorSubcode: subcode,
+    title: 'Meta Graph API returned an error',
+    explanation:
+      rawMessage ||
+      'Check WHATSAPP_ACCESS_TOKEN, WHATSAPP_PHONE_NUMBER_ID, and WHATSAPP_API_VERSION in .env and verify your WhatsApp Business Account status in Meta.',
+    rawMetaMessage: rawMessage,
   };
 }
 
@@ -65,8 +186,179 @@ function getWhatsAppConfig() {
   if (!token || !phoneNumberId || !version) {
     throw new WhatsAppConfigError('WhatsApp API environment variables are missing');
   }
+  if (!/^v\d+(\.\d+)?$/.test(version)) {
+    throw new WhatsAppConfigError('WHATSAPP_API_VERSION format is invalid (expected e.g. v27.0)');
+  }
+  if (!/^\d+$/.test(phoneNumberId)) {
+    throw new WhatsAppConfigError(
+      'WHATSAPP_PHONE_NUMBER_ID must be Meta\'s numeric Phone Number ID (digits only), not a phone number with + or spaces'
+    );
+  }
 
   return { token, phoneNumberId, version };
+}
+
+function digitsMatchLast10(a: string | null | undefined, b: string | null | undefined): boolean | null {
+  const da = (a || '').replace(/\D/g, '');
+  const db = (b || '').replace(/\D/g, '');
+  if (!da || !db) return null;
+  if (da === db) return true;
+  if (da.length >= 10 && db.length >= 10) {
+    return da.slice(-10) === db.slice(-10);
+  }
+  return false;
+}
+
+export async function testWhatsAppConnection() {
+  const prisma = getPrisma();
+  const settings = await prisma.businessSettings.findUnique({ where: { id: 1 } });
+  const savedBusinessNumber = settings?.whatsappBusinessNumber?.trim() || '';
+  const env = getWhatsAppEnvStatus();
+  const checkedAt = new Date().toISOString();
+
+  const token = process.env.WHATSAPP_ACCESS_TOKEN?.trim() || '';
+  const phoneNumberId = process.env.WHATSAPP_PHONE_NUMBER_ID?.trim() || '';
+  const version = process.env.WHATSAPP_API_VERSION?.trim() || 'v27.0';
+
+  if (!token || !phoneNumberId) {
+    const missingVars: string[] = [];
+    if (!token) missingVars.push('WHATSAPP_ACCESS_TOKEN');
+    if (!phoneNumberId) missingVars.push('WHATSAPP_PHONE_NUMBER_ID');
+
+    return {
+      ok: false,
+      checkedAt,
+      apiVersion: version,
+      env,
+      savedBusinessNumber,
+      numberMatchesSaved: null as boolean | null,
+      errorCode: 'MISSING_ENV_CREDENTIALS',
+      metaErrorCode: null,
+      metaErrorSubcode: null,
+      title: `Missing server environment variable${missingVars.length > 1 ? 's' : ''}: ${missingVars.join(', ')}`,
+      explanation:
+        'Add WHATSAPP_ACCESS_TOKEN and WHATSAPP_PHONE_NUMBER_ID (Meta\'s numeric Phone Number ID) to your server .env file or hosting secrets, then restart the Node.js server. Do not prefix them with VITE_.',
+      rawMetaMessage: '',
+    };
+  }
+
+  if (!/^v\d+(\.\d+)?$/.test(version)) {
+    return {
+      ok: false,
+      checkedAt,
+      apiVersion: version,
+      env,
+      savedBusinessNumber,
+      numberMatchesSaved: null as boolean | null,
+      errorCode: 'INVALID_API_VERSION',
+      metaErrorCode: null,
+      metaErrorSubcode: null,
+      title: 'Invalid WHATSAPP_API_VERSION format',
+      explanation: `WHATSAPP_API_VERSION is set to "${version}". Use a valid Meta Graph API version like v27.0 in .env and restart the server.`,
+      rawMetaMessage: '',
+    };
+  }
+
+  if (!/^\d+$/.test(phoneNumberId)) {
+    return {
+      ok: false,
+      checkedAt,
+      apiVersion: version,
+      env,
+      savedBusinessNumber,
+      numberMatchesSaved: null as boolean | null,
+      errorCode: 'INVALID_PHONE_NUMBER_ID_FORMAT',
+      metaErrorCode: null,
+      metaErrorSubcode: null,
+      title: 'WHATSAPP_PHONE_NUMBER_ID must be Meta\'s numeric ID',
+      explanation:
+        'WHATSAPP_PHONE_NUMBER_ID contains non-digit characters (such as +, spaces, or letters). Copy Meta\'s numeric Phone Number ID from Meta for Developers -> WhatsApp -> API Setup — do not enter your mobile phone number here.',
+      rawMetaMessage: '',
+    };
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 12_000);
+
+  try {
+    const endpoint = `${GRAPH_URL}/${version}/${encodeURIComponent(phoneNumberId)}?fields=id,display_phone_number,verified_name,quality_rating,code_verification_status,name_status`;
+    const response = await fetch(endpoint, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${token}`,
+      },
+      signal: controller.signal,
+    });
+
+    const rawText = await response.text();
+    let parsed: {
+      id?: string;
+      display_phone_number?: string;
+      verified_name?: string;
+      quality_rating?: string;
+      code_verification_status?: string;
+      name_status?: string;
+      error?: MetaGraphErrorBody;
+    } = {};
+    try {
+      parsed = rawText ? JSON.parse(rawText) : {};
+    } catch {
+      parsed = {};
+    }
+
+    if (!response.ok || parsed.error) {
+      const diag = explainMetaGraphError(response.status, parsed.error);
+      return {
+        ok: false,
+        checkedAt,
+        apiVersion: version,
+        env,
+        savedBusinessNumber,
+        numberMatchesSaved: null as boolean | null,
+        ...diag,
+      };
+    }
+
+    const displayPhoneNumber = parsed.display_phone_number || null;
+    const numberMatchesSaved = savedBusinessNumber ? digitsMatchLast10(displayPhoneNumber, savedBusinessNumber) : null;
+
+    return {
+      ok: true,
+      checkedAt,
+      apiVersion: version,
+      env,
+      savedBusinessNumber,
+      numberMatchesSaved,
+      meta: {
+        phoneNumberId: parsed.id || phoneNumberId,
+        displayPhoneNumber,
+        verifiedName: parsed.verified_name || null,
+        qualityRating: parsed.quality_rating || null,
+        codeVerificationStatus: parsed.code_verification_status || null,
+        nameStatus: parsed.name_status || null,
+      },
+    };
+  } catch (err) {
+    const isTimeout = err instanceof Error && err.name === 'AbortError';
+    return {
+      ok: false,
+      checkedAt,
+      apiVersion: version,
+      env,
+      savedBusinessNumber,
+      numberMatchesSaved: null as boolean | null,
+      errorCode: isTimeout ? 'TIMEOUT' : 'NETWORK_ERROR',
+      metaErrorCode: null,
+      metaErrorSubcode: null,
+      title: isTimeout ? 'Meta Graph API connection timed out' : 'Unable to reach Meta Graph API',
+      explanation: isTimeout
+        ? 'The server request to graph.facebook.com timed out after 12 seconds. Check server outbound internet access and try again.'
+        : 'Could not connect to graph.facebook.com from the server. Check server network connectivity, firewall rules, and WHATSAPP_API_VERSION.',
+      rawMetaMessage: err instanceof Error ? err.message : 'Network error',
+    };
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export function normalizeWhatsAppPhone(rawPhone: string | null | undefined): string | null {
@@ -136,11 +428,12 @@ export async function uploadWhatsAppMediaPdf(pdfBuffer: Buffer, filename: string
 
   const result = (await response.json()) as {
     id?: string;
-    error?: { message?: string };
+    error?: MetaGraphErrorBody;
   };
 
   if (!response.ok || !result.id) {
-    throw new Error(result.error?.message || 'WhatsApp PDF media upload failed');
+    const diag = explainMetaGraphError(response.status, result.error);
+    throw new Error(`${diag.title}: ${diag.rawMetaMessage || diag.explanation}`);
   }
 
   return result.id;
@@ -329,11 +622,12 @@ export async function sendWhatsAppTemplate({
 
     const result = (await response.json()) as {
       messages?: Array<{ id?: string }>;
-      error?: { message?: string };
+      error?: MetaGraphErrorBody;
     };
 
     if (!response.ok) {
-      const errMsg = result.error?.message || 'WhatsApp message sending failed';
+      const diag = explainMetaGraphError(response.status, result.error);
+      const errMsg = `${diag.title}${diag.rawMetaMessage ? ` — ${diag.rawMetaMessage}` : ''} (${diag.explanation})`;
       await prisma.whatsAppMessage.create({
         data: {
           direction: 'OUTBOUND',
@@ -423,11 +717,12 @@ export async function sendWhatsAppText({
 
   const result = (await response.json()) as {
     messages?: Array<{ id?: string }>;
-    error?: { message?: string };
+    error?: MetaGraphErrorBody;
   };
 
   if (!response.ok) {
-    const errMsg = result.error?.message || 'WhatsApp reply failed';
+    const diag = explainMetaGraphError(response.status, result.error);
+    const errMsg = `${diag.title}${diag.rawMetaMessage ? ` — ${diag.rawMetaMessage}` : ''} (${diag.explanation})`;
     await prisma.whatsAppMessage.create({
       data: {
         direction: 'OUTBOUND',
@@ -819,14 +1114,35 @@ export async function runScheduledWhatsAppTasks(now: Date = new Date()) {
   if (schedulerRunning) {
     return { skipped: true, reason: 'Scheduler tick already running' };
   }
-  if (!isSchedulerEnvEnabled()) {
-    lastSchedulerNote = 'Disabled via WHATSAPP_SCHEDULER_ENABLED=false';
-    return { skipped: true, reason: lastSchedulerNote };
-  }
 
   schedulerRunning = true;
   try {
     const prisma = getPrisma();
+    const ist = getISTParts(now);
+    const daysInMonth = new Date(Date.UTC(ist.year, ist.month, 0)).getUTCDate();
+
+    // Always run idempotent offline-safe monthly cycle catch-up (previous month closing + new month carry-forward)
+    const { catchUpMonthlyCycle } = await import('./monthlyResetService.ts');
+    const { autoCloseMonth } = await import('./monthlyClosingService.ts');
+    await catchUpMonthlyCycle(now).catch((err) => {
+      console.error('[Monthly Cycle] Catch-up failed:', err);
+    });
+
+    // Last day of the month cutoff (23:30+ IST): close current month and prepare report
+    if (ist.day === daysInMonth && (ist.hour > 23 || (ist.hour === 23 && ist.minute >= 30))) {
+      await autoCloseMonth(ist.yearMonth, {
+        actorRole: 'SYSTEM',
+        reason: `Automatic month-end cutoff closing on ${ist.isoDate}`,
+      }).catch((err) => {
+        console.error('[Monthly Cycle] Month-end cutoff close failed:', err);
+      });
+    }
+
+    if (!isSchedulerEnvEnabled()) {
+      lastSchedulerNote = 'WhatsApp automation disabled via WHATSAPP_SCHEDULER_ENABLED=false (monthly ledger cycle active)';
+      return { skipped: true, reason: lastSchedulerNote };
+    }
+
     const settings = await prisma.businessSettings.findUnique({ where: { id: 1 } });
     if (!settings?.whatsappEnabled || !settings?.whatsappAutoBillReminder) {
       lastSchedulerNote = 'Paused (enable WhatsApp Messaging & Scheduled Monthly Reminders in settings)';
@@ -838,25 +1154,25 @@ export async function runScheduledWhatsAppTasks(now: Date = new Date()) {
       return { skipped: true, reason: lastSchedulerNote };
     }
 
-    const ist = getISTParts(now);
     const targetHour = getSchedulerHourIST();
     if (ist.hour < targetHour) {
       lastSchedulerNote = `Waiting until ${String(targetHour).padStart(2, '0')}:00 IST`;
       return { skipped: true, reason: lastSchedulerNote };
     }
 
-    const daysInMonth = new Date(Date.UTC(ist.year, ist.month, 0)).getUTCDate();
     const isDay1 = ist.day === 1;
     const isLastFiveDays = ist.day >= daysInMonth - 4;
+    const periodRecord = await prisma.billingPeriod.findUnique({ where: { billingPeriod: ist.yearMonth } });
+    const needsMonthlyBillCatchup = !periodRecord?.remindersTriggeredAt && ist.day <= 3;
 
-    if (!isDay1 && !isLastFiveDays) {
+    if (!isDay1 && !isLastFiveDays && !needsMonthlyBillCatchup) {
       lastSchedulerNote = `No scheduled campaign for day ${ist.day} of ${ist.yearMonth} (runs on day 1 & last 5 days)`;
       return { skipped: true, reason: lastSchedulerNote };
     }
 
     lastSchedulerRunAt = now.toISOString();
 
-    if (isDay1) {
+    if (isDay1 || needsMonthlyBillCatchup) {
       await generateMonthlyInvoicesForAllActive(ist.yearMonth);
       // Only target consented active customers in automated scheduler runs
       const optedInInvoices = await prisma.invoice.findMany({
@@ -885,6 +1201,10 @@ export async function runScheduledWhatsAppTasks(now: Date = new Date()) {
           summary.failed++;
         }
       }
+      await prisma.billingPeriod.updateMany({
+        where: { billingPeriod: ist.yearMonth },
+        data: { remindersTriggeredAt: new Date() },
+      });
       lastSchedulerNote = `1st-of-month PDF billing (${ist.yearMonth}): ${summary.sent} sent, ${summary.skipped} skipped, ${summary.failed} failed`;
       return { executed: 'MONTHLY_PDF_BILL', accountingMonth: ist.yearMonth, ...summary };
     }
@@ -933,22 +1253,18 @@ export async function runScheduledWhatsAppTasks(now: Date = new Date()) {
 }
 
 export function startWhatsAppScheduler() {
-  if (!isSchedulerEnvEnabled()) {
-    console.log('[WhatsApp Scheduler] Disabled via WHATSAPP_SCHEDULER_ENABLED=false');
-    return;
-  }
   if (schedulerTimer) return;
 
-  console.log(`[WhatsApp Scheduler] Started (IST hour >= ${String(getSchedulerHourIST()).padStart(2, '0')}:00)`);
+  console.log(`[Monthly Cycle & WhatsApp Scheduler] Started (IST hour >= ${String(getSchedulerHourIST()).padStart(2, '0')}:00)`);
   setTimeout(() => {
     void runScheduledWhatsAppTasks().catch((err) => {
-      console.error('[WhatsApp Scheduler] Initial run error:', err);
+      console.error('[Scheduler] Initial run error:', err);
     });
-  }, 15_000);
+  }, 5_000);
 
   schedulerTimer = setInterval(() => {
     void runScheduledWhatsAppTasks().catch((err) => {
-      console.error('[WhatsApp Scheduler] Tick error:', err);
+      console.error('[Scheduler] Tick error:', err);
     });
   }, 15 * 60 * 1000);
 }
@@ -1164,3 +1480,142 @@ export async function processWhatsAppWebhook(payload: {
 
   return { inboundProcessed, statusesUpdated };
 }
+
+export interface RollingDueCustomerItem {
+  id: number;
+  customerCode: string;
+  name: string;
+  mobile: string;
+  normalizedPhone: string | null;
+  area: string;
+  whatsappConsent: boolean;
+  lastPaymentDate: string | null;
+  lastPaymentAmountPaise: number | null;
+  lastPaymentMethod: string | null;
+  nextPaymentDueDate: string;
+  lastPaymentFormatted: string;
+  nextPaymentDueFormatted: string;
+  dueIsoDate: string;
+  dueBucket: 'OVERDUE' | 'DUE_TODAY' | 'DUE_SOON' | 'DUE_IN_3_DAYS';
+  monthlyChargePaise: number;
+  remainingDuePaise: number;
+  messageText: string;
+  clickToChatUrl: string | null;
+}
+
+export async function getRollingCycleDueReminders(now: Date = new Date()) {
+  const prisma = getPrisma();
+  const ist = getISTParts(now);
+  const todayIstDate = ist.isoDate;
+  const threeDaysIstDate = addISTDaysToIsoDate(todayIstDate, 3);
+  const currentMonth = ist.yearMonth;
+
+  const [settings, activeWithCycle] = await Promise.all([
+    prisma.businessSettings.findUnique({ where: { id: 1 } }),
+    prisma.customer.findMany({
+      where: {
+        isDeleted: false,
+        status: 'ACTIVE',
+        nextPaymentDueDate: { not: null },
+      },
+      include: {
+        invoices: {
+          where: { accountingMonth: currentMonth },
+          take: 1,
+        },
+        payments: {
+          where: { status: { in: ['CONFIRMED', 'FLAGGED'] } },
+          orderBy: { paymentDate: 'desc' },
+          take: 1,
+          select: { amountPaise: true, method: true, paymentDate: true },
+        },
+      },
+      orderBy: [{ nextPaymentDueDate: 'asc' }, { name: 'asc' }],
+    }),
+  ]);
+
+  const businessName = settings?.businessName?.trim() || 'CableNet Manager';
+  const dueToday: RollingDueCustomerItem[] = [];
+  const dueIn3Days: RollingDueCustomerItem[] = [];
+  const upcomingCollectionDue: RollingDueCustomerItem[] = [];
+
+  for (const c of activeWithCycle) {
+    if (!c.nextPaymentDueDate) continue;
+    const dueIst = getISTParts(c.nextPaymentDueDate).isoDate;
+    if (dueIst > threeDaysIstDate) continue;
+
+    const dueBucket: RollingDueCustomerItem['dueBucket'] =
+      dueIst < todayIstDate
+        ? 'OVERDUE'
+        : dueIst === todayIstDate
+        ? 'DUE_TODAY'
+        : dueIst === threeDaysIstDate
+        ? 'DUE_IN_3_DAYS'
+        : 'DUE_SOON';
+
+    const monthlyChargePaise =
+      (c.cableEnabled ? c.cableChargePaise : 0) + (c.internetEnabled ? c.internetChargePaise : 0);
+    const inv = c.invoices[0];
+    const lastPay = c.payments[0];
+    const remainingDuePaise = inv ? inv.remainingDuePaise : c.openingBalancePaise + monthlyChargePaise;
+    const normalizedPhone = normalizeWhatsAppPhone(c.mobile);
+    const nextPaymentDueFormatted = formatDateDDMMYYYY(c.nextPaymentDueDate);
+    const lastPaymentFormatted = formatDateDDMMYYYY(c.lastPaymentDate || lastPay?.paymentDate);
+    const payableRupees = Math.round(Math.max(0, remainingDuePaise) / 100);
+    const amountClause = payableRupees > 0 ? ` Current payable amount: ₹${payableRupees}.` : '';
+
+    const messageText =
+      dueBucket === 'OVERDUE'
+        ? `Hello ${c.name} (${c.customerCode}), this is a reminder from ${businessName}. Your 30-day cycle payment was due on ${nextPaymentDueFormatted}.${amountClause} Please ignore if already paid.`
+        : dueBucket === 'DUE_TODAY'
+        ? `Hello ${c.name} (${c.customerCode}), this is a payment reminder from ${businessName}. Your 30-day cycle payment is due today (${nextPaymentDueFormatted}).${amountClause} Please ignore if already paid.`
+        : `Hello ${c.name} (${c.customerCode}), this is a reminder from ${businessName}. Your 30-day cycle payment is due on ${nextPaymentDueFormatted}.${amountClause} Thank you!`;
+
+    const clickToChatUrl =
+      c.whatsappConsent && normalizedPhone
+        ? `https://wa.me/${normalizedPhone}?text=${encodeURIComponent(messageText)}`
+        : null;
+
+    const item: RollingDueCustomerItem = {
+      id: c.id,
+      customerCode: c.customerCode,
+      name: c.name,
+      mobile: c.mobile,
+      normalizedPhone,
+      area: c.area,
+      whatsappConsent: c.whatsappConsent,
+      lastPaymentDate: c.lastPaymentDate ? c.lastPaymentDate.toISOString() : null,
+      lastPaymentAmountPaise: lastPay?.amountPaise ?? null,
+      lastPaymentMethod: lastPay?.method ?? null,
+      nextPaymentDueDate: c.nextPaymentDueDate.toISOString(),
+      lastPaymentFormatted,
+      nextPaymentDueFormatted,
+      dueIsoDate: dueIst,
+      dueBucket,
+      monthlyChargePaise,
+      remainingDuePaise,
+      messageText,
+      clickToChatUrl,
+    };
+
+    // Actionable worker collection list (includes all active customers due <= 3 days or overdue)
+    upcomingCollectionDue.push(item);
+
+    // WhatsApp Click-to-Chat Owner lists strictly require explicit opt-in & exact Today / +3 Days match
+    if (c.whatsappConsent) {
+      if (dueIst === todayIstDate) dueToday.push(item);
+      else if (dueIst === threeDaysIstDate) dueIn3Days.push(item);
+    }
+  }
+
+  return {
+    todayIstDate,
+    threeDaysIstDate,
+    dueToday,
+    dueIn3Days,
+    upcomingCollectionDue,
+    activeCustomersWithRollingCycle: activeWithCycle.length,
+    optedInWithRollingCycle: activeWithCycle.filter((c) => c.whatsappConsent).length,
+  };
+}
+

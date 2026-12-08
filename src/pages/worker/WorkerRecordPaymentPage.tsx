@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { CheckCircle2, Clock, IndianRupee, Search } from 'lucide-react';
 import { apiFetch } from '../../lib/api.ts';
-import { formatINR, getISTParts } from '../../shared/date.ts';
+import { formatDateDDMMYYYY, formatINR, getISTParts } from '../../shared/date.ts';
 import { useOnlineStatus } from '../../hooks/useOnlineStatus.ts';
 import { enqueueOfflineCollection } from '../../lib/offlineQueue.ts';
 import { ReceiptView } from '../../components/ReceiptView.tsx';
@@ -16,6 +16,13 @@ interface SelectedCustomer {
   remainingDuePaise: number;
   totalPayablePaise: number;
   paidAmountPaise: number;
+  lastPaymentDate?: string | null;
+  nextPaymentDueDate?: string | null;
+  previousPayment?: {
+    paymentDate: string;
+    amountPaise: number;
+    method: string;
+  } | null;
 }
 
 export const WorkerRecordPaymentPage: React.FC<{
@@ -44,9 +51,19 @@ export const WorkerRecordPaymentPage: React.FC<{
   useEffect(() => {
     if (initialCustomerId) {
       apiFetch<{
-        customer: { id: number; customerCode: string; name: string; mobile: string; area: string };
+        customer: {
+          id: number;
+          customerCode: string;
+          name: string;
+          mobile: string;
+          area: string;
+          lastPaymentDate?: string | null;
+          nextPaymentDueDate?: string | null;
+          payments?: Array<{ paymentDate: string; amountPaise: number; method: string; status: string }>;
+        };
         currentLedger: { currentBillPaise: number; remainingDuePaise: number; totalPayablePaise: number; paidAmountPaise: number };
       }>(`/api/customers/${initialCustomerId}`).then((res) => {
+        const latestPay = (res.customer.payments || []).find((p) => p.status === 'CONFIRMED' || p.status === 'FLAGGED') || res.customer.payments?.[0];
         const cust: SelectedCustomer = {
           id: res.customer.id,
           customerCode: res.customer.customerCode,
@@ -57,6 +74,11 @@ export const WorkerRecordPaymentPage: React.FC<{
           remainingDuePaise: res.currentLedger.remainingDuePaise,
           totalPayablePaise: res.currentLedger.totalPayablePaise,
           paidAmountPaise: res.currentLedger.paidAmountPaise,
+          lastPaymentDate: res.customer.lastPaymentDate,
+          nextPaymentDueDate: res.customer.nextPaymentDueDate,
+          previousPayment: latestPay
+            ? { paymentDate: latestPay.paymentDate, amountPaise: latestPay.amountPaise, method: latestPay.method }
+            : null,
         };
         setSelected(cust);
         if (cust.remainingDuePaise > 0) {
@@ -220,6 +242,11 @@ export const WorkerRecordPaymentPage: React.FC<{
                 <div>
                   <p className="font-semibold text-sm text-slate-900">{c.name}</p>
                   <p className="text-xs text-slate-500 font-mono">{c.customerCode} · {c.mobile} · {c.area}</p>
+                  {c.previousPayment && (
+                    <p className="text-[11px] text-slate-500">
+                      Previous: <span className="font-mono">{formatDateDDMMYYYY(c.previousPayment.paymentDate)} ({formatINR(c.previousPayment.amountPaise)})</span>
+                    </p>
+                  )}
                 </div>
                 <span className={`font-mono text-sm font-bold ${c.remainingDuePaise > 0 ? 'text-red-700' : 'text-emerald-700'}`}>
                   Due {formatINR(c.remainingDuePaise)}
@@ -253,6 +280,22 @@ export const WorkerRecordPaymentPage: React.FC<{
               <p className="text-slate-500">Total Outstanding Due</p>
               <p className={`font-mono font-bold text-sm ${selected.remainingDuePaise > 0 ? 'text-red-700' : 'text-emerald-700'}`}>
                 {formatINR(selected.remainingDuePaise)}
+              </p>
+            </div>
+            <div>
+              <p className="text-slate-500">Previous Payment</p>
+              <p className="font-mono font-medium text-slate-800">
+                {selected.previousPayment
+                  ? `${formatDateDDMMYYYY(selected.previousPayment.paymentDate)} · ${formatINR(selected.previousPayment.amountPaise)}`
+                  : selected.lastPaymentDate
+                  ? formatDateDDMMYYYY(selected.lastPaymentDate)
+                  : 'No previous payment'}
+              </p>
+            </div>
+            <div>
+              <p className="text-slate-500">Next 30-Day Due</p>
+              <p className="font-mono font-medium text-slate-800">
+                {selected.nextPaymentDueDate ? formatDateDDMMYYYY(selected.nextPaymentDueDate) : 'Starts on payment'}
               </p>
             </div>
           </div>
