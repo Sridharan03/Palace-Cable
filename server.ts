@@ -43,6 +43,7 @@ async function ensureMigrationsApplied() {
       await prisma.customer.findFirst({ select: { id: true, whatsappConsentAt: true, lastPaymentDate: true, nextPaymentDueDate: true } });
       await prisma.billingPeriod.findFirst({ select: { id: true } });
       await prisma.calendarHolidayCache.findFirst({ select: { id: true } });
+      await prisma.paymentReversal.findFirst({ select: { id: true } });
       schemaReady = true;
     }
   } catch {
@@ -140,12 +141,13 @@ async function startServer() {
     if (process.env.DISABLE_HMR === undefined) {
       process.env.DISABLE_HMR = 'true';
     }
+    const disableHmr = process.env.DISABLE_HMR === 'true';
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
-        ws: { server: httpServer },
-        hmr: process.env.DISABLE_HMR === 'true' ? false : { server: httpServer },
+        ws: disableHmr ? false : { server: httpServer },
+        hmr: disableHmr ? false : { server: httpServer },
       },
       appType: 'spa',
     });

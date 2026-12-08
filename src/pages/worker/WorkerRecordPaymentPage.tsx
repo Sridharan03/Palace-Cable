@@ -41,11 +41,13 @@ export const WorkerRecordPaymentPage: React.FC<{
   const [upiReference, setUpiReference] = useState('');
   const [paymentDate, setPaymentDate] = useState(ist.isoDate);
   const [remarks, setRemarks] = useState('');
+  const [requiresApproval, setRequiresApproval] = useState(false);
   const [idempotencyKey, setIdempotencyKey] = useState(() => crypto.randomUUID());
 
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
   const [successPaymentId, setSuccessPaymentId] = useState<number | null>(null);
+  const [successPendingReceipt, setSuccessPendingReceipt] = useState<string | null>(null);
   const [queuedNotice, setQueuedNotice] = useState(false);
 
   useEffect(() => {
@@ -140,7 +142,7 @@ export const WorkerRecordPaymentPage: React.FC<{
 
     setSubmitting(true);
     try {
-      const res = await apiFetch<{ payment: { id: number } }>('/api/payments', {
+      const res = await apiFetch<{ payment: { id: number; status: string; receiptNumber: string } }>('/api/payments', {
         method: 'POST',
         body: JSON.stringify({
           customerId: selected.id,
@@ -149,10 +151,15 @@ export const WorkerRecordPaymentPage: React.FC<{
           upiReference: method === 'UPI' ? upiReference : null,
           paymentDate,
           remarks,
+          requiresApproval,
           idempotencyKey,
         }),
       });
-      setSuccessPaymentId(res.payment.id);
+      if (res.payment.status === 'PENDING_APPROVAL') {
+        setSuccessPendingReceipt(res.payment.receiptNumber);
+      } else {
+        setSuccessPaymentId(res.payment.id);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to record payment');
     } finally {
@@ -180,6 +187,43 @@ export const WorkerRecordPaymentPage: React.FC<{
     );
   }
 
+  if (successPendingReceipt) {
+    return (
+      <div className="bg-white border border-amber-300 rounded-2xl p-6 text-center space-y-4 max-w-md mx-auto">
+        <Clock className="w-12 h-12 text-amber-700 mx-auto" />
+        <h2 className="text-lg font-bold text-slate-900">Submitted for Owner Approval</h2>
+        <p className="text-sm text-slate-600">
+          Entry <span className="font-mono font-semibold">{successPendingReceipt}</span> for <strong>{selected?.name}</strong> (₹{amountRupees} · {method}) is saved as{' '}
+          <strong>Pending Approval</strong>. Customer balance will update once the Owner approves it, and you can cancel it anytime before approval.
+        </p>
+        <div className="flex flex-col sm:flex-row gap-2">
+          <button
+            type="button"
+            onClick={() => onNavigate('/worker/history')}
+            className="flex-1 min-h-[44px] border border-slate-300 text-slate-700 font-semibold text-xs rounded-xl cursor-pointer"
+          >
+            View My History
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setSuccessPendingReceipt(null);
+              setSelected(null);
+              setAmountRupees('');
+              setUpiReference('');
+              setRemarks('');
+              setRequiresApproval(false);
+              setIdempotencyKey(crypto.randomUUID());
+            }}
+            className="flex-1 min-h-[44px] bg-slate-900 text-white font-semibold text-xs rounded-xl cursor-pointer"
+          >
+            Record Next Entry
+          </button>
+        </div>
+      </div>
+    );
+  }
+
   if (successPaymentId) {
     return (
       <div className="space-y-4">
@@ -199,6 +243,7 @@ export const WorkerRecordPaymentPage: React.FC<{
               setAmountRupees('');
               setUpiReference('');
               setRemarks('');
+              setRequiresApproval(false);
               setIdempotencyKey(crypto.randomUUID());
             }}
             className="min-h-[44px] px-4 py-2 bg-emerald-700 text-white text-xs font-semibold rounded-xl cursor-pointer"
@@ -369,13 +414,36 @@ export const WorkerRecordPaymentPage: React.FC<{
             />
           </div>
 
+          {isOnline && (
+            <label className="flex items-start gap-2.5 p-3 rounded-xl border border-slate-200 bg-slate-50 cursor-pointer text-xs">
+              <input
+                type="checkbox"
+                checked={requiresApproval}
+                onChange={(e) => setRequiresApproval(e.target.checked)}
+                className="mt-0.5 rounded border-slate-300"
+              />
+              <div>
+                <span className="font-semibold text-slate-800">Submit as Pending Owner Approval</span>
+                <p className="text-slate-500 mt-0.5">
+                  Check this if you want the Owner to verify before applying to the customer&apos;s balance (you can cancel before approval).
+                </p>
+              </div>
+            </label>
+          )}
+
           <button
             type="submit"
             disabled={submitting}
             className="w-full min-h-[52px] flex items-center justify-center gap-2 bg-blue-700 hover:bg-blue-800 text-white font-bold text-sm rounded-xl cursor-pointer disabled:opacity-60"
           >
             <IndianRupee className="w-4 h-4" />
-            {submitting ? 'Saving Collection...' : isOnline ? 'Confirm & Generate Receipt' : 'Queue Offline (Pending Sync)'}
+            {submitting
+              ? 'Saving Collection...'
+              : !isOnline
+              ? 'Queue Offline (Pending Sync)'
+              : requiresApproval
+              ? 'Submit for Owner Approval'
+              : 'Confirm & Generate Receipt'}
           </button>
         </form>
       )}

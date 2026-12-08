@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { CheckCircle2, Megaphone, ShieldCheck, XCircle } from 'lucide-react';
+import { CheckCircle2, Megaphone, RotateCcw, ShieldCheck, X, XCircle } from 'lucide-react';
 import { apiFetch } from '../../lib/api.ts';
 import { formatDateTimeIST, formatINR } from '../../shared/date.ts';
 import { StatusText } from '../../components/ui/StatusText.tsx';
@@ -42,6 +42,26 @@ interface WorkerData {
     payment: { id: number; receiptNumber: string; amountPaise: number; method: string; customer: { customerCode: string; name: string } };
     requestedBy: { fullName: string };
   }>;
+  reversalRequests?: Array<{
+    id: number;
+    reversalTransactionId: string;
+    originalTransactionId: string;
+    amountPaise: number;
+    method: string;
+    status: 'PENDING' | 'APPROVED' | 'REJECTED';
+    reasonCategory: string | null;
+    reason: string;
+    reviewNote: string | null;
+    createdAt: string;
+    reviewedAt: string | null;
+    originalPayment: {
+      id: number;
+      receiptNumber: string;
+      customer: { id: number; customerCode: string; name: string };
+    };
+    initiatedBy: { id: number; fullName: string };
+    reviewedBy?: { id: number; fullName: string } | null;
+  }>;
 }
 
 export const WorkerMonitoringPage: React.FC = () => {
@@ -50,6 +70,14 @@ export const WorkerMonitoringPage: React.FC = () => {
   const [annTitle, setAnnTitle] = useState('');
   const [annMsg, setAnnMsg] = useState('');
   const [annSent, setAnnSent] = useState('');
+
+  const [revModal, setRevModal] = useState<{
+    item: NonNullable<WorkerData['reversalRequests']>[0];
+    decision: 'APPROVE' | 'REJECT';
+  } | null>(null);
+  const [revNote, setRevNote] = useState('');
+  const [revError, setRevError] = useState('');
+  const [revBusy, setRevBusy] = useState(false);
 
   const load = () => {
     setLoading(true);
@@ -76,6 +104,30 @@ export const WorkerMonitoringPage: React.FC = () => {
     load();
   };
 
+  const submitReversalDecision = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!revModal) return;
+    setRevBusy(true);
+    setRevError('');
+    try {
+      const endpoint =
+        revModal.decision === 'APPROVE'
+          ? `/api/payments/reversals/${revModal.item.id}/approve`
+          : `/api/payments/reversals/${revModal.item.id}/reject`;
+      await apiFetch(endpoint, {
+        method: 'POST',
+        body: JSON.stringify({ reviewNote: revNote || (revModal.decision === 'APPROVE' ? 'Approved by owner' : '') }),
+      });
+      setRevModal(null);
+      setRevNote('');
+      load();
+    } catch (err) {
+      setRevError(err instanceof Error ? err.message : 'Action failed');
+    } finally {
+      setRevBusy(false);
+    }
+  };
+
   const sendAnnouncement = async (e: React.FormEvent) => {
     e.preventDefault();
     await apiFetch('/api/admin/announcements', {
@@ -91,11 +143,13 @@ export const WorkerMonitoringPage: React.FC = () => {
   if (loading && !data) return <div className="bg-white border border-slate-200 rounded-xl p-8 text-sm text-slate-500">Loading worker telemetry...</div>;
   if (!data) return null;
 
+  const reversalRequests = data.reversalRequests || [];
+
   return (
     <div className="space-y-6">
       <div>
         <h1 className="text-xl font-bold text-slate-900">Worker Monitoring &amp; Reconciliation</h1>
-        <p className="text-xs text-slate-500 mt-0.5">Verify daily worker cash/UPI handoffs and review correction requests</p>
+        <p className="text-xs text-slate-500 mt-0.5">Verify daily worker cash/UPI handoffs and review reversal &amp; correction requests</p>
       </div>
 
       {/* Worker Performance Cards */}
@@ -130,6 +184,72 @@ export const WorkerMonitoringPage: React.FC = () => {
             </div>
           </div>
         ))}
+      </div>
+
+      {/* Payment Reversal Requests */}
+      <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+        <div className="px-5 py-3.5 border-b border-slate-200 flex items-center gap-2">
+          <RotateCcw className="w-4 h-4 text-amber-700" />
+          <h3 className="text-sm font-semibold text-slate-900">Payment Reversal Requests</h3>
+        </div>
+        <div className="divide-y divide-slate-100">
+          {reversalRequests.length === 0 ? (
+            <p className="px-5 py-6 text-xs text-slate-500">No payment reversal requests submitted.</p>
+          ) : (
+            reversalRequests.map((rv) => (
+              <div key={rv.id} className="p-4 flex flex-wrap items-center justify-between gap-4">
+                <div className="space-y-1 text-xs">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-mono font-semibold text-slate-900">{rv.reversalTransactionId}</span>
+                    <span className="font-mono text-slate-500">({rv.originalPayment.receiptNumber})</span>
+                    <span className="text-slate-700 font-medium">
+                      {rv.originalPayment.customer.name} ({rv.originalPayment.customer.customerCode})
+                    </span>
+                    <StatusText status={rv.status} />
+                  </div>
+                  <p className="text-slate-700">
+                    Amount: <strong className="font-mono">{formatINR(rv.amountPaise)} ({rv.method})</strong>
+                    {rv.reasonCategory && <span className="text-slate-500"> · {rv.reasonCategory.replace(/_/g, ' ')}</span>}
+                  </p>
+                  <p className="text-slate-500">
+                    Reason: {rv.reason} · By {rv.initiatedBy.fullName} · {formatDateTimeIST(rv.createdAt)}
+                  </p>
+                  {rv.reviewNote && (
+                    <p className="text-slate-600">Owner Note: {rv.reviewNote}</p>
+                  )}
+                </div>
+                {rv.status === 'PENDING' && (
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRevModal({ item: rv, decision: 'APPROVE' });
+                        setRevNote('');
+                        setRevError('');
+                      }}
+                      className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-white bg-emerald-700 rounded-lg hover:bg-emerald-800 cursor-pointer"
+                    >
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                      Approve Reversal
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRevModal({ item: rv, decision: 'REJECT' });
+                        setRevNote('');
+                        setRevError('');
+                      }}
+                      className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-red-700 border border-red-300 rounded-lg hover:bg-red-50 cursor-pointer"
+                    >
+                      <XCircle className="w-3.5 h-3.5" />
+                      Reject Reversal
+                    </button>
+                  </div>
+                )}
+              </div>
+            ))
+          )}
+        </div>
       </div>
 
       {/* Correction Requests */}
@@ -262,6 +382,52 @@ export const WorkerMonitoringPage: React.FC = () => {
           </button>
         </div>
       </form>
+
+      {/* Approve / Reject Reversal Confirmation Modal */}
+      {revModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
+          <form onSubmit={submitReversalDecision} className="w-full max-w-md bg-white border border-slate-200 rounded-xl p-6 space-y-4 shadow-xl">
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-semibold text-slate-900">
+                {revModal.decision === 'APPROVE' ? 'Approve Payment Reversal' : 'Reject Reversal Request'}
+              </h3>
+              <button type="button" onClick={() => setRevModal(null)} className="text-slate-400 cursor-pointer"><X className="w-4 h-4" /></button>
+            </div>
+            <div className="p-3 bg-slate-50 rounded-lg text-xs space-y-1">
+              <p className="font-mono font-semibold text-slate-900">{revModal.item.reversalTransactionId} · {revModal.item.originalPayment.receiptNumber}</p>
+              <p className="text-slate-600">{revModal.item.originalPayment.customer.name} · {formatINR(revModal.item.amountPaise)} ({revModal.item.method})</p>
+              <p className="text-slate-700">Worker Reason: &ldquo;{revModal.item.reason}&rdquo;</p>
+            </div>
+            {revError && <div className="rounded bg-red-50 border border-red-200 p-2.5 text-xs text-red-700">{revError}</div>}
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                {revModal.decision === 'REJECT' ? 'Mandatory Rejection Reason *' : 'Approval Note (Optional)'}
+              </label>
+              <textarea
+                required={revModal.decision === 'REJECT'}
+                minLength={revModal.decision === 'REJECT' ? 3 : 0}
+                rows={3}
+                value={revNote}
+                onChange={(e) => setRevNote(e.target.value)}
+                placeholder={revModal.decision === 'REJECT' ? 'Explain why this reversal is rejected...' : 'Optional approval remark...'}
+                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+              />
+            </div>
+            <div className="flex justify-end gap-2">
+              <button type="button" onClick={() => setRevModal(null)} className="px-4 py-2 text-xs border border-slate-300 rounded-lg cursor-pointer">Cancel</button>
+              <button
+                type="submit"
+                disabled={revBusy}
+                className={`px-4 py-2 text-xs font-semibold text-white rounded-lg cursor-pointer disabled:opacity-50 ${
+                  revModal.decision === 'APPROVE' ? 'bg-emerald-700 hover:bg-emerald-800' : 'bg-red-700 hover:bg-red-800'
+                }`}
+              >
+                {revBusy ? 'Processing...' : revModal.decision === 'APPROVE' ? 'Confirm Reversal' : 'Confirm Reject'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
     </div>
   );
 };

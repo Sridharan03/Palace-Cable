@@ -367,13 +367,14 @@ export const CustomerDetailPage: React.FC<{
                   <th className="px-4 py-2 font-semibold">Receipt</th>
                   <th className="px-4 py-2 font-semibold">Date</th>
                   <th className="px-4 py-2 font-semibold">Method</th>
+                  <th className="px-4 py-2 font-semibold">Status</th>
                   <th className="px-4 py-2 font-semibold text-right">Amount</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
                 {c.payments.length === 0 ? (
                   <tr>
-                    <td colSpan={4} className="px-4 py-6 text-center text-xs text-slate-500">No payments recorded yet.</td>
+                    <td colSpan={5} className="px-4 py-6 text-center text-xs text-slate-500">No payments recorded yet.</td>
                   </tr>
                 ) : (
                   c.payments.map((p) => (
@@ -389,7 +390,10 @@ export const CustomerDetailPage: React.FC<{
                       </td>
                       <td className="px-4 py-2 font-mono text-xs text-slate-600 tabular-nums">{formatDateTimeIST(p.paymentDate)}</td>
                       <td className="px-4 py-2 text-xs text-slate-700">{p.method} · {p.collectedBy.fullName}</td>
-                      <td className="px-4 py-2 text-right font-mono font-semibold tabular-nums">{formatINR(p.amountPaise)}</td>
+                      <td className="px-4 py-2"><StatusText status={p.status} /></td>
+                      <td className={`px-4 py-2 text-right font-mono font-semibold tabular-nums ${['REVERSED', 'CANCELLED', 'REJECTED', 'VOIDED'].includes(p.status) ? 'text-slate-400 line-through' : ''}`}>
+                        {formatINR(p.amountPaise)}
+                      </td>
                     </tr>
                   ))
                 )}

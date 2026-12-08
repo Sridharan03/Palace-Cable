@@ -62,7 +62,7 @@ router.get('/workers', requireAuth, requireRole('OWNER'), async (_req, res) => {
   const { start: todayStart, end: todayEnd } = istDateRangeToUTC(ist.isoDate);
   const weekStart = istDateRangeToUTC(getISTParts(new Date(Date.now() - 6 * 86400000)).isoDate).start;
 
-  const [workers, sessions, correctionRequests, allMonthPayments] = await Promise.all([
+  const [workers, sessions, correctionRequests, reversalRequests, allMonthPayments] = await Promise.all([
     prisma.user.findMany({
       where: { role: { name: 'WORKER' } },
       select: { id: true, username: true, email: true, fullName: true, phone: true, isActive: true, lastLoginAt: true },
@@ -81,6 +81,20 @@ router.get('/workers', requireAuth, requireRole('OWNER'), async (_req, res) => {
         payment: { include: { customer: { select: { customerCode: true, name: true } } } },
         requestedBy: { select: { fullName: true } },
         reviewedBy: { select: { fullName: true } },
+      },
+      orderBy: { createdAt: 'desc' },
+      take: 30,
+    }),
+    prisma.paymentReversal.findMany({
+      include: {
+        originalPayment: {
+          include: {
+            customer: { select: { id: true, customerCode: true, name: true } },
+            collectedBy: { select: { id: true, fullName: true } },
+          },
+        },
+        initiatedBy: { select: { id: true, fullName: true } },
+        reviewedBy: { select: { id: true, fullName: true } },
       },
       orderBy: { createdAt: 'desc' },
       take: 30,
@@ -112,7 +126,7 @@ router.get('/workers', requireAuth, requireRole('OWNER'), async (_req, res) => {
     };
   });
 
-  return res.json({ workerStats, sessions, correctionRequests });
+  return res.json({ workerStats, sessions, correctionRequests, reversalRequests });
 });
 
 router.post('/sessions/:id/verify', requireAuth, requireRole('OWNER'), async (req: AuthedRequest, res) => {

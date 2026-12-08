@@ -81,10 +81,29 @@ export default defineConfig(() => {
           ],
         },
         devOptions: {
-          enabled: true,
+          enabled: false,
           type: 'module',
         },
       }),
+      {
+        name: 'disable-hmr-client-ws',
+        apply: 'serve',
+        enforce: 'pre',
+        transform(code: string, id: string) {
+          if (process.env.DISABLE_HMR === 'true' && id.replace(/\\/g, '/').endsWith('vite/dist/client/client.mjs')) {
+            const startIdx = code.indexOf('const transport = normalizeModuleRunnerTransport(');
+            const endIdx = code.indexOf('let willUnload = false;');
+            if (startIdx !== -1 && endIdx !== -1 && endIdx > startIdx) {
+              return (
+                code.slice(0, startIdx) +
+                'const transport = normalizeModuleRunnerTransport({\n  async connect() {},\n  async disconnect() {},\n  send() {},\n});\n' +
+                code.slice(endIdx)
+              );
+            }
+          }
+          return undefined;
+        },
+      },
       {
         name: 'copy-unbundled-src-assets',
         apply: 'build',
@@ -107,6 +126,7 @@ export default defineConfig(() => {
       },
     },
     server: {
+      ws: process.env.DISABLE_HMR === 'true' ? (false as const) : undefined,
       hmr: process.env.DISABLE_HMR !== 'true',
       watch: process.env.DISABLE_HMR === 'true' ? null : {},
     },

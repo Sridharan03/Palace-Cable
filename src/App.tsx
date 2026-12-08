@@ -180,6 +180,7 @@ export default function App() {
           <PaymentsRegisterPage
             mode="daily"
             onOpenReceipt={(id) => navigate(`/owner/receipt/${id}`)}
+            onNavigate={navigate}
           />
         );
       }
@@ -189,6 +190,7 @@ export default function App() {
           <PaymentsRegisterPage
             mode="history"
             onOpenReceipt={(id) => navigate(`/owner/receipt/${id}`)}
+            onNavigate={navigate}
           />
         );
       }
@@ -198,6 +200,7 @@ export default function App() {
           <PaymentsRegisterPage
             mode="receipts"
             onOpenReceipt={(id) => navigate(`/owner/receipt/${id}`)}
+            onNavigate={navigate}
           />
         );
       }
@@ -335,6 +338,7 @@ export default function App() {
         <WorkerCollectionsListPage
           mode="today"
           onOpenReceipt={(id) => navigate(`/worker/receipt/${id}`)}
+          onRecordReplacement={() => navigate('/worker/collect')}
         />
       );
     }
@@ -344,6 +348,7 @@ export default function App() {
         <WorkerCollectionsListPage
           mode="history"
           onOpenReceipt={(id) => navigate(`/worker/receipt/${id}`)}
+          onRecordReplacement={() => navigate('/worker/collect')}
         />
       );
     }

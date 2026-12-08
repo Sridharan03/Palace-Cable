@@ -42,6 +42,11 @@ model User {
   auditLogs            AuditLog[]
   notifications        Notification[]
   backupsCreated       BackupRecord[]
+  cancelledPayments    Payment[]            @relation("CancelledPayments")
+  approvedPayments     Payment[]            @relation("ApprovedPayments")
+  reversedPayments     Payment[]            @relation("ReversedPayments")
+  initiatedReversals   PaymentReversal[]    @relation("InitiatedReversals")
+  reviewedReversals    PaymentReversal[]    @relation("ReviewedReversals")
   createdAt            DateTime             @default(now())
   updatedAt            DateTime             @updatedAt
 
@@ -116,6 +121,7 @@ model Customer {
   whatsappMessages           WhatsAppMessage[]
   consentHistory             WhatsAppConsentLog[]
   supportTickets             SupportTicket[]
+  paymentReversals           PaymentReversal[]
   createdAt                  DateTime               @default(now())
   updatedAt                  DateTime               @updatedAt
 
@@ -219,12 +225,26 @@ model Payment {
   upiReference           String?
   paymentDate            DateTime
   remarks                String?
-  status                 String              @default("CONFIRMED") // CONFIRMED | FLAGGED | CORRECTED | VOIDED
+  status                 String              @default("CONFIRMED") // PENDING_APPROVAL | CONFIRMED | FLAGGED | CORRECTED | VOIDED | CANCELLED | REJECTED | REVERSED
+  reversalStatus         String              @default("NONE") // NONE | PENDING_APPROVAL | CANCELLATION_REQUESTED | CANCELLED | REJECTED | REVERSAL_REQUESTED | REVERSED | REVERSAL_REJECTED
   flagReason             String?
   correctedFromPaymentId Int?
+  cancelledById          Int?
+  cancelledBy            User?               @relation("CancelledPayments", fields: [cancelledById], references: [id])
+  cancelledAt            DateTime?
+  cancelReason           String?
+  approvedById           Int?
+  approvedBy             User?               @relation("ApprovedPayments", fields: [approvedById], references: [id])
+  approvedAt             DateTime?
+  reversedById           Int?
+  reversedBy             User?               @relation("ReversedPayments", fields: [reversedById], references: [id])
+  reversedAt             DateTime?
+  reversalReason         String?
+  reversalTransactionId  String?
   allocations            PaymentAllocation[]
   credits                CustomerCredit[]
   correctionRequests     CorrectionRequest[]
+  reversals              PaymentReversal[]
   createdAt              DateTime            @default(now())
   updatedAt              DateTime            @updatedAt
 
@@ -233,6 +253,36 @@ model Payment {
   @@index([accountingMonth])
   @@index([paymentDate])
   @@index([status])
+  @@index([reversalStatus])
+}
+
+model PaymentReversal {
+  id                    Int       @id @default(autoincrement())
+  reversalTransactionId String    @unique
+  originalPaymentId     Int
+  originalPayment       Payment   @relation(fields: [originalPaymentId], references: [id], onDelete: Cascade)
+  originalTransactionId String
+  customerId            Int
+  customer              Customer  @relation(fields: [customerId], references: [id])
+  amountPaise           Int
+  method                String    // CASH | UPI
+  requestType           String    @default("REVERSAL") // REVERSAL | CANCELLATION
+  status                String    @default("PENDING") // PENDING | APPROVED | REJECTED
+  reasonCategory        String?   // WRONG_CUSTOMER | WRONG_AMOUNT | DUPLICATE_ENTRY | WRONG_METHOD | OTHER
+  reason                String
+  reviewNote            String?
+  initiatedById         Int
+  initiatedBy           User      @relation("InitiatedReversals", fields: [initiatedById], references: [id])
+  initiatedByRole       String
+  reviewedById          Int?
+  reviewedBy            User?     @relation("ReviewedReversals", fields: [reviewedById], references: [id])
+  reviewedAt            DateTime?
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+
+  @@index([originalPaymentId])
+  @@index([status])
+  @@index([customerId])
 }
 
 model PaymentAllocation {

@@ -11,9 +11,14 @@ import {
   rupeesToPaise,
 } from '../../shared/date.ts';
 import {
+  approvePendingPaymentTx,
+  cancelOrRejectPendingPaymentTx,
+  executeOrApproveReversalTx,
   flagOrCorrectOrVoidPaymentTx,
   getCustomerCurrentBalance,
   recordPaymentTx,
+  rejectPaymentReversalTx,
+  requestPaymentReversalTx,
 } from '../services/ledgerService.ts';
 import { triggerPaymentReceiptWhatsApp } from '../services/whatsappService.ts';
 
@@ -27,6 +32,7 @@ const createPaymentSchema = z.object({
   paymentDate: z.string().optional(),
   remarks: z.string().trim().optional().nullable(),
   idempotencyKey: z.string().min(8),
+  requiresApproval: z.boolean().optional(),
 });
 
 router.get('/sessions/today', requireAuth, async (req: AuthedRequest, res) => {
@@ -84,15 +90,21 @@ router.get('/', requireAuth, async (req: AuthedRequest, res) => {
   const page = Math.max(1, Number(req.query.page || 1));
   const pageSize = Math.min(200, Math.max(10, Number(req.query.pageSize || 30)));
 
-  const where: Record<string, unknown> = {};
+  const baseWhere: Record<string, unknown> = {};
   if (req.authUser!.role === 'WORKER') {
-    where.collectedById = req.authUser!.id;
+    baseWhere.collectedById = req.authUser!.id;
   } else if (workerId) {
-    where.collectedById = workerId;
+    baseWhere.collectedById = workerId;
   }
 
+  const where: Record<string, unknown> = { ...baseWhere };
   if (method !== 'ALL') where.method = method;
-  if (status !== 'ALL') where.status = status;
+  if (status === 'REVERSAL_REQUESTED') {
+    where.reversalStatus = 'REVERSAL_REQUESTED';
+    where.status = { in: ['CONFIRMED', 'FLAGGED'] };
+  } else if (status !== 'ALL') {
+    where.status = status;
+  }
   if (month) where.accountingMonth = month;
   if (date) {
     const { start, end } = istDateRangeToUTC(date);
@@ -103,6 +115,7 @@ router.get('/', requireAuth, async (req: AuthedRequest, res) => {
     where.OR = [
       { receiptNumber: { contains: search } },
       { transactionId: { contains: search } },
+      { reversalTransactionId: { contains: search } },
       { upiReference: { contains: search } },
       { customer: { name: { contains: search } } },
       { customer: { customerCode: { contains: search } } },
@@ -110,21 +123,43 @@ router.get('/', requireAuth, async (req: AuthedRequest, res) => {
     ];
   }
 
-  const [total, payments, aggregates] = await Promise.all([
+  // Only CONFIRMED and FLAGGED payments count toward effective totals
+  const aggregateWhere: Record<string, unknown> = { ...where };
+  if (status === 'ALL') {
+    aggregateWhere.status = { in: ['CONFIRMED', 'FLAGGED'] };
+  } else if (status !== 'CONFIRMED' && status !== 'FLAGGED' && status !== 'REVERSAL_REQUESTED') {
+    aggregateWhere.status = '__NONE__';
+  }
+
+  const [total, payments, aggregates, pendingApprovalCount, reversalRequestedCount] = await Promise.all([
     prisma.payment.count({ where }),
     prisma.payment.findMany({
       where,
       include: {
         customer: { select: { id: true, customerCode: true, name: true, mobile: true, area: true } },
         collectedBy: { select: { id: true, fullName: true, username: true } },
+        cancelledBy: { select: { id: true, fullName: true } },
+        approvedBy: { select: { id: true, fullName: true } },
+        reversedBy: { select: { id: true, fullName: true } },
+        reversals: {
+          include: {
+            initiatedBy: { select: { id: true, fullName: true } },
+            reviewedBy: { select: { id: true, fullName: true } },
+          },
+          orderBy: { createdAt: 'desc' },
+        },
       },
-      orderBy: { paymentDate: 'desc' },
+      orderBy: [{ paymentDate: 'desc' }, { id: 'desc' }],
       skip: (page - 1) * pageSize,
       take: pageSize,
     }),
     prisma.payment.findMany({
-      where: { ...where, status: { in: ['CONFIRMED', 'FLAGGED'] } },
+      where: aggregateWhere,
       select: { amountPaise: true, method: true },
+    }),
+    prisma.payment.count({ where: { ...baseWhere, status: 'PENDING_APPROVAL' } }),
+    prisma.payment.count({
+      where: { ...baseWhere, reversalStatus: 'REVERSAL_REQUESTED', status: { in: ['CONFIRMED', 'FLAGGED'] } },
     }),
   ]);
 
@@ -142,6 +177,8 @@ router.get('/', requireAuth, async (req: AuthedRequest, res) => {
       upiTotalPaise,
       totalCollectedPaise: cashTotalPaise + upiTotalPaise,
       validCount: aggregates.length,
+      pendingApprovalCount,
+      reversalRequestedCount,
     },
   });
 });
@@ -156,11 +193,21 @@ router.get('/:id', requireAuth, async (req: AuthedRequest, res) => {
     include: {
       customer: true,
       collectedBy: { select: { id: true, fullName: true, username: true, phone: true } },
+      cancelledBy: { select: { id: true, fullName: true } },
+      approvedBy: { select: { id: true, fullName: true } },
+      reversedBy: { select: { id: true, fullName: true } },
       allocations: { include: { invoice: true } },
       correctionRequests: {
         include: {
           requestedBy: { select: { fullName: true } },
           reviewedBy: { select: { fullName: true } },
+        },
+        orderBy: { createdAt: 'desc' },
+      },
+      reversals: {
+        include: {
+          initiatedBy: { select: { id: true, fullName: true } },
+          reviewedBy: { select: { id: true, fullName: true } },
         },
         orderBy: { createdAt: 'desc' },
       },
@@ -172,6 +219,19 @@ router.get('/:id', requireAuth, async (req: AuthedRequest, res) => {
     return res.status(403).json({ error: 'Access denied' });
   }
 
+  const reversalIds = payment.reversals.map((r) => String(r.id));
+  const auditLogs = await prisma.auditLog.findMany({
+    where: {
+      OR: [
+        { entityType: 'Payment', entityId: String(payment.id) },
+        ...(reversalIds.length > 0 ? [{ entityType: 'PaymentReversal', entityId: { in: reversalIds } }] : []),
+      ],
+    },
+    include: { user: { select: { id: true, fullName: true } } },
+    orderBy: { createdAt: 'desc' },
+    take: 30,
+  });
+
   const settings = await prisma.businessSettings.findUnique({ where: { id: 1 } });
   const balance = await getCustomerCurrentBalance(payment.customerId, payment.accountingMonth);
 
@@ -181,12 +241,14 @@ router.get('/:id', requireAuth, async (req: AuthedRequest, res) => {
     customer: payment.customer.customerCode,
     amountINR: payment.amountPaise / 100,
     method: payment.method,
+    status: payment.status,
     date: formatDateTimeIST(payment.paymentDate),
   });
   const qrDataUrl = await QRCode.toDataURL(qrPayload, { width: 140, margin: 1 });
 
   return res.json({
     payment,
+    auditLogs,
     business: settings,
     remainingBalancePaise: balance?.remainingDuePaise ?? 0,
     creditBalancePaise: balance?.creditBalancePaise ?? 0,
@@ -204,7 +266,6 @@ router.post('/', requireAuth, async (req: AuthedRequest, res) => {
     const d = parsed.data;
     let parsedDate = new Date();
     if (d.paymentDate) {
-      // If YYYY-MM-DD, preserve current IST time of day or noon IST
       if (/^\d{4}-\d{2}-\d{2}$/.test(d.paymentDate)) {
         const nowIst = getISTParts();
         const t = `${String(nowIst.hour).padStart(2, '0')}:${String(nowIst.minute).padStart(2, '0')}:${String(nowIst.second).padStart(2, '0')}`;
@@ -225,16 +286,190 @@ router.post('/', requireAuth, async (req: AuthedRequest, res) => {
       paymentDate: parsedDate,
       remarks: d.remarks,
       idempotencyKey: d.idempotencyKey,
+      requiresApproval: Boolean(d.requiresApproval),
       ipAddress: req.ip,
     });
 
-    if (!result.duplicate && result.payment?.id) {
+    if (!result.duplicate && result.payment?.id && result.payment.status === 'CONFIRMED') {
       void triggerPaymentReceiptWhatsApp(result.payment.id, req.authUser!.id);
     }
 
     return res.status(result.duplicate ? 200 : 201).json(result);
   } catch (err) {
     return res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to record payment' });
+  }
+});
+
+// Owner approves a pending payment entry -> CONFIRMED + updates balances/allocations
+router.post('/:id/approve', requireAuth, requireRole('OWNER'), async (req: AuthedRequest, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id)) return res.status(400).json({ error: 'Invalid payment ID' });
+  try {
+    const result = await approvePendingPaymentTx({
+      paymentId: id,
+      ownerId: req.authUser!.id,
+      ipAddress: req.ip,
+    });
+    if (result.payment?.id) {
+      void triggerPaymentReceiptWhatsApp(result.payment.id, req.authUser!.id);
+    }
+    return res.json(result);
+  } catch (err) {
+    return res.status(400).json({ error: err instanceof Error ? err.message : 'Approval failed' });
+  }
+});
+
+// Worker (own pending) or Owner (any pending) cancels a pending entry
+router.post('/:id/cancel', requireAuth, async (req: AuthedRequest, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id)) return res.status(400).json({ error: 'Invalid payment ID' });
+  const schema = z.object({
+    reason: z.string().trim().min(3, 'Please provide a reason (min 3 characters) to cancel entry'),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Reason is required' });
+  }
+  try {
+    const result = await cancelOrRejectPendingPaymentTx({
+      paymentId: id,
+      action: 'CANCEL',
+      reason: parsed.data.reason,
+      actorId: req.authUser!.id,
+      actorRole: req.authUser!.role,
+      ipAddress: req.ip,
+    });
+    return res.json(result);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Cancel failed';
+    return res.status(msg.includes('only cancel their own') ? 403 : 400).json({ error: msg });
+  }
+});
+
+// Owner rejects a pending entry
+router.post('/:id/reject', requireAuth, requireRole('OWNER'), async (req: AuthedRequest, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id)) return res.status(400).json({ error: 'Invalid payment ID' });
+  const schema = z.object({
+    reason: z.string().trim().min(3, 'Please provide a reason (min 3 characters) to reject entry'),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Reason is required' });
+  }
+  try {
+    const result = await cancelOrRejectPendingPaymentTx({
+      paymentId: id,
+      action: 'REJECT',
+      reason: parsed.data.reason,
+      actorId: req.authUser!.id,
+      actorRole: 'OWNER',
+      ipAddress: req.ip,
+    });
+    return res.json(result);
+  } catch (err) {
+    return res.status(400).json({ error: err instanceof Error ? err.message : 'Reject failed' });
+  }
+});
+
+// Worker (own confirmed) or Owner requests reversal of an approved entry
+router.post('/:id/request-reversal', requireAuth, async (req: AuthedRequest, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id)) return res.status(400).json({ error: 'Invalid payment ID' });
+  const schema = z.object({
+    reasonCategory: z
+      .enum(['WRONG_CUSTOMER', 'WRONG_AMOUNT', 'DUPLICATE_ENTRY', 'WRONG_METHOD', 'OTHER'])
+      .optional(),
+    reason: z.string().trim().min(3, 'Please provide a clear reason for reversal'),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Reason is required' });
+  }
+  try {
+    const result = await requestPaymentReversalTx({
+      paymentId: id,
+      reasonCategory: parsed.data.reasonCategory,
+      reason: parsed.data.reason,
+      actorId: req.authUser!.id,
+      actorRole: req.authUser!.role,
+      actorName: req.authUser!.fullName,
+      ipAddress: req.ip,
+    });
+    return res.status(201).json(result);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Reversal request failed';
+    return res.status(msg.includes('only request reversal') ? 403 : 400).json({ error: msg });
+  }
+});
+
+// Owner directly reverses a confirmed/flagged entry
+router.post('/:id/reverse', requireAuth, requireRole('OWNER'), async (req: AuthedRequest, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id)) return res.status(400).json({ error: 'Invalid payment ID' });
+  const schema = z.object({
+    reasonCategory: z
+      .enum(['WRONG_CUSTOMER', 'WRONG_AMOUNT', 'DUPLICATE_ENTRY', 'WRONG_METHOD', 'OTHER'])
+      .optional(),
+    reason: z.string().trim().min(3, 'A mandatory reason (min 3 characters) is required for reversal'),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Reason is required' });
+  }
+  try {
+    const result = await executeOrApproveReversalTx({
+      paymentId: id,
+      reasonCategory: parsed.data.reasonCategory,
+      reason: parsed.data.reason,
+      ownerId: req.authUser!.id,
+      ipAddress: req.ip,
+    });
+    return res.json(result);
+  } catch (err) {
+    return res.status(400).json({ error: err instanceof Error ? err.message : 'Reversal failed' });
+  }
+});
+
+// Owner approves a worker reversal request
+router.post('/reversals/:reversalId/approve', requireAuth, requireRole('OWNER'), async (req: AuthedRequest, res) => {
+  const reversalId = Number(req.params.reversalId);
+  if (!Number.isInteger(reversalId)) return res.status(400).json({ error: 'Invalid reversal ID' });
+  const reviewNote = typeof req.body?.reviewNote === 'string' ? req.body.reviewNote.trim() : undefined;
+  try {
+    const result = await executeOrApproveReversalTx({
+      reversalId,
+      reviewNote,
+      ownerId: req.authUser!.id,
+      ipAddress: req.ip,
+    });
+    return res.json(result);
+  } catch (err) {
+    return res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to approve reversal' });
+  }
+});
+
+// Owner rejects a worker reversal request
+router.post('/reversals/:reversalId/reject', requireAuth, requireRole('OWNER'), async (req: AuthedRequest, res) => {
+  const reversalId = Number(req.params.reversalId);
+  if (!Number.isInteger(reversalId)) return res.status(400).json({ error: 'Invalid reversal ID' });
+  const schema = z.object({
+    reviewNote: z.string().trim().min(3, 'A mandatory reason is required to reject a reversal request'),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Reason is required' });
+  }
+  try {
+    const result = await rejectPaymentReversalTx({
+      reversalId,
+      reviewNote: parsed.data.reviewNote,
+      ownerId: req.authUser!.id,
+      ipAddress: req.ip,
+    });
+    return res.json(result);
+  } catch (err) {
+    return res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to reject reversal' });
   }
 });
 

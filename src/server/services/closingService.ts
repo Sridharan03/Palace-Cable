@@ -55,6 +55,16 @@ export async function prepareMonthEndClosing(accountingMonth: string, actorId: n
     include: { payment: { include: { customer: true } } },
   });
 
+  const pendingReversals = await prisma.paymentReversal.findMany({
+    where: { status: 'PENDING', originalPayment: { accountingMonth } },
+    include: { originalPayment: { include: { customer: true } } },
+  });
+
+  const pendingApprovalPayments = await prisma.payment.findMany({
+    where: { accountingMonth, status: 'PENDING_APPROVAL' },
+    include: { customer: true },
+  });
+
   const unverifiedSessions = await prisma.collectionSession.findMany({
     where: {
       sessionDate: { startsWith: accountingMonth },
@@ -148,6 +158,26 @@ export async function prepareMonthEndClosing(accountingMonth: string, actorId: n
       title: `Pending correction request on ${cr.payment.receiptNumber}`,
       detail: cr.reason,
       entityId: cr.id,
+    });
+  }
+
+  for (const rv of pendingReversals) {
+    exceptions.push({
+      type: 'PENDING_REVERSAL',
+      severity: 'CRITICAL',
+      title: `Pending reversal request ${rv.reversalTransactionId} on ${rv.originalPayment.receiptNumber}`,
+      detail: `${rv.originalPayment.customer.name}: ${rv.reason}`,
+      entityId: rv.id,
+    });
+  }
+
+  for (const pp of pendingApprovalPayments) {
+    exceptions.push({
+      type: 'PENDING_PAYMENT_APPROVAL',
+      severity: 'WARNING',
+      title: `Pending payment approval ${pp.receiptNumber}`,
+      detail: `₹${(pp.amountPaise / 100).toFixed(0)} from ${pp.customer.name} awaiting owner approval.`,
+      entityId: pp.id,
     });
   }
 

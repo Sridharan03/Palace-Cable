@@ -1,42 +1,112 @@
 import React, { useEffect, useState } from 'react';
-import { CheckCircle2, Flag, KeyRound, LogOut, Printer, Send, X } from 'lucide-react';
+import {
+  Ban,
+  CheckCircle2,
+  Eye,
+  Flag,
+  KeyRound,
+  LogOut,
+  Printer,
+  RotateCcw,
+  Send,
+  X,
+} from 'lucide-react';
 import { apiFetch } from '../../lib/api.ts';
 import { formatDateTimeIST, formatINR, getISTParts } from '../../shared/date.ts';
 import { StatusText } from '../../components/ui/StatusText.tsx';
 import { useAuth } from '../../context/AuthContext.tsx';
 import { PWAInstallButton } from '../../components/PWAInstallButton.tsx';
 
+interface ReversalRecord {
+  id: number;
+  reversalTransactionId: string;
+  originalTransactionId: string;
+  amountPaise: number;
+  method: string;
+  status: 'PENDING' | 'APPROVED' | 'REJECTED';
+  reasonCategory: string | null;
+  reason: string;
+  reviewNote: string | null;
+  reviewedAt: string | null;
+  createdAt: string;
+  initiatedBy?: { id: number; fullName: string };
+  reviewedBy?: { id: number; fullName: string } | null;
+}
+
 interface WorkerPayment {
   id: number;
+  transactionId: string;
   receiptNumber: string;
   amountPaise: number;
   method: 'CASH' | 'UPI';
   upiReference: string | null;
   paymentDate: string;
   status: string;
+  reversalStatus?: string;
+  cancelReason?: string | null;
+  cancelledAt?: string | null;
+  reversalReason?: string | null;
+  reversedAt?: string | null;
+  reversalTransactionId?: string | null;
   customer: { customerCode: string; name: string; area: string };
+  cancelledBy?: { fullName: string } | null;
+  approvedBy?: { fullName: string } | null;
+  reversedBy?: { fullName: string } | null;
+  reversals?: ReversalRecord[];
 }
+
+const REASON_CATEGORIES = [
+  { value: 'WRONG_CUSTOMER', label: 'Wrong Customer Selected' },
+  { value: 'WRONG_AMOUNT', label: 'Incorrect Payment Amount' },
+  { value: 'DUPLICATE_ENTRY', label: 'Duplicate Payment Entry' },
+  { value: 'WRONG_METHOD', label: 'Wrong Payment Method (Cash/UPI)' },
+  { value: 'OTHER', label: 'Other Reason' },
+] as const;
 
 export const WorkerCollectionsListPage: React.FC<{
   mode: 'today' | 'history';
   onOpenReceipt: (id: number) => void;
-}> = ({ mode, onOpenReceipt }) => {
+  onRecordReplacement?: () => void;
+}> = ({ mode, onOpenReceipt, onRecordReplacement }) => {
   const ist = getISTParts();
+  const [statusFilter, setStatusFilter] = useState('ALL');
   const [payments, setPayments] = useState<WorkerPayment[]>([]);
-  const [summary, setSummary] = useState({ cashTotalPaise: 0, upiTotalPaise: 0, totalCollectedPaise: 0 });
+  const [summary, setSummary] = useState({
+    cashTotalPaise: 0,
+    upiTotalPaise: 0,
+    totalCollectedPaise: 0,
+    pendingApprovalCount: 0,
+    reversalRequestedCount: 0,
+  });
   const [session, setSession] = useState<{ id: number; status: string } | null>(null);
   const [loading, setLoading] = useState(true);
   const [submittedMsg, setSubmittedMsg] = useState('');
+  const [feedbackMsg, setFeedbackMsg] = useState('');
+  const [feedbackError, setFeedbackError] = useState('');
 
+  // Correction modal
   const [corrTarget, setCorrTarget] = useState<WorkerPayment | null>(null);
   const [reqAmount, setReqAmount] = useState(0);
   const [reqMethod, setReqMethod] = useState<'CASH' | 'UPI'>('CASH');
   const [reqReason, setReqReason] = useState('');
-  const [corrMsg, setCorrMsg] = useState('');
+
+  // Cancel Pending Entry modal
+  const [cancelTarget, setCancelTarget] = useState<WorkerPayment | null>(null);
+  const [cancelReason, setCancelReason] = useState('');
+  const [cancelSubmitting, setCancelSubmitting] = useState(false);
+
+  // Request Reversal modal
+  const [reversalTarget, setReversalTarget] = useState<WorkerPayment | null>(null);
+  const [reversalCategory, setReversalCategory] = useState<string>('WRONG_CUSTOMER');
+  const [reversalReason, setReversalReason] = useState('');
+  const [reversalSubmitting, setReversalSubmitting] = useState(false);
+
+  // View Reversal / Cancellation Status modal
+  const [statusTarget, setStatusTarget] = useState<WorkerPayment | null>(null);
 
   const load = () => {
     setLoading(true);
-    const params = new URLSearchParams({ pageSize: '50' });
+    const params = new URLSearchParams({ pageSize: '50', status: statusFilter });
     if (mode === 'today') params.set('date', ist.isoDate);
     Promise.all([
       apiFetch<{ payments: WorkerPayment[]; summary: typeof summary }>(`/api/payments?${params.toString()}`),
@@ -54,7 +124,13 @@ export const WorkerCollectionsListPage: React.FC<{
 
   useEffect(() => {
     load();
-  }, [mode]);
+  }, [mode, statusFilter]);
+
+  const showNotice = (msg: string) => {
+    setFeedbackError('');
+    setFeedbackMsg(msg);
+    setTimeout(() => setFeedbackMsg(''), 5000);
+  };
 
   const submitSession = async () => {
     if (!session) return;
@@ -66,17 +142,80 @@ export const WorkerCollectionsListPage: React.FC<{
   const handleRequestCorrection = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!corrTarget) return;
-    await apiFetch(`/api/payments/${corrTarget.id}/correction-request`, {
-      method: 'POST',
-      body: JSON.stringify({
-        requestedAmountRupees: Number(reqAmount),
-        requestedMethod: reqMethod,
-        reason: reqReason,
-      }),
-    });
-    setCorrTarget(null);
-    setCorrMsg('Correction request submitted to Owner for audit review.');
-    setTimeout(() => setCorrMsg(''), 4000);
+    try {
+      await apiFetch(`/api/payments/${corrTarget.id}/correction-request`, {
+        method: 'POST',
+        body: JSON.stringify({
+          requestedAmountRupees: Number(reqAmount),
+          requestedMethod: reqMethod,
+          reason: reqReason,
+        }),
+      });
+      setCorrTarget(null);
+      showNotice('Correction request submitted to Owner for audit review.');
+    } catch (err) {
+      setFeedbackError(err instanceof Error ? err.message : 'Failed to submit correction request');
+    }
+  };
+
+  const handleCancelEntry = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!cancelTarget) return;
+    setCancelSubmitting(true);
+    setFeedbackError('');
+    try {
+      await apiFetch(`/api/payments/${cancelTarget.id}/cancel`, {
+        method: 'POST',
+        body: JSON.stringify({ reason: cancelReason }),
+      });
+      setCancelTarget(null);
+      setCancelReason('');
+      showNotice(`Pending entry ${cancelTarget.receiptNumber} cancelled successfully.`);
+      load();
+    } catch (err) {
+      setFeedbackError(err instanceof Error ? err.message : 'Failed to cancel pending entry');
+    } finally {
+      setCancelSubmitting(false);
+    }
+  };
+
+  const handleRequestReversal = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!reversalTarget) return;
+    setReversalSubmitting(true);
+    setFeedbackError('');
+    try {
+      const res = await apiFetch<{ reversal: ReversalRecord }>(`/api/payments/${reversalTarget.id}/request-reversal`, {
+        method: 'POST',
+        body: JSON.stringify({
+          reasonCategory: reversalCategory,
+          reason: reversalReason,
+        }),
+      });
+      setReversalTarget(null);
+      setReversalReason('');
+      showNotice(`Reversal request ${res.reversal.reversalTransactionId} sent to Owner for approval.`);
+      load();
+    } catch (err) {
+      setFeedbackError(err instanceof Error ? err.message : 'Failed to submit reversal request');
+    } finally {
+      setReversalSubmitting(false);
+    }
+  };
+
+  const renderRowStatus = (p: WorkerPayment) => {
+    const latestRev = p.reversals?.[0];
+    return (
+      <div className="flex flex-wrap items-center gap-2">
+        <StatusText status={p.status} />
+        {p.status === 'CONFIRMED' && p.reversalStatus === 'REVERSAL_REQUESTED' && (
+          <StatusText status="REVERSAL_REQUESTED" />
+        )}
+        {p.status === 'CONFIRMED' && p.reversalStatus === 'REVERSAL_REJECTED' && latestRev?.status === 'REJECTED' && (
+          <StatusText status="REVERSAL_REJECTED" />
+        )}
+      </div>
+    );
   };
 
   return (
@@ -87,11 +226,11 @@ export const WorkerCollectionsListPage: React.FC<{
             {mode === 'today' ? "Today's Collections" : 'My Payment History'}
           </h1>
           <p className="text-xs text-slate-500">
-            Total {formatINR(summary.totalCollectedPaise)} · Cash {formatINR(summary.cashTotalPaise)} · UPI {formatINR(summary.upiTotalPaise)}
+            Confirmed Total {formatINR(summary.totalCollectedPaise)} · Cash {formatINR(summary.cashTotalPaise)} · UPI {formatINR(summary.upiTotalPaise)}
           </p>
         </div>
 
-        {mode === 'today' && session && session.status === 'OPEN' && payments.length > 0 && (
+        {mode === 'today' && session && session.status === 'OPEN' && payments.some((p) => p.status === 'CONFIRMED') && (
           <button
             type="button"
             onClick={submitSession}
@@ -103,57 +242,327 @@ export const WorkerCollectionsListPage: React.FC<{
         )}
       </div>
 
+      {/* Status Filter Strip */}
+      <div className="flex flex-wrap gap-1.5">
+        {[
+          { id: 'ALL', label: 'All Entries' },
+          { id: 'PENDING_APPROVAL', label: `Pending Approval${summary.pendingApprovalCount ? ` (${summary.pendingApprovalCount})` : ''}` },
+          { id: 'CONFIRMED', label: 'Approved / Confirmed' },
+          { id: 'REVERSAL_REQUESTED', label: `Reversal Pending${summary.reversalRequestedCount ? ` (${summary.reversalRequestedCount})` : ''}` },
+          { id: 'REVERSED', label: 'Reversed' },
+          { id: 'CANCELLED', label: 'Cancelled' },
+          { id: 'REJECTED', label: 'Rejected' },
+        ].map((tab) => (
+          <button
+            key={tab.id}
+            type="button"
+            onClick={() => setStatusFilter(tab.id)}
+            className={`px-3 py-1.5 text-xs font-medium rounded-xl border transition-colors cursor-pointer ${
+              statusFilter === tab.id
+                ? 'bg-slate-900 text-white border-slate-900'
+                : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+            }`}
+          >
+            {tab.label}
+          </button>
+        ))}
+      </div>
+
       {submittedMsg && <div className="rounded-xl bg-emerald-50 border border-emerald-200 p-3 text-xs text-emerald-800">{submittedMsg}</div>}
-      {corrMsg && <div className="rounded-xl bg-blue-50 border border-blue-200 p-3 text-xs text-blue-800">{corrMsg}</div>}
+      {feedbackMsg && <div className="rounded-xl bg-blue-50 border border-blue-200 p-3 text-xs text-blue-800">{feedbackMsg}</div>}
+      {feedbackError && <div className="rounded-xl bg-red-50 border border-red-200 p-3 text-xs text-red-700">{feedbackError}</div>}
 
       <div className="bg-white border border-slate-200 rounded-2xl divide-y divide-slate-100">
         {loading ? (
           <div className="p-6 text-center text-xs text-slate-500">Loading collections...</div>
         ) : payments.length === 0 ? (
-          <div className="p-8 text-center text-xs text-slate-500">No collections recorded for this period.</div>
+          <div className="p-8 text-center text-xs text-slate-500">No collections recorded for this filter.</div>
         ) : (
-          payments.map((p) => (
-            <div key={p.id} className="p-4 flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <div className="flex items-center gap-2">
-                  <span className="font-semibold text-sm text-slate-900">{p.customer.name}</span>
-                  <StatusText status={p.status} />
+          payments.map((p) => {
+            const canCancelPending = p.status === 'PENDING_APPROVAL';
+            const canRequestReversal =
+              (p.status === 'CONFIRMED' || p.status === 'FLAGGED') && p.reversalStatus !== 'REVERSAL_REQUESTED';
+            const hasReversalOrCancelInfo =
+              (p.reversals && p.reversals.length > 0) ||
+              p.status === 'CANCELLED' ||
+              p.status === 'REJECTED' ||
+              p.status === 'REVERSED';
+
+            return (
+              <div key={p.id} className="p-4 flex flex-wrap items-center justify-between gap-3">
+                <div className="space-y-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-semibold text-sm text-slate-900">{p.customer.name}</span>
+                    <span className="text-xs font-mono text-slate-500">({p.customer.customerCode})</span>
+                    {renderRowStatus(p)}
+                  </div>
+                  <p className="text-xs text-slate-500 font-mono">
+                    {p.receiptNumber} · {p.transactionId} · {p.method} · {formatDateTimeIST(p.paymentDate)}
+                  </p>
+                  {p.reversalTransactionId && (
+                    <p className="text-[11px] font-mono text-red-700">
+                      Reversal Ref: {p.reversalTransactionId} · {p.reversalReason}
+                    </p>
+                  )}
+                  {p.cancelReason && (
+                    <p className="text-[11px] text-slate-600">
+                      Reason: {p.cancelReason}
+                    </p>
+                  )}
                 </div>
-                <p className="text-xs text-slate-500 font-mono mt-0.5">
-                  {p.receiptNumber} · {p.method} · {formatDateTimeIST(p.paymentDate)}
-                </p>
-              </div>
-              <div className="flex items-center gap-2">
-                <span className="font-mono font-bold text-slate-900 tabular-nums mr-1">{formatINR(p.amountPaise)}</span>
-                <button
-                  type="button"
-                  onClick={() => onOpenReceipt(p.id)}
-                  className="min-w-[40px] min-h-[40px] flex items-center justify-center border border-slate-300 rounded-xl hover:bg-slate-50 cursor-pointer"
-                  title="Print Receipt"
-                >
-                  <Printer className="w-4 h-4 text-slate-700" />
-                </button>
-                {p.status === 'CONFIRMED' && (
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <span
+                    className={`font-mono font-bold tabular-nums mr-1 ${
+                      p.status === 'REVERSED' || p.status === 'CANCELLED' || p.status === 'REJECTED'
+                        ? 'text-slate-400 line-through'
+                        : 'text-slate-900'
+                    }`}
+                  >
+                    {formatINR(p.amountPaise)}
+                  </span>
+
                   <button
                     type="button"
-                    onClick={() => {
-                      setCorrTarget(p);
-                      setReqAmount(p.amountPaise / 100);
-                      setReqMethod(p.method);
-                      setReqReason('');
-                    }}
-                    className="min-h-[40px] px-2.5 border border-slate-300 rounded-xl text-xs text-slate-700 hover:bg-slate-50 cursor-pointer inline-flex items-center gap-1"
+                    onClick={() => onOpenReceipt(p.id)}
+                    className="min-w-[38px] min-h-[38px] flex items-center justify-center border border-slate-300 rounded-xl hover:bg-slate-50 cursor-pointer"
+                    title="Print Receipt"
                   >
-                    <Flag className="w-3.5 h-3.5 text-amber-700" />
-                    Correction
+                    <Printer className="w-4 h-4 text-slate-700" />
                   </button>
-                )}
+
+                  {canCancelPending && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCancelTarget(p);
+                        setCancelReason('');
+                        setFeedbackError('');
+                      }}
+                      className="min-h-[38px] px-3 border border-red-300 text-red-700 bg-red-50 hover:bg-red-100 rounded-xl text-xs font-semibold cursor-pointer inline-flex items-center gap-1.5"
+                    >
+                      <Ban className="w-3.5 h-3.5" />
+                      Cancel Entry
+                    </button>
+                  )}
+
+                  {canRequestReversal && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setReversalTarget(p);
+                          setReversalCategory('WRONG_CUSTOMER');
+                          setReversalReason('');
+                          setFeedbackError('');
+                        }}
+                        className="min-h-[38px] px-3 border border-amber-300 text-amber-800 bg-amber-50 hover:bg-amber-100 rounded-xl text-xs font-semibold cursor-pointer inline-flex items-center gap-1.5"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" />
+                        Request Reversal
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCorrTarget(p);
+                          setReqAmount(p.amountPaise / 100);
+                          setReqMethod(p.method);
+                          setReqReason('');
+                        }}
+                        className="min-h-[38px] px-2.5 border border-slate-300 rounded-xl text-xs text-slate-700 hover:bg-slate-50 cursor-pointer inline-flex items-center gap-1"
+                      >
+                        <Flag className="w-3.5 h-3.5 text-amber-700" />
+                        Correction
+                      </button>
+                    </>
+                  )}
+
+                  {hasReversalOrCancelInfo && (
+                    <button
+                      type="button"
+                      onClick={() => setStatusTarget(p)}
+                      className="min-h-[38px] px-3 border border-slate-300 text-slate-700 bg-white hover:bg-slate-50 rounded-xl text-xs font-semibold cursor-pointer inline-flex items-center gap-1.5"
+                    >
+                      <Eye className="w-3.5 h-3.5 text-blue-700" />
+                      View Reversal Status
+                    </button>
+                  )}
+                </div>
               </div>
-            </div>
-          ))
+            );
+          })
         )}
       </div>
 
+      {/* Cancel Own Pending Entry Modal */}
+      {cancelTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
+          <form onSubmit={handleCancelEntry} className="w-full max-w-md bg-white border border-slate-200 rounded-2xl p-6 space-y-4 shadow-xl">
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-semibold text-slate-900">Cancel Pending Entry</h3>
+              <button type="button" onClick={() => setCancelTarget(null)} className="text-slate-400 cursor-pointer"><X className="w-4 h-4" /></button>
+            </div>
+            <div className="p-3 bg-slate-50 rounded-xl text-xs space-y-1">
+              <p className="font-mono font-semibold text-slate-900">{cancelTarget.receiptNumber}</p>
+              <p className="text-slate-600">{cancelTarget.customer.name} · {formatINR(cancelTarget.amountPaise)} ({cancelTarget.method})</p>
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">Mandatory Reason for Cancellation *</label>
+              <textarea
+                required
+                minLength={3}
+                rows={3}
+                value={cancelReason}
+                onChange={(e) => setCancelReason(e.target.value)}
+                placeholder="e.g. Selected wrong customer or entered wrong amount before approval..."
+                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-xl"
+              />
+            </div>
+            <p className="text-[11px] text-slate-500">This entry will be preserved in audit history as Cancelled and will not be deleted.</p>
+            <div className="flex justify-end gap-2">
+              <button type="button" onClick={() => setCancelTarget(null)} className="px-4 py-2 text-xs border border-slate-300 rounded-xl cursor-pointer">Keep Pending</button>
+              <button type="submit" disabled={cancelSubmitting} className="px-4 py-2 text-xs font-semibold text-white bg-red-700 hover:bg-red-800 rounded-xl cursor-pointer disabled:opacity-50">
+                {cancelSubmitting ? 'Cancelling...' : 'Confirm Cancel Entry'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Request Reversal Modal */}
+      {reversalTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
+          <form onSubmit={handleRequestReversal} className="w-full max-w-md bg-white border border-slate-200 rounded-2xl p-6 space-y-4 shadow-xl">
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-semibold text-slate-900">Request Payment Reversal</h3>
+              <button type="button" onClick={() => setReversalTarget(null)} className="text-slate-400 cursor-pointer"><X className="w-4 h-4" /></button>
+            </div>
+            <div className="p-3 bg-slate-50 rounded-xl text-xs space-y-1">
+              <p className="font-mono font-semibold text-slate-900">{reversalTarget.receiptNumber} · {reversalTarget.transactionId}</p>
+              <p className="text-slate-600">{reversalTarget.customer.name} ({reversalTarget.customer.customerCode}) · {formatINR(reversalTarget.amountPaise)} ({reversalTarget.method})</p>
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">Reversal Reason Category</label>
+              <select
+                value={reversalCategory}
+                onChange={(e) => setReversalCategory(e.target.value)}
+                className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-xl"
+              >
+                {REASON_CATEGORIES.map((c) => (
+                  <option key={c.value} value={c.value}>{c.label}</option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">Mandatory Explanation for Owner *</label>
+              <textarea
+                required
+                minLength={3}
+                rows={3}
+                value={reversalReason}
+                onChange={(e) => setReversalReason(e.target.value)}
+                placeholder="Explain why this approved entry needs to be reversed (e.g. recorded under CN-0012 instead of CN-0021)..."
+                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-xl"
+              />
+            </div>
+            <p className="text-[11px] text-slate-500">
+              Approved records are never deleted. Your reversal request will go to the Owner for verification and balance adjustment.
+            </p>
+            <div className="flex justify-end gap-2">
+              <button type="button" onClick={() => setReversalTarget(null)} className="px-4 py-2 text-xs border border-slate-300 rounded-xl cursor-pointer">Close</button>
+              <button type="submit" disabled={reversalSubmitting} className="px-4 py-2 text-xs font-semibold text-white bg-amber-700 hover:bg-amber-800 rounded-xl cursor-pointer disabled:opacity-50">
+                {reversalSubmitting ? 'Submitting...' : 'Submit Reversal Request'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* View Reversal / Cancellation Status Modal */}
+      {statusTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
+          <div className="w-full max-w-lg bg-white border border-slate-200 rounded-2xl p-6 space-y-4 shadow-xl max-h-[90vh] overflow-y-auto">
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-semibold text-slate-900">Payment Reversal &amp; Audit Status</h3>
+              <button type="button" onClick={() => setStatusTarget(null)} className="text-slate-400 cursor-pointer"><X className="w-4 h-4" /></button>
+            </div>
+
+            <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-xl text-xs space-y-1.5">
+              <div className="flex items-center justify-between">
+                <span className="font-mono font-bold text-slate-900">{statusTarget.receiptNumber}</span>
+                <StatusText status={statusTarget.status} />
+              </div>
+              <p className="text-slate-700">
+                Customer: <strong>{statusTarget.customer.name}</strong> ({statusTarget.customer.customerCode})
+              </p>
+              <p className="font-mono text-slate-600">
+                Original TXN: {statusTarget.transactionId} · {formatINR(statusTarget.amountPaise)} ({statusTarget.method})
+              </p>
+            </div>
+
+            {(statusTarget.status === 'CANCELLED' || statusTarget.status === 'REJECTED') && (
+              <div className="p-3.5 rounded-xl border border-slate-200 text-xs space-y-1">
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold text-slate-900">Entry {statusTarget.status === 'CANCELLED' ? 'Cancelled' : 'Rejected'}</span>
+                  <StatusText status={statusTarget.status} />
+                </div>
+                <p className="text-slate-700">Reason: {statusTarget.cancelReason || '—'}</p>
+                {statusTarget.cancelledBy && (
+                  <p className="text-slate-500">
+                    By {statusTarget.cancelledBy.fullName} {statusTarget.cancelledAt ? `· ${formatDateTimeIST(statusTarget.cancelledAt)}` : ''}
+                  </p>
+                )}
+              </div>
+            )}
+
+            {statusTarget.reversals && statusTarget.reversals.length > 0 && (
+              <div className="space-y-2.5">
+                <p className="text-xs font-semibold text-slate-700">Reversal Request History</p>
+                {statusTarget.reversals.map((rv) => (
+                  <div key={rv.id} className="p-3.5 rounded-xl border border-slate-200 text-xs space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-mono font-bold text-slate-900">{rv.reversalTransactionId}</span>
+                      <StatusText status={rv.status} />
+                    </div>
+                    <p className="text-slate-700">
+                      <span className="font-semibold">Reason{rv.reasonCategory ? ` (${rv.reasonCategory.replace('_', ' ')})` : ''}:</span> {rv.reason}
+                    </p>
+                    <p className="text-slate-500">
+                      Requested by {rv.initiatedBy?.fullName || 'User'} · {formatDateTimeIST(rv.createdAt)}
+                    </p>
+                    {rv.reviewedBy && (
+                      <p className="text-slate-600 pt-1 border-t border-slate-100">
+                        Owner Decision by <strong>{rv.reviewedBy.fullName}</strong> ({rv.reviewedAt ? formatDateTimeIST(rv.reviewedAt) : ''})
+                        {rv.reviewNote ? ` — "${rv.reviewNote}"` : ''}
+                      </p>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <div className="flex flex-wrap justify-end gap-2 pt-2">
+              {(statusTarget.status === 'REVERSED' || statusTarget.status === 'CANCELLED') && onRecordReplacement && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setStatusTarget(null);
+                    onRecordReplacement();
+                  }}
+                  className="px-4 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-xl cursor-pointer"
+                >
+                  Record for Correct Customer
+                </button>
+              )}
+              <button type="button" onClick={() => setStatusTarget(null)} className="px-4 py-2 text-xs border border-slate-300 rounded-xl cursor-pointer">
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Existing Correction Modal */}
       {corrTarget && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
           <form onSubmit={handleRequestCorrection} className="w-full max-w-md bg-white border border-slate-200 rounded-2xl p-6 space-y-4 shadow-xl">

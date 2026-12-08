@@ -195,7 +195,135 @@ export interface RecordPaymentInput {
   paymentDate?: Date;
   remarks?: string | null;
   idempotencyKey: string;
+  requiresApproval?: boolean;
   ipAddress?: string | null;
+}
+
+async function applyConfirmedPaymentAccountingTx(
+  tx: Tx,
+  params: {
+    paymentId: number;
+    receiptNumber: string;
+    customer: { id: number; lastPaymentDate: Date | null };
+    collectedById: number;
+    amountPaise: number;
+    method: 'CASH' | 'UPI';
+    paymentDate: Date;
+    accountingMonth: string;
+    sessionDate: string;
+  }
+) {
+  const { paymentId, receiptNumber, customer, collectedById, amountPaise, method, paymentDate, sessionDate } = params;
+  const istParts = getISTParts(paymentDate);
+
+  // Upsert CollectionSession for worker & date
+  const session = await tx.collectionSession.upsert({
+    where: { workerId_sessionDate: { workerId: collectedById, sessionDate } },
+    update: {
+      cashTotalPaise: method === 'CASH' ? { increment: amountPaise } : undefined,
+      upiTotalPaise: method === 'UPI' ? { increment: amountPaise } : undefined,
+      transactionCount: { increment: 1 },
+    },
+    create: {
+      workerId: collectedById,
+      sessionDate,
+      cashTotalPaise: method === 'CASH' ? amountPaise : 0,
+      upiTotalPaise: method === 'UPI' ? amountPaise : 0,
+      transactionCount: 1,
+      status: 'OPEN',
+    },
+  });
+
+  await tx.payment.update({
+    where: { id: paymentId },
+    data: { collectionSessionId: session.id },
+  });
+
+  // Rolling 30-day payment cycle
+  const existingLastIst = customer.lastPaymentDate ? getISTParts(customer.lastPaymentDate).isoDate : null;
+  const incomingIst = istParts.isoDate;
+  const shouldUpdateRollingCycle =
+    !customer.lastPaymentDate ||
+    incomingIst > existingLastIst! ||
+    (incomingIst === existingLastIst && paymentDate.getTime() >= customer.lastPaymentDate.getTime());
+
+  if (shouldUpdateRollingCycle) {
+    await tx.customer.update({
+      where: { id: customer.id },
+      data: {
+        lastPaymentDate: paymentDate,
+        nextPaymentDueDate: addISTCalendarDays(paymentDate, 30),
+      },
+    });
+  }
+
+  // Allocate payment FIFO across unpaid invoices
+  const openInvoices = await tx.invoice.findMany({
+    where: { customerId: customer.id, remainingDuePaise: { gt: 0 }, isFinalized: false },
+    orderBy: { accountingMonth: 'asc' },
+  });
+
+  let remainingToAllocate = amountPaise;
+  for (const inv of openInvoices) {
+    if (remainingToAllocate <= 0) break;
+    const alloc = Math.min(remainingToAllocate, inv.remainingDuePaise);
+    await tx.paymentAllocation.create({
+      data: {
+        paymentId,
+        invoiceId: inv.id,
+        allocatedAmountPaise: alloc,
+      },
+    });
+    const newPaid = inv.paidAmountPaise + alloc;
+    const newRem = Math.max(0, inv.remainingDuePaise - alloc);
+    const newStatus = computeInvoiceStatus(newRem, newPaid, inv.creditAppliedPaise, inv.dueDate);
+    await tx.invoice.update({
+      where: { id: inv.id },
+      data: {
+        paidAmountPaise: newPaid,
+        remainingDuePaise: newRem,
+        status: newStatus,
+      },
+    });
+    remainingToAllocate -= alloc;
+  }
+
+  // Overpayment -> CustomerCredit
+  if (remainingToAllocate > 0) {
+    await tx.customerCredit.create({
+      data: {
+        customerId: customer.id,
+        sourcePaymentId: paymentId,
+        amountPaise: remainingToAllocate,
+        remainingPaise: remainingToAllocate,
+        reason: `Overpayment credit from receipt ${receiptNumber}`,
+      },
+    });
+  }
+}
+
+async function recalculateCustomerRollingCycleTx(tx: Tx, customerId: number) {
+  const latestValid = await tx.payment.findFirst({
+    where: {
+      customerId,
+      status: { in: ['CONFIRMED', 'FLAGGED'] },
+    },
+    orderBy: [{ paymentDate: 'desc' }, { id: 'desc' }],
+    select: { paymentDate: true },
+  });
+
+  await tx.customer.update({
+    where: { id: customerId },
+    data: latestValid
+      ? {
+          lastPaymentDate: latestValid.paymentDate,
+          nextPaymentDueDate: addISTCalendarDays(latestValid.paymentDate, 30),
+        }
+      : {
+          lastPaymentDate: null,
+          nextPaymentDueDate: null,
+        },
+  });
 }
 
 export async function recordPaymentTx(input: RecordPaymentInput) {
@@ -221,6 +349,7 @@ export async function recordPaymentTx(input: RecordPaymentInput) {
   const istParts = getISTParts(paymentDate);
   const accountingMonth = istParts.yearMonth;
   const sessionDate = istParts.isoDate;
+  const isPending = Boolean(input.requiresApproval);
 
   const result = await prisma.$transaction(async (tx) => {
     const customer = await tx.customer.findUnique({ where: { id: input.customerId } });
@@ -251,24 +380,6 @@ export async function recordPaymentTx(input: RecordPaymentInput) {
     const receiptNumber = `${prefix}-${monthTag}-${String(countInMonth + 1).padStart(4, '0')}-${crypto.randomBytes(1).toString('hex').toUpperCase()}`;
     const transactionId = `TXN-${sessionDate.replace(/-/g, '')}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
 
-    // Upsert CollectionSession for worker & date
-    const session = await tx.collectionSession.upsert({
-      where: { workerId_sessionDate: { workerId: input.collectedById, sessionDate } },
-      update: {
-        cashTotalPaise: input.method === 'CASH' ? { increment: input.amountPaise } : undefined,
-        upiTotalPaise: input.method === 'UPI' ? { increment: input.amountPaise } : undefined,
-        transactionCount: { increment: 1 },
-      },
-      create: {
-        workerId: input.collectedById,
-        sessionDate,
-        cashTotalPaise: input.method === 'CASH' ? input.amountPaise : 0,
-        upiTotalPaise: input.method === 'UPI' ? input.amountPaise : 0,
-        transactionCount: 1,
-        status: 'OPEN',
-      },
-    });
-
     const payment = await tx.payment.create({
       data: {
         transactionId,
@@ -276,77 +387,29 @@ export async function recordPaymentTx(input: RecordPaymentInput) {
         idempotencyKey: input.idempotencyKey,
         customerId: customer.id,
         collectedById: input.collectedById,
-        collectionSessionId: session.id,
+        collectionSessionId: null,
         accountingMonth,
         amountPaise: input.amountPaise,
         method: input.method,
         upiReference: input.method === 'UPI' ? (input.upiReference || null) : null,
         paymentDate,
         remarks: input.remarks || null,
-        status: 'CONFIRMED',
+        status: isPending ? 'PENDING_APPROVAL' : 'CONFIRMED',
+        reversalStatus: isPending ? 'PENDING_APPROVAL' : 'NONE',
       },
     });
 
-    // Rolling 30-day payment cycle: update customer cycle only when this confirmed payment
-    // is on or after the customer's existing lastPaymentDate (backdated older entries do not overwrite)
-    const existingLastIst = customer.lastPaymentDate ? getISTParts(customer.lastPaymentDate).isoDate : null;
-    const incomingIst = istParts.isoDate;
-    const shouldUpdateRollingCycle =
-      !customer.lastPaymentDate ||
-      incomingIst > existingLastIst! ||
-      (incomingIst === existingLastIst && paymentDate.getTime() >= customer.lastPaymentDate.getTime());
-
-    if (shouldUpdateRollingCycle) {
-      await tx.customer.update({
-        where: { id: customer.id },
-        data: {
-          lastPaymentDate: paymentDate,
-          nextPaymentDueDate: addISTCalendarDays(paymentDate, 30),
-        },
-      });
-    }
-
-    // Allocate payment FIFO across unpaid invoices
-    const openInvoices = await tx.invoice.findMany({
-      where: { customerId: customer.id, remainingDuePaise: { gt: 0 }, isFinalized: false },
-      orderBy: { accountingMonth: 'asc' },
-    });
-
-    let remainingToAllocate = input.amountPaise;
-    for (const inv of openInvoices) {
-      if (remainingToAllocate <= 0) break;
-      const alloc = Math.min(remainingToAllocate, inv.remainingDuePaise);
-      await tx.paymentAllocation.create({
-        data: {
-          paymentId: payment.id,
-          invoiceId: inv.id,
-          allocatedAmountPaise: alloc,
-        },
-      });
-      const newPaid = inv.paidAmountPaise + alloc;
-      const newRem = Math.max(0, inv.remainingDuePaise - alloc);
-      const newStatus = computeInvoiceStatus(newRem, newPaid, inv.creditAppliedPaise, inv.dueDate);
-      await tx.invoice.update({
-        where: { id: inv.id },
-        data: {
-          paidAmountPaise: newPaid,
-          remainingDuePaise: newRem,
-          status: newStatus,
-        },
-      });
-      remainingToAllocate -= alloc;
-    }
-
-    // Overpayment -> CustomerCredit
-    if (remainingToAllocate > 0) {
-      await tx.customerCredit.create({
-        data: {
-          customerId: customer.id,
-          sourcePaymentId: payment.id,
-          amountPaise: remainingToAllocate,
-          remainingPaise: remainingToAllocate,
-          reason: `Overpayment credit from receipt ${receiptNumber}`,
-        },
+    if (!isPending) {
+      await applyConfirmedPaymentAccountingTx(tx, {
+        paymentId: payment.id,
+        receiptNumber,
+        customer,
+        collectedById: input.collectedById,
+        amountPaise: input.amountPaise,
+        method: input.method,
+        paymentDate,
+        accountingMonth,
+        sessionDate,
       });
     }
 
@@ -354,29 +417,30 @@ export async function recordPaymentTx(input: RecordPaymentInput) {
       {
         userId: input.collectedById,
         userRole: input.collectedByRole,
-        actionType: 'PAYMENT_CREATED',
+        actionType: isPending ? 'PAYMENT_SUBMITTED_PENDING' : 'PAYMENT_CREATED',
         entityType: 'Payment',
         entityId: payment.id,
         newData: {
           receiptNumber,
+          transactionId,
           customerCode: customer.customerCode,
           customerName: customer.name,
           amountPaise: input.amountPaise,
           method: input.method,
+          status: payment.status,
         },
         ipAddress: input.ipAddress,
       },
       tx as unknown as ReturnType<typeof getPrisma>
     );
 
-    // Notify Owner & Worker
     await createNotification(
       {
         targetRole: 'OWNER',
-        title: `New ${input.method} Payment Recorded`,
-        message: `${input.collectedByName} collected ₹${(input.amountPaise / 100).toFixed(0)} from ${customer.name} (${customer.customerCode}) · Receipt ${receiptNumber}`,
+        title: isPending ? `Pending ${input.method} Payment Entry` : `New ${input.method} Payment Recorded`,
+        message: `${input.collectedByName} ${isPending ? 'submitted for approval' : 'collected'} ₹${(input.amountPaise / 100).toFixed(0)} from ${customer.name} (${customer.customerCode}) · Receipt ${receiptNumber}`,
         category: 'PAYMENT',
-        linkPath: `/owner/payments/${payment.id}`,
+        linkPath: '/owner/payments',
       },
       tx as unknown as ReturnType<typeof getPrisma>
     );
@@ -385,10 +449,10 @@ export async function recordPaymentTx(input: RecordPaymentInput) {
       {
         userId: input.collectedById,
         targetRole: 'WORKER',
-        title: `Receipt ${receiptNumber} Generated`,
-        message: `₹${(input.amountPaise / 100).toFixed(0)} (${input.method}) recorded for ${customer.name}.`,
+        title: isPending ? `Entry ${receiptNumber} Pending Approval` : `Receipt ${receiptNumber} Generated`,
+        message: `₹${(input.amountPaise / 100).toFixed(0)} (${input.method}) ${isPending ? 'submitted for owner approval' : 'recorded'} for ${customer.name}.`,
         category: 'PAYMENT',
-        linkPath: `/worker/receipt/${payment.id}`,
+        linkPath: isPending ? '/worker/history' : `/worker/receipt/${payment.id}`,
       },
       tx as unknown as ReturnType<typeof getPrisma>
     );
@@ -406,6 +470,599 @@ export async function recordPaymentTx(input: RecordPaymentInput) {
   });
 
   return result;
+}
+
+export async function approvePendingPaymentTx(params: {
+  paymentId: number;
+  ownerId: number;
+  ipAddress?: string | null;
+}) {
+  const prisma = getPrisma();
+  return prisma.$transaction(async (tx) => {
+    const payment = await tx.payment.findUnique({
+      where: { id: params.paymentId },
+      include: { customer: true },
+    });
+    if (!payment) throw new Error('Payment not found');
+    if (payment.status !== 'PENDING_APPROVAL') {
+      throw new Error(`Only pending entries can be approved. Current status is ${payment.status}.`);
+    }
+
+    const [closing, period] = await Promise.all([
+      tx.monthlyClosing.findUnique({ where: { accountingMonth: payment.accountingMonth } }),
+      tx.billingPeriod.findUnique({ where: { billingPeriod: payment.accountingMonth } }),
+    ]);
+    if (closing && (closing.status === 'FINALIZED' || closing.status === 'APPROVED')) {
+      throw new Error('Cannot approve payment in a finalized or approved month.');
+    }
+    if (period && period.status === 'CLOSED') {
+      throw new Error('Cannot approve payment in a closed billing period.');
+    }
+
+    await ensureMonthlyInvoiceForCustomer(tx, payment.customerId, payment.accountingMonth);
+
+    const now = new Date();
+    await tx.payment.update({
+      where: { id: payment.id },
+      data: {
+        status: 'CONFIRMED',
+        reversalStatus: 'NONE',
+        approvedById: params.ownerId,
+        approvedAt: now,
+      },
+    });
+
+    const ist = getISTParts(payment.paymentDate);
+    await applyConfirmedPaymentAccountingTx(tx, {
+      paymentId: payment.id,
+      receiptNumber: payment.receiptNumber,
+      customer: payment.customer,
+      collectedById: payment.collectedById,
+      amountPaise: payment.amountPaise,
+      method: payment.method as 'CASH' | 'UPI',
+      paymentDate: payment.paymentDate,
+      accountingMonth: payment.accountingMonth,
+      sessionDate: ist.isoDate,
+    });
+
+    await writeAuditLog(
+      {
+        userId: params.ownerId,
+        userRole: 'OWNER',
+        actionType: 'PAYMENT_APPROVED',
+        entityType: 'Payment',
+        entityId: payment.id,
+        previousData: { status: payment.status },
+        newData: { status: 'CONFIRMED', approvedById: params.ownerId },
+        ipAddress: params.ipAddress,
+      },
+      tx as unknown as ReturnType<typeof getPrisma>
+    );
+
+    await createNotification(
+      {
+        userId: payment.collectedById,
+        targetRole: 'WORKER',
+        title: `Payment Entry Approved`,
+        message: `Your pending entry ${payment.receiptNumber} (₹${(payment.amountPaise / 100).toFixed(0)} · ${payment.customer.name}) was approved by Owner.`,
+        category: 'PAYMENT',
+        linkPath: `/worker/receipt/${payment.id}`,
+      },
+      tx as unknown as ReturnType<typeof getPrisma>
+    );
+
+    const updated = await tx.payment.findUnique({
+      where: { id: payment.id },
+      include: {
+        customer: true,
+        collectedBy: { select: { id: true, fullName: true, username: true } },
+        approvedBy: { select: { id: true, fullName: true } },
+      },
+    });
+    return { payment: updated };
+  });
+}
+
+export async function cancelOrRejectPendingPaymentTx(params: {
+  paymentId: number;
+  action: 'CANCEL' | 'REJECT';
+  reason: string;
+  actorId: number;
+  actorRole: string;
+  ipAddress?: string | null;
+}) {
+  if (!params.reason || params.reason.trim().length < 3) {
+    throw new Error('A mandatory reason (minimum 3 characters) is required.');
+  }
+  if (params.action === 'REJECT' && params.actorRole !== 'OWNER') {
+    throw new Error('Only the Owner can reject payment entries.');
+  }
+
+  const prisma = getPrisma();
+  return prisma.$transaction(async (tx) => {
+    const payment = await tx.payment.findUnique({
+      where: { id: params.paymentId },
+      include: { customer: true },
+    });
+    if (!payment) throw new Error('Payment not found');
+
+    if (params.actorRole === 'WORKER' && payment.collectedById !== params.actorId) {
+      throw new Error('Workers can only cancel their own pending entries.');
+    }
+
+    if (payment.status !== 'PENDING_APPROVAL') {
+      throw new Error('Only pending approval entries can be cancelled or rejected directly. Use Reversal for approved entries.');
+    }
+
+    const nextStatus = params.action === 'CANCEL' ? 'CANCELLED' : 'REJECTED';
+    const now = new Date();
+    const updated = await tx.payment.update({
+      where: { id: payment.id },
+      data: {
+        status: nextStatus,
+        reversalStatus: nextStatus,
+        cancelledById: params.actorId,
+        cancelledAt: now,
+        cancelReason: params.reason.trim(),
+      },
+      include: {
+        customer: true,
+        collectedBy: { select: { id: true, fullName: true } },
+        cancelledBy: { select: { id: true, fullName: true } },
+      },
+    });
+
+    await writeAuditLog(
+      {
+        userId: params.actorId,
+        userRole: params.actorRole,
+        actionType: params.action === 'CANCEL' ? 'PAYMENT_CANCELLED' : 'PAYMENT_REJECTED',
+        entityType: 'Payment',
+        entityId: payment.id,
+        previousData: { status: payment.status, amountPaise: payment.amountPaise },
+        newData: { status: nextStatus, cancelReason: params.reason.trim() },
+        reason: params.reason.trim(),
+        ipAddress: params.ipAddress,
+      },
+      tx as unknown as ReturnType<typeof getPrisma>
+    );
+
+    if (params.actorRole === 'OWNER' && payment.collectedById !== params.actorId) {
+      await createNotification(
+        {
+          userId: payment.collectedById,
+          targetRole: 'WORKER',
+          title: `Payment Entry ${params.action === 'CANCEL' ? 'Cancelled' : 'Rejected'}`,
+          message: `Entry ${payment.receiptNumber} (₹${(payment.amountPaise / 100).toFixed(0)} · ${payment.customer.name}) was ${nextStatus.toLowerCase()}: ${params.reason.trim()}`,
+          category: 'CORRECTION',
+          linkPath: '/worker/history',
+        },
+        tx as unknown as ReturnType<typeof getPrisma>
+      );
+    } else if (params.actorRole === 'WORKER') {
+      await createNotification(
+        {
+          targetRole: 'OWNER',
+          title: `Worker Cancelled Pending Entry`,
+          message: `Pending entry ${payment.receiptNumber} (₹${(payment.amountPaise / 100).toFixed(0)} · ${payment.customer.name}) was cancelled: ${params.reason.trim()}`,
+          category: 'CORRECTION',
+          linkPath: '/owner/payments',
+        },
+        tx as unknown as ReturnType<typeof getPrisma>
+      );
+    }
+
+    return { payment: updated };
+  });
+}
+
+export async function requestPaymentReversalTx(params: {
+  paymentId: number;
+  reasonCategory?: string | null;
+  reason: string;
+  actorId: number;
+  actorRole: string;
+  actorName: string;
+  ipAddress?: string | null;
+}) {
+  if (!params.reason || params.reason.trim().length < 3) {
+    throw new Error('A clear reason is required to request a payment reversal.');
+  }
+
+  const prisma = getPrisma();
+  return prisma.$transaction(async (tx) => {
+    const payment = await tx.payment.findUnique({
+      where: { id: params.paymentId },
+      include: { customer: true, reversals: true },
+    });
+    if (!payment) throw new Error('Payment not found');
+
+    if (params.actorRole === 'WORKER' && payment.collectedById !== params.actorId) {
+      throw new Error('Workers can only request reversal for their own payment entries.');
+    }
+
+    if (payment.status !== 'CONFIRMED' && payment.status !== 'FLAGGED') {
+      throw new Error(`Cannot request reversal for a payment with status ${payment.status}.`);
+    }
+
+    const existingActive = payment.reversals.find((r) => r.status === 'PENDING' || r.status === 'APPROVED');
+    if (existingActive) {
+      throw new Error(
+        existingActive.status === 'APPROVED'
+          ? 'This payment has already been reversed.'
+          : 'A reversal request is already pending owner review for this entry.'
+      );
+    }
+
+    const [closing, period] = await Promise.all([
+      tx.monthlyClosing.findUnique({ where: { accountingMonth: payment.accountingMonth } }),
+      tx.billingPeriod.findUnique({ where: { billingPeriod: payment.accountingMonth } }),
+    ]);
+    if (closing && (closing.status === 'FINALIZED' || closing.status === 'APPROVED')) {
+      throw new Error(`Month ${formatMonthLabel(payment.accountingMonth)} is ${closing.status.toLowerCase()}. Owner must reopen month first.`);
+    }
+    if (period && period.status === 'CLOSED') {
+      throw new Error(`Billing period ${formatMonthLabel(payment.accountingMonth)} is closed. Owner must reopen it first.`);
+    }
+
+    const reversalTransactionId = `REV-${getISTParts().isoDate.replace(/-/g, '')}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+    const reversal = await tx.paymentReversal.create({
+      data: {
+        reversalTransactionId,
+        originalPaymentId: payment.id,
+        originalTransactionId: payment.transactionId,
+        customerId: payment.customerId,
+        amountPaise: payment.amountPaise,
+        method: payment.method,
+        requestType: 'REVERSAL',
+        status: 'PENDING',
+        reasonCategory: params.reasonCategory || 'OTHER',
+        reason: params.reason.trim(),
+        initiatedById: params.actorId,
+        initiatedByRole: params.actorRole,
+      },
+      include: {
+        initiatedBy: { select: { id: true, fullName: true } },
+      },
+    });
+
+    await tx.payment.update({
+      where: { id: payment.id },
+      data: { reversalStatus: 'REVERSAL_REQUESTED' },
+    });
+
+    await writeAuditLog(
+      {
+        userId: params.actorId,
+        userRole: params.actorRole,
+        actionType: 'REVERSAL_REQUESTED',
+        entityType: 'PaymentReversal',
+        entityId: reversal.id,
+        newData: {
+          reversalTransactionId,
+          originalPaymentId: payment.id,
+          receiptNumber: payment.receiptNumber,
+          originalTransactionId: payment.transactionId,
+          amountPaise: payment.amountPaise,
+          reasonCategory: reversal.reasonCategory,
+          reason: reversal.reason,
+        },
+        reason: reversal.reason,
+        ipAddress: params.ipAddress,
+      },
+      tx as unknown as ReturnType<typeof getPrisma>
+    );
+
+    await createNotification(
+      {
+        targetRole: 'OWNER',
+        title: `Payment Reversal Requested`,
+        message: `${params.actorName} requested reversal of ${payment.receiptNumber} (₹${(payment.amountPaise / 100).toFixed(0)} · ${payment.customer.name}): ${reversal.reason}`,
+        category: 'CORRECTION',
+        linkPath: '/owner/payments',
+      },
+      tx as unknown as ReturnType<typeof getPrisma>
+    );
+
+    return { reversal };
+  });
+}
+
+export async function executeOrApproveReversalTx(params: {
+  paymentId?: number;
+  reversalId?: number;
+  reasonCategory?: string | null;
+  reason?: string;
+  reviewNote?: string | null;
+  ownerId: number;
+  ipAddress?: string | null;
+}) {
+  const prisma = getPrisma();
+  return prisma.$transaction(async (tx) => {
+    let targetReversal = params.reversalId
+      ? await tx.paymentReversal.findUnique({ where: { id: params.reversalId } })
+      : null;
+
+    if (params.reversalId && !targetReversal) {
+      throw new Error('Reversal request not found');
+    }
+    if (targetReversal && targetReversal.status !== 'PENDING') {
+      throw new Error(`Reversal request is already ${targetReversal.status}.`);
+    }
+
+    const paymentId = targetReversal ? targetReversal.originalPaymentId : params.paymentId;
+    if (!paymentId) throw new Error('Payment ID or Reversal ID is required');
+
+    const payment = await tx.payment.findUnique({
+      where: { id: paymentId },
+      include: {
+        allocations: { include: { invoice: true } },
+        credits: true,
+        customer: true,
+        reversals: true,
+      },
+    });
+    if (!payment) throw new Error('Payment not found');
+
+    if (payment.status !== 'CONFIRMED' && payment.status !== 'FLAGGED') {
+      throw new Error(`Cannot reverse payment with status ${payment.status}.`);
+    }
+
+    const alreadyApproved = payment.reversals.find((r) => r.status === 'APPROVED');
+    if (alreadyApproved) {
+      throw new Error('This payment has already been reversed.');
+    }
+
+    if (!targetReversal) {
+      targetReversal = payment.reversals.find((r) => r.status === 'PENDING') || null;
+    }
+
+    const finalReason = (params.reason || targetReversal?.reason || '').trim();
+    if (finalReason.length < 3) {
+      throw new Error('A mandatory reason (minimum 3 characters) is required for payment reversal.');
+    }
+
+    const [closing, period] = await Promise.all([
+      tx.monthlyClosing.findUnique({ where: { accountingMonth: payment.accountingMonth } }),
+      tx.billingPeriod.findUnique({ where: { billingPeriod: payment.accountingMonth } }),
+    ]);
+    if (closing && (closing.status === 'FINALIZED' || closing.status === 'APPROVED')) {
+      throw new Error(`Cannot reverse payment in ${closing.status.toLowerCase()} month ${formatMonthLabel(payment.accountingMonth)}. Reopen month first.`);
+    }
+    if (period && period.status === 'CLOSED') {
+      throw new Error(`Cannot reverse payment in closed billing period ${formatMonthLabel(payment.accountingMonth)}. Reopen month first.`);
+    }
+
+    // Verify any overpayment credit created by this payment hasn't already been consumed
+    for (const cr of payment.credits) {
+      if (cr.remainingPaise < cr.amountPaise) {
+        throw new Error(
+          'Overpayment credit from this receipt was already applied to a subsequent monthly bill. Apply a ledger adjustment before reversing.'
+        );
+      }
+    }
+    if (payment.credits.length > 0) {
+      await tx.customerCredit.updateMany({
+        where: { sourcePaymentId: payment.id },
+        data: { remainingPaise: 0 },
+      });
+    }
+
+    // Reverse allocations on invoices
+    for (const alloc of payment.allocations) {
+      const inv = alloc.invoice;
+      const newPaid = Math.max(0, inv.paidAmountPaise - alloc.allocatedAmountPaise);
+      const newRem = Math.max(0, inv.totalPayablePaise - newPaid - inv.creditAppliedPaise);
+      const newStatus = computeInvoiceStatus(newRem, newPaid, inv.creditAppliedPaise, inv.dueDate);
+      await tx.invoice.update({
+        where: { id: inv.id },
+        data: {
+          paidAmountPaise: newPaid,
+          remainingDuePaise: newRem,
+          status: newStatus,
+        },
+      });
+    }
+    await tx.paymentAllocation.deleteMany({ where: { paymentId: payment.id } });
+
+    // Safely decrement CollectionSession
+    if (payment.collectionSessionId) {
+      const sess = await tx.collectionSession.findUnique({ where: { id: payment.collectionSessionId } });
+      if (sess) {
+        await tx.collectionSession.update({
+          where: { id: sess.id },
+          data: {
+            cashTotalPaise: payment.method === 'CASH' ? Math.max(0, sess.cashTotalPaise - payment.amountPaise) : sess.cashTotalPaise,
+            upiTotalPaise: payment.method === 'UPI' ? Math.max(0, sess.upiTotalPaise - payment.amountPaise) : sess.upiTotalPaise,
+            transactionCount: Math.max(0, sess.transactionCount - 1),
+          },
+        });
+      }
+    }
+
+    const now = new Date();
+    let savedReversal;
+    if (targetReversal) {
+      savedReversal = await tx.paymentReversal.update({
+        where: { id: targetReversal.id },
+        data: {
+          status: 'APPROVED',
+          reviewedById: params.ownerId,
+          reviewedAt: now,
+          reviewNote: params.reviewNote?.trim() || 'Approved by owner',
+        },
+        include: {
+          initiatedBy: { select: { id: true, fullName: true } },
+          reviewedBy: { select: { id: true, fullName: true } },
+        },
+      });
+    } else {
+      const reversalTransactionId = `REV-${getISTParts().isoDate.replace(/-/g, '')}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+      savedReversal = await tx.paymentReversal.create({
+        data: {
+          reversalTransactionId,
+          originalPaymentId: payment.id,
+          originalTransactionId: payment.transactionId,
+          customerId: payment.customerId,
+          amountPaise: payment.amountPaise,
+          method: payment.method,
+          requestType: 'REVERSAL',
+          status: 'APPROVED',
+          reasonCategory: params.reasonCategory || 'OTHER',
+          reason: finalReason,
+          reviewNote: params.reviewNote?.trim() || 'Direct owner reversal',
+          initiatedById: params.ownerId,
+          initiatedByRole: 'OWNER',
+          reviewedById: params.ownerId,
+          reviewedAt: now,
+        },
+        include: {
+          initiatedBy: { select: { id: true, fullName: true } },
+          reviewedBy: { select: { id: true, fullName: true } },
+        },
+      });
+    }
+
+    const updatedPayment = await tx.payment.update({
+      where: { id: payment.id },
+      data: {
+        status: 'REVERSED',
+        reversalStatus: 'REVERSED',
+        reversedById: params.ownerId,
+        reversedAt: now,
+        reversalReason: finalReason,
+        reversalTransactionId: savedReversal.reversalTransactionId,
+      },
+      include: {
+        customer: true,
+        collectedBy: { select: { id: true, fullName: true } },
+        reversedBy: { select: { id: true, fullName: true } },
+      },
+    });
+
+    // Recalculate customer's rolling 30-day cycle after removing this payment
+    await recalculateCustomerRollingCycleTx(tx, payment.customerId);
+
+    await writeAuditLog(
+      {
+        userId: params.ownerId,
+        userRole: 'OWNER',
+        actionType: 'PAYMENT_REVERSED',
+        entityType: 'Payment',
+        entityId: payment.id,
+        previousData: {
+          status: payment.status,
+          amountPaise: payment.amountPaise,
+          method: payment.method,
+          transactionId: payment.transactionId,
+          receiptNumber: payment.receiptNumber,
+        },
+        newData: {
+          status: 'REVERSED',
+          reversalTransactionId: savedReversal.reversalTransactionId,
+          reversalId: savedReversal.id,
+          reversalReason: finalReason,
+        },
+        reason: finalReason,
+        ipAddress: params.ipAddress,
+      },
+      tx as unknown as ReturnType<typeof getPrisma>
+    );
+
+    // Notify worker who collected or initiated reversal
+    const notifyUsers = new Set<number>([payment.collectedById]);
+    if (savedReversal.initiatedById !== params.ownerId) {
+      notifyUsers.add(savedReversal.initiatedById);
+    }
+    for (const uid of notifyUsers) {
+      if (uid === params.ownerId) continue;
+      await createNotification(
+        {
+          userId: uid,
+          targetRole: 'WORKER',
+          title: `Payment Reversed (${savedReversal.reversalTransactionId})`,
+          message: `Receipt ${payment.receiptNumber} (₹${(payment.amountPaise / 100).toFixed(0)} · ${payment.customer.name}) was reversed. Reason: ${finalReason}`,
+          category: 'CORRECTION',
+          linkPath: '/worker/history',
+        },
+        tx as unknown as ReturnType<typeof getPrisma>
+      );
+    }
+
+    return { payment: updatedPayment, reversal: savedReversal };
+  });
+}
+
+export async function rejectPaymentReversalTx(params: {
+  reversalId: number;
+  reviewNote: string;
+  ownerId: number;
+  ipAddress?: string | null;
+}) {
+  if (!params.reviewNote || params.reviewNote.trim().length < 3) {
+    throw new Error('A mandatory reason is required to reject a reversal request.');
+  }
+
+  const prisma = getPrisma();
+  return prisma.$transaction(async (tx) => {
+    const rev = await tx.paymentReversal.findUnique({
+      where: { id: params.reversalId },
+      include: { originalPayment: { include: { customer: true } } },
+    });
+    if (!rev) throw new Error('Reversal request not found');
+    if (rev.status !== 'PENDING') {
+      throw new Error(`Reversal request is already ${rev.status}.`);
+    }
+
+    const now = new Date();
+    const updatedRev = await tx.paymentReversal.update({
+      where: { id: rev.id },
+      data: {
+        status: 'REJECTED',
+        reviewedById: params.ownerId,
+        reviewedAt: now,
+        reviewNote: params.reviewNote.trim(),
+      },
+      include: {
+        initiatedBy: { select: { id: true, fullName: true } },
+        reviewedBy: { select: { id: true, fullName: true } },
+      },
+    });
+
+    await tx.payment.update({
+      where: { id: rev.originalPaymentId },
+      data: { reversalStatus: 'REVERSAL_REJECTED' },
+    });
+
+    await writeAuditLog(
+      {
+        userId: params.ownerId,
+        userRole: 'OWNER',
+        actionType: 'REVERSAL_REJECTED',
+        entityType: 'PaymentReversal',
+        entityId: rev.id,
+        previousData: { status: 'PENDING', originalPaymentId: rev.originalPaymentId },
+        newData: { status: 'REJECTED', reviewNote: params.reviewNote.trim() },
+        reason: params.reviewNote.trim(),
+        ipAddress: params.ipAddress,
+      },
+      tx as unknown as ReturnType<typeof getPrisma>
+    );
+
+    await createNotification(
+      {
+        userId: rev.initiatedById,
+        targetRole: 'WORKER',
+        title: `Reversal Request Rejected`,
+        message: `Reversal request ${rev.reversalTransactionId} for ${rev.originalPayment.receiptNumber} (${rev.originalPayment.customer.name}) was rejected: ${params.reviewNote.trim()}`,
+        category: 'CORRECTION',
+        linkPath: '/worker/history',
+      },
+      tx as unknown as ReturnType<typeof getPrisma>
+    );
+
+    return { reversal: updatedRev };
+  });
 }
 
 export async function applyAccountAdjustmentTx(params: {
@@ -563,8 +1220,8 @@ export async function flagOrCorrectOrVoidPaymentTx(params: {
       return { payment: updated };
     }
 
-    if (payment.status === 'VOIDED' || payment.status === 'CORRECTED') {
-      throw new Error(`Payment is already ${payment.status}`);
+    if (['VOIDED', 'CORRECTED', 'REVERSED', 'CANCELLED', 'REJECTED', 'PENDING_APPROVAL'].includes(payment.status)) {
+      throw new Error(`Payment cannot be modified with status ${payment.status}`);
     }
 
     // Reverse allocations on invoices
@@ -603,6 +1260,7 @@ export async function flagOrCorrectOrVoidPaymentTx(params: {
         where: { id: payment.id },
         data: { status: 'VOIDED', flagReason: params.reason },
       });
+      await recalculateCustomerRollingCycleTx(tx, payment.customerId);
       await writeAuditLog({
         userId: params.actorId,
         userRole: params.actorRole,

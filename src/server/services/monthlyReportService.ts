@@ -142,6 +142,7 @@ export async function buildMonthlyReportData(accountingMonth: string): Promise<M
     invoices,
     allMonthPayments,
     pendingCorrections,
+    pendingReversals,
     unverifiedSessions,
     failedWhatsApp,
   ] = await Promise.all([
@@ -176,6 +177,13 @@ export async function buildMonthlyReportData(accountingMonth: string): Promise<M
       include: {
         payment: { include: { customer: { select: { name: true, customerCode: true } } } },
         requestedBy: { select: { fullName: true } },
+      },
+    }),
+    prisma.paymentReversal.findMany({
+      where: { status: 'PENDING', originalPayment: { accountingMonth } },
+      include: {
+        originalPayment: { include: { customer: { select: { name: true, customerCode: true } } } },
+        initiatedBy: { select: { fullName: true } },
       },
     }),
     prisma.collectionSession.findMany({
@@ -382,14 +390,14 @@ export async function buildMonthlyReportData(accountingMonth: string): Promise<M
 
   const failedAndPendingEntries: MonthlyBusinessReportData['failedAndPendingEntries'] = [];
   for (const p of allMonthPayments) {
-    if (p.status === 'FLAGGED' || p.status === 'VOIDED' || p.status === 'CORRECTED') {
+    if (['FLAGGED', 'VOIDED', 'CORRECTED', 'PENDING_APPROVAL', 'CANCELLED', 'REJECTED', 'REVERSED'].includes(p.status)) {
       failedAndPendingEntries.push({
         category: 'PAYMENT_EXCEPTION',
         reference: p.receiptNumber,
         customerName: `${p.customer.name} (${p.customer.customerCode})`,
         amountPaise: p.amountPaise,
         status: p.status,
-        detail: p.flagReason || p.remarks || `Payment marked ${p.status}`,
+        detail: p.reversalReason || p.cancelReason || p.flagReason || p.remarks || `Payment marked ${p.status}`,
         dateIST: formatDateTimeIST(p.paymentDate),
       });
     }
@@ -403,6 +411,17 @@ export async function buildMonthlyReportData(accountingMonth: string): Promise<M
       status: 'PENDING',
       detail: `Requested by ${cr.requestedBy.fullName}: ${cr.reason}`,
       dateIST: formatDateTimeIST(cr.createdAt),
+    });
+  }
+  for (const rv of pendingReversals) {
+    failedAndPendingEntries.push({
+      category: 'PENDING_REVERSAL',
+      reference: rv.reversalTransactionId,
+      customerName: `${rv.originalPayment.customer.name} (${rv.originalPayment.customer.customerCode})`,
+      amountPaise: rv.amountPaise,
+      status: 'REVERSAL_REQUESTED',
+      detail: `Reversal requested by ${rv.initiatedBy.fullName} on ${rv.originalPayment.receiptNumber}: ${rv.reason}`,
+      dateIST: formatDateTimeIST(rv.createdAt),
     });
   }
   for (const sess of unverifiedSessions) {
