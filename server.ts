@@ -13,7 +13,7 @@ if (!process.env.DATABASE_URL) {
 
 import { verifyMutationSecurity } from './src/server/auth.ts';
 import { getPrisma, resetPrismaClient } from './src/server/db.ts';
-import { runSeed } from './prisma/seed.ts';
+import { repairIncompleteInitialSeed, runSeed } from './prisma/seed.ts';
 import authRoutes from './src/server/routes/authRoutes.ts';
 import dashboardRoutes from './src/server/routes/dashboardRoutes.ts';
 import customerRoutes from './src/server/routes/customerRoutes.ts';
@@ -24,7 +24,11 @@ import closingRoutes from './src/server/routes/closingRoutes.ts';
 import adminRoutes from './src/server/routes/adminRoutes.ts';
 import whatsappRoutes from './src/server/routes/whatsappRoutes.ts';
 import aiRoutes from './src/server/routes/aiRoutes.ts';
+import cronRoutes from './src/server/routes/cronRoutes.ts';
+import reportRoutes from './src/server/routes/reportRoutes.ts';
+import calendarRoutes from './src/server/routes/calendarRoutes.ts';
 import { startWhatsAppScheduler } from './src/server/services/whatsappService.ts';
+import { catchUpMonthlyCycle } from './src/server/services/monthlyResetService.ts';
 
 async function ensureMigrationsApplied() {
   const prisma = getPrisma();
@@ -34,9 +38,11 @@ async function ensureMigrationsApplied() {
       "SELECT name FROM sqlite_master WHERE type='table' AND name='User'"
     );
     if (tables.length > 0) {
-      // Also verify latest columns exist
+      // Also verify latest columns & tables exist
       await prisma.businessSettings.findFirst({ select: { id: true, whatsappBusinessNumber: true } });
-      await prisma.customer.findFirst({ select: { id: true, whatsappConsentAt: true } });
+      await prisma.customer.findFirst({ select: { id: true, whatsappConsentAt: true, lastPaymentDate: true, nextPaymentDueDate: true } });
+      await prisma.billingPeriod.findFirst({ select: { id: true } });
+      await prisma.calendarHolidayCache.findFirst({ select: { id: true } });
       schemaReady = true;
     }
   } catch {
@@ -62,6 +68,14 @@ async function bootstrapDatabase() {
   if (userCount === 0) {
     console.log('[CableNet] Empty database detected — running initial seed...');
     await runSeed();
+  } else {
+    const repaired = await repairIncompleteInitialSeed().catch((err) => {
+      console.error('[CableNet] Seed repair check failed:', err);
+      return { restored: 0, totalCustomers: 0 };
+    });
+    if (repaired.restored > 0) {
+      console.log(`[CableNet] Restored ${repaired.restored} missing customer records (total: ${repaired.totalCustomers}).`);
+    }
   }
 }
 
@@ -111,6 +125,9 @@ async function startServer() {
   app.use('/api/admin', adminRoutes);
   app.use('/api/whatsapp', whatsappRoutes);
   app.use('/api/ai', aiRoutes);
+  app.use('/api/cron', cronRoutes);
+  app.use('/api/reports', reportRoutes);
+  app.use('/api/calendar', calendarRoutes);
 
   // Return JSON 404 for unknown /api routes
   app.use('/api', (_req, res) => {
@@ -143,6 +160,9 @@ async function startServer() {
 
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`CableNet Manager server running on http://0.0.0.0:${PORT}`);
+    void catchUpMonthlyCycle().catch((err) => {
+      console.error('[Monthly Cycle] Startup catch-up error:', err);
+    });
     startWhatsAppScheduler();
   });
 }

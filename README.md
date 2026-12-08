@@ -2,14 +2,6 @@
 
 Production-ready full-stack business management application for local Cable TV & Internet Service Providers (~200+ customers and field collection workers), featuring separate **Owner/Admin** and **Mobile-First Worker Collection** portals backed by persistent local SQLite via Prisma ORM.
 
-Available at your primary URL -> " https://palace-cable.onrender.com "
-
-user: owner@cablenet.in
-password: Owner@1234
-
-user: worker@cablenet.in
-password: Worker@1234
-
 ## Key Capabilities
 
 - **Two Role-Isolated Portals**:
@@ -122,6 +114,15 @@ password: Worker@1234
 
 ---
 
+
+### Customer-specific rolling 30-day payment cycle
+
+- Every newly recorded confirmed payment updates that customer's `lastPaymentDate` and sets `nextPaymentDueDate` to exactly 30 calendar days after the actual payment date (Asia/Kolkata date).
+- If a customer pays early, the new payment date becomes the start of the next 30-day cycle. Older backdated entries do not overwrite a newer payment date.
+- Owner -> WhatsApp & Support -> Reminders & Outages includes **Due in 3 days** and **Due today** lists. The lists include active customers with explicit WhatsApp opt-in and provide a pre-filled WhatsApp Click-to-Chat link.
+- Click-to-Chat requires the owner/worker to review and press **Send** in WhatsApp; it does not send scheduled messages in the background.
+- Existing customers start their rolling cycle when their next payment is recorded. The migration adds nullable `lastPaymentDate` and `nextPaymentDueDate` fields without changing historical payment records.
+
 ## WhatsApp Cloud API Integration
 
 CableNet Manager includes a server-side Meta WhatsApp Cloud API integration. Keep all Meta credentials in the backend `.env` file; never put access tokens in React/Vite variables.
@@ -130,7 +131,7 @@ CableNet Manager includes a server-side Meta WhatsApp Cloud API integration. Kee
 
 ```env
 WHATSAPP_ACCESS_TOKEN="YOUR_META_PERMANENT_ACCESS_TOKEN"
-WHATSAPP_PHONE_NUMBER_ID="YOUR_META_PHONE_NUMBER_ID"
+WHATSAPP_PHONE_NUMBER_ID="YOUR_NUMERIC_META_PHONE_NUMBER_ID"
 WHATSAPP_VERIFY_TOKEN="A_LONG_RANDOM_WEBHOOK_VERIFY_TOKEN"
 WHATSAPP_APP_SECRET="YOUR_META_APP_SECRET"
 WHATSAPP_API_VERSION="v27.0"
@@ -140,15 +141,29 @@ WHATSAPP_SCHEDULER_HOUR_IST="09"
 
 Configure the Meta webhook callback shown in **Owner -> WhatsApp & Support** and subscribe to the `messages` webhook field. The public HTTPS URL must be reachable by Meta.
 
+### Connect your real mobile/business number (required before messages can send)
+
+1. In Meta for Developers, create/select your business app and add **WhatsApp**. Complete the WhatsApp Business Account onboarding and add/verify the business phone number you intend to send from. If you want to keep using the same number in the WhatsApp Business mobile app, check Meta's **Coexistence** eligibility/onboarding flow. Do not deregister, delete, or migrate your existing number as an experiment.
+2. In the WhatsApp product's API Setup, select the correct WhatsApp Business Account and phone number. Copy the **Phone Number ID** (a numeric Meta ID, not the mobile number) and create a long-lived/permanent server-side access token with `whatsapp_business_messaging` and `whatsapp_business_management` permissions and access to that WABA/phone number.
+3. On the server hosting CableNet Manager, set `WHATSAPP_ACCESS_TOKEN`, `WHATSAPP_PHONE_NUMBER_ID`, `WHATSAPP_APP_SECRET`, `WHATSAPP_VERIFY_TOKEN`, and `WHATSAPP_API_VERSION`. Restart the server after changing environment variables. Never paste tokens into the website, mobile browser, chat, or source code.
+4. Log in as **Owner -> WhatsApp & Support -> Connection & Settings**. Enter the real sender mobile number (with country code, e.g. `+91...`) in **Business WhatsApp Sender Number (FROM)**, save, and press **Test WhatsApp Number Connection**. The app performs a read-only Meta Graph API check and displays the number/name returned by Meta (or clear diagnostics if the token is expired, permissions are missing, or the Phone Number ID is invalid). This test does not register or migrate a number.
+5. Copy the displayed webhook URL. In Meta for Developers -> WhatsApp -> Configuration, set it as the Callback URL, enter the same `WHATSAPP_VERIFY_TOKEN`, verify, and subscribe to the `messages` webhook field. Also ensure the app's webhook subscription is connected to the same WABA.
+6. In WhatsApp Manager, create and get approval for the message templates below. Template names and language codes must match exactly. Add the template's document header to `monthly_bill` because CableNet attaches a PDF invoice.
+7. In CableNet Manager, enable the required automation switches. Add your own phone as a consenting test customer, save explicit WhatsApp opt-in, and use **Test Single Customer** or **Send Approved Template** to test an approved template to that recipient mobile. The business sender number is the number Meta sends **FROM**; the recipient mobile is the number entered in the customer record or send/test form (**TO**).
+8. Confirm a message appears in the app's WhatsApp Delivery Logs and test delivery/read webhook updates. Only then enable automatic messages for the rest of your consenting customers.
+
+**Important number distinction:** `WHATSAPP_PHONE_NUMBER_ID` is Meta's numeric sender ID; `whatsappBusinessNumber` is the human-readable sender phone number (sent **FROM**); each customer's `mobile` is the recipient (sent **TO**). They are three different values. The app intentionally no longer fills a demo sender number.
+
 ### Required Meta message templates
 
 Create and get approval for the templates referenced by the application: `monthly_bill`, `payment_receipt`, `payment_reminder`, `new_connection`, `renewal_reminder`, and `service_alert`. The `monthly_bill` template must have a **DOCUMENT header** and four body text parameters in this order: customer name, billing month, balance due, due date. The application uploads a generated PDF invoice to Meta media storage and supplies that media ID as the template's document header. A body-only `monthly_bill` template will reject the PDF send; update/approve the template in WhatsApp Manager before enabling automatic PDF billing. Template language must match the language selected in the owner settings.
 
-### Automatic schedule (Asia/Kolkata)
+### Automatic schedule, monthly cycle & Indian calendar (`Asia/Kolkata`)
 
-- On the 1st of each month, generate missing monthly invoices and send each opted-in active customer their PDF invoice.
+- On the 1st of each month at the configured IST hour (default `09:00`), the server prepares the previous month's closing report in `READY_FOR_APPROVAL` (Owner approval required; never silently finalized), starts the new month's billing period with carried-forward balances, generates missing monthly invoices, and sends each opted-in active customer their PDF invoice.
 - During the final five calendar days of each month, send daily reminders to opted-in active customers whose invoice balance is greater than zero.
-- The scheduler runs inside the Express process. Keep one application instance continuously running. For multi-instance deployments, disable the in-process scheduler on all but one dedicated worker (`WHATSAPP_SCHEDULER_ENABLED=false` on web instances). Successful sends are idempotent and stored in `WhatsAppMessage`.
+- The Owner Portal includes an **Indian Calendar** (`Asia/Kolkata`, Gregorian + Indian Saka dates, Nager.Date India public holidays, and Tamil Nadu regional holidays via Office Holidays ICS or `TAMIL_NADU_HOLIDAY_ICS_URL`).
+- Run exactly one scheduler-enabled application instance against the persistent SQLite database. Successful sends are idempotent and stored in `WhatsAppMessage`.
 
 ### Customer consent
 
