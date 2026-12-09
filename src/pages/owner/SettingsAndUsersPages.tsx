@@ -1,7 +1,25 @@
 import React, { useEffect, useState } from 'react';
-import { Database, Download, KeyRound, Plus, RotateCcw, Save, Upload, UserPlus, X } from 'lucide-react';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  CloudUpload,
+  Database,
+  Download,
+  ExternalLink,
+  FileSpreadsheet,
+  KeyRound,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  Save,
+  ShieldCheck,
+  Upload,
+  UserPlus,
+  Wrench,
+  X,
+} from 'lucide-react';
 import { apiFetch, downloadFile } from '../../lib/api.ts';
-import { formatDateTimeIST } from '../../shared/date.ts';
+import { formatDateTimeIST, formatINR } from '../../shared/date.ts';
 import { StatusText } from '../../components/ui/StatusText.tsx';
 import { ConfirmDialog } from '../../components/ui/ConfirmDialog.tsx';
 
@@ -90,7 +108,7 @@ export const BusinessSettingsPage: React.FC<{ onUpdated?: () => void }> = ({ onU
             <input type="text" required value={form.contactNumber} onChange={(e) => setForm({ ...form, contactNumber: e.target.value })} className="w-full px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg" />
           </div>
           <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">Business WhatsApp Sender (FROM)</label>
+            <label className="block text-xs font-medium text-slate-700 mb-1">Business WhatsApp Number</label>
             <input
               type="text"
               placeholder="e.g. +91 98XXXXXXXX"
@@ -353,24 +371,248 @@ interface BackupRow {
   createdBy: { fullName: string } | null;
 }
 
+interface GoogleSheetSyncJobRow {
+  id: number;
+  eventType: string;
+  entityType: string;
+  entityId: string;
+  reason: string;
+  status: string;
+  attempts: number;
+  maxAttempts: number;
+  nextRetryAt: string;
+  lastError: string | null;
+  updatedAt: string;
+}
+
+interface GoogleSheetsStatusResponse {
+  config: {
+    configured: boolean;
+    usingEnvCredentials: boolean;
+    hasSpreadsheetId: boolean;
+    hasServiceAccountEmail: boolean;
+    hasPrivateKey: boolean;
+    maskedSpreadsheetId: string | null;
+    spreadsheetUrl: string | null;
+  };
+  state: {
+    id: number;
+    lastSyncStatus: string;
+    lastAttemptAt: string | null;
+    lastSuccessAt: string | null;
+    lastFullSyncAt: string | null;
+    lastReconciledAt: string | null;
+    lastError: string | null;
+  };
+  lastSummary: {
+    spreadsheetTitle?: string;
+    customerRows?: number;
+    paymentRows?: number;
+    monthlyRows?: number;
+    pendingRows?: number;
+    reversalRows?: number;
+    totalRows?: number;
+  } | null;
+  queue: {
+    pendingCount: number;
+    failedCount: number;
+    recentJobs: GoogleSheetSyncJobRow[];
+  };
+  renderWarning: string;
+}
+
+interface RecoveryPreviewData {
+  checkedAt: string;
+  spreadsheetTitle: string;
+  customersInSheet: number;
+  paymentsInSheet: number;
+  missingCustomersCount: number;
+  missingPaymentsCount: number;
+  skippedExistingCustomersCount: number;
+  skippedExistingPaymentsCount: number;
+  invalidRowsCount: number;
+  warnings: string[];
+  sampleMissingCustomers: Array<{
+    customerCode: string;
+    name: string;
+    mobile: string;
+    area: string;
+    totalMonthlyRupees: number;
+  }>;
+  sampleMissingPayments: Array<{
+    receiptNumber: string;
+    customerName: string;
+    amountRupees: number;
+    method: string;
+    accountingMonth: string;
+  }>;
+}
+
 export const BackupRestorePage: React.FC = () => {
   const [backups, setBackups] = useState<BackupRow[]>([]);
+  const [sheetsStatus, setSheetsStatus] = useState<GoogleSheetsStatusResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
+  const [sheetsBusy, setSheetsBusy] = useState<string | null>(null);
   const [msg, setMsg] = useState('');
   const [error, setError] = useState('');
+  const [sheetsMsg, setSheetsMsg] = useState('');
+  const [sheetsError, setSheetsError] = useState('');
   const [restoreTarget, setRestoreTarget] = useState<string | null>(null);
+  const [recoveryPreview, setRecoveryPreview] = useState<RecoveryPreviewData | null>(null);
+  const [confirmPhrase, setConfirmPhrase] = useState('');
 
-  const load = () => {
+  const load = async () => {
     setLoading(true);
-    apiFetch<{ backups: BackupRow[] }>('/api/admin/backups')
-      .then((r) => setBackups(r.backups))
-      .finally(() => setLoading(false));
+    try {
+      const [backupRes, sheetsRes] = await Promise.all([
+        apiFetch<{ backups: BackupRow[] }>('/api/admin/backups'),
+        apiFetch<GoogleSheetsStatusResponse>('/api/admin/google-sheets/status').catch(() => null),
+      ]);
+      setBackups(backupRes.backups);
+      if (sheetsRes) setSheetsStatus(sheetsRes);
+    } finally {
+      setLoading(false);
+    }
   };
 
   useEffect(() => {
-    load();
+    void load();
   }, []);
+
+  const refreshSheetsOnly = async () => {
+    try {
+      const sheetsRes = await apiFetch<GoogleSheetsStatusResponse>('/api/admin/google-sheets/status');
+      setSheetsStatus(sheetsRes);
+    } catch {
+      // ignore background refresh errors
+    }
+  };
+
+  const handleTestSheetsConnection = async () => {
+    setSheetsBusy('test');
+    setSheetsMsg('');
+    setSheetsError('');
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        spreadsheetTitle: string;
+        createdTabs: string[];
+      }>('/api/admin/google-sheets/test-connection', { method: 'POST', body: JSON.stringify({}) });
+      const createdMsg =
+        res.createdTabs.length > 0
+          ? ` Created missing tabs: ${res.createdTabs.join(', ')}.`
+          : ' All 6 required backup tabs already exist.';
+      setSheetsMsg(`Connected to "${res.spreadsheetTitle}".${createdMsg}`);
+      await refreshSheetsOnly();
+    } catch (err) {
+      setSheetsError(err instanceof Error ? err.message : 'Google Sheets connection test failed');
+      await refreshSheetsOnly();
+    } finally {
+      setSheetsBusy(null);
+    }
+  };
+
+  const handleSyncNow = async () => {
+    setSheetsBusy('sync');
+    setSheetsMsg('');
+    setSheetsError('');
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        summary: {
+          customerRows: number;
+          paymentRows: number;
+          monthlyRows: number;
+          pendingRows: number;
+          reversalRows: number;
+          totalRows: number;
+        };
+      }>('/api/admin/google-sheets/sync-now', { method: 'POST', body: JSON.stringify({}) });
+      setSheetsMsg(
+        `Full Google Sheets backup completed (${res.summary.totalRows} total tab rows synced: ${res.summary.customerRows} customers, ${res.summary.paymentRows} payments, ${res.summary.monthlyRows} monthly summaries).`
+      );
+      await refreshSheetsOnly();
+    } catch (err) {
+      setSheetsError(err instanceof Error ? err.message : 'Full sync failed');
+      await refreshSheetsOnly();
+    } finally {
+      setSheetsBusy(null);
+    }
+  };
+
+  const handleRetryQueue = async () => {
+    setSheetsBusy('retry');
+    setSheetsMsg('');
+    setSheetsError('');
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        result: { processed: number; succeeded: number; failed: number };
+      }>('/api/admin/google-sheets/retry-failed', { method: 'POST', body: JSON.stringify({}) });
+      setSheetsMsg(
+        `Queue retry complete: ${res.result.succeeded} succeeded, ${res.result.failed} failed out of ${res.result.processed} job(s).`
+      );
+      await refreshSheetsOnly();
+    } catch (err) {
+      setSheetsError(err instanceof Error ? err.message : 'Retry queue failed');
+      await refreshSheetsOnly();
+    } finally {
+      setSheetsBusy(null);
+    }
+  };
+
+  const handleInspectRecovery = async () => {
+    setSheetsBusy('preview');
+    setSheetsMsg('');
+    setSheetsError('');
+    setConfirmPhrase('');
+    try {
+      const res = await apiFetch<{ preview: RecoveryPreviewData }>('/api/admin/google-sheets/recovery-preview', {
+        method: 'POST',
+        body: JSON.stringify({}),
+      });
+      setRecoveryPreview(res.preview);
+      setSheetsMsg(
+        `Inspection complete: found ${res.preview.missingCustomersCount} missing customer(s) and ${res.preview.missingPaymentsCount} missing payment(s) in "${res.preview.spreadsheetTitle}".`
+      );
+    } catch (err) {
+      setSheetsError(err instanceof Error ? err.message : 'Failed to inspect Google Sheets backup');
+    } finally {
+      setSheetsBusy(null);
+    }
+  };
+
+  const handleApplyRecovery = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSheetsBusy('apply');
+    setSheetsMsg('');
+    setSheetsError('');
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        result: {
+          restoredCustomers: number;
+          restoredPayments: number;
+          skippedExistingCustomers: number;
+          skippedExistingPayments: number;
+        };
+      }>('/api/admin/google-sheets/recovery-apply', {
+        method: 'POST',
+        body: JSON.stringify({ confirmPhrase }),
+      });
+      setSheetsMsg(
+        `Safe recovery applied: restored ${res.result.restoredCustomers} customer(s) and ${res.result.restoredPayments} historical payment(s). Existing records (${res.result.skippedExistingCustomers} customers, ${res.result.skippedExistingPayments} payments) were left untouched.`
+      );
+      setRecoveryPreview(null);
+      setConfirmPhrase('');
+      await load();
+    } catch (err) {
+      setSheetsError(err instanceof Error ? err.message : 'Recovery failed');
+    } finally {
+      setSheetsBusy(null);
+    }
+  };
 
   const createBackup = async () => {
     setBusy(true);
@@ -379,7 +621,7 @@ export const BackupRestorePage: React.FC = () => {
     try {
       await apiFetch('/api/admin/backups', { method: 'POST', body: JSON.stringify({}) });
       setMsg('Safe SQLite online backup created.');
-      load();
+      await load();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Backup failed');
     } finally {
@@ -395,7 +637,7 @@ export const BackupRestorePage: React.FC = () => {
       await apiFetch(`/api/admin/backups/${encodeURIComponent(restoreTarget)}/restore`, { method: 'POST' });
       setMsg(`Database restored safely from ${restoreTarget}.`);
       setRestoreTarget(null);
-      load();
+      await load();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Restore failed');
     } finally {
@@ -411,7 +653,7 @@ export const BackupRestorePage: React.FC = () => {
       fd.append('file', file);
       await apiFetch('/api/admin/backups/upload-restore', { method: 'POST', body: fd });
       setMsg(`Database restored safely from uploaded file ${file.name}.`);
-      load();
+      await load();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Restore failed');
     } finally {
@@ -419,101 +661,453 @@ export const BackupRestorePage: React.FC = () => {
     }
   };
 
+  const cfg = sheetsStatus?.config;
+  const syncState = sheetsStatus?.state;
+  const queue = sheetsStatus?.queue;
+
   return (
-    <div className="space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <h1 className="text-xl font-bold text-slate-900">SQLite Backup &amp; Restore</h1>
-          <p className="text-xs text-slate-500 mt-0.5">Uses SQLite online backup API with SHA-256 verification and pre-restore safety snapshots</p>
+    <div className="space-y-8">
+      {/* Section 1: Google Sheets Automatic Backup & Recovery */}
+      <section className="space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div>
+            <h1 className="text-xl font-bold text-slate-900 flex items-center gap-2">
+              <FileSpreadsheet className="w-5 h-5 text-emerald-700" />
+              <span>Google Sheets Automatic Backup &amp; Sync</span>
+            </h1>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Server-side sync after committed SQLite transactions with persistent retry queue and safe recovery
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {cfg?.spreadsheetUrl && (
+              <a
+                href={cfg.spreadsheetUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50"
+              >
+                <ExternalLink className="w-3.5 h-3.5" />
+                <span>Open Spreadsheet</span>
+              </a>
+            )}
+            <button
+              type="button"
+              disabled={!cfg?.configured || Boolean(sheetsBusy)}
+              onClick={handleTestSheetsConnection}
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer disabled:opacity-50"
+            >
+              <Wrench className="w-3.5 h-3.5" />
+              <span>{sheetsBusy === 'test' ? 'Testing...' : 'Test & Ensure 6 Tabs'}</span>
+            </button>
+            <button
+              type="button"
+              disabled={!cfg?.configured || Boolean(sheetsBusy)}
+              onClick={handleRetryQueue}
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-amber-800 bg-amber-50 border border-amber-300 rounded-lg hover:bg-amber-100 cursor-pointer disabled:opacity-50"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${sheetsBusy === 'retry' ? 'animate-spin' : ''}`} />
+              <span>
+                {sheetsBusy === 'retry'
+                  ? 'Retrying...'
+                  : `Retry Queue (${(queue?.pendingCount || 0) + (queue?.failedCount || 0)})`}
+              </span>
+            </button>
+            <button
+              type="button"
+              disabled={!cfg?.configured || Boolean(sheetsBusy)}
+              onClick={handleSyncNow}
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-emerald-700 rounded-lg hover:bg-emerald-800 cursor-pointer disabled:opacity-50"
+            >
+              <CloudUpload className="w-4 h-4" />
+              <span>{sheetsBusy === 'sync' ? 'Syncing All Tabs...' : 'Sync Now'}</span>
+            </button>
+          </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <label className="inline-flex items-center gap-2 px-3 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer">
-            <Upload className="w-4 h-4" />
-            <span>Upload &amp; Restore .db</span>
-            <input
-              type="file"
-              accept=".db,.sqlite"
-              className="hidden"
-              onChange={(e) => {
-                const f = e.target.files?.[0];
-                if (f) handleUploadRestore(f);
-              }}
-            />
-          </label>
-          <button
-            type="button"
-            disabled={busy}
-            onClick={createBackup}
-            className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-blue-700 rounded-lg hover:bg-blue-800 cursor-pointer disabled:opacity-50"
-          >
-            <Plus className="w-4 h-4" />
-            {busy ? 'Creating Backup...' : 'Create Backup Now'}
-          </button>
+        {/* Render Free / SQLite Ephemeral Warning */}
+        <div className="rounded-xl bg-amber-50 border border-amber-200 p-4 flex items-start gap-3">
+          <AlertTriangle className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" />
+          <div className="text-xs text-amber-900 space-y-1">
+            <p className="font-semibold">Hosting Durability Notice (Render Free &amp; SQLite)</p>
+            <p className="leading-relaxed">
+              {sheetsStatus?.renderWarning ||
+                'Render Free uses an ephemeral filesystem: SQLite files on local disk can be lost on server restarts or redeploys. Google Sheets keeps an external ledger backup, while a persistent database or Render Persistent Disk is recommended for primary durability.'}
+            </p>
+          </div>
         </div>
-      </div>
 
-      {msg && <div className="rounded-lg bg-emerald-50 border border-emerald-200 p-3 text-xs text-emerald-800">{msg}</div>}
-      {error && <div className="rounded-lg bg-red-50 border border-red-200 p-3 text-xs text-red-700">{error}</div>}
+        {sheetsMsg && (
+          <div className="rounded-lg bg-emerald-50 border border-emerald-200 p-3 text-xs text-emerald-800 flex items-center gap-2">
+            <CheckCircle2 className="w-4 h-4 shrink-0" />
+            <span>{sheetsMsg}</span>
+          </div>
+        )}
+        {sheetsError && (
+          <div className="rounded-lg bg-red-50 border border-red-200 p-3 text-xs text-red-700">{sheetsError}</div>
+        )}
 
-      <div className="bg-white border border-slate-200 rounded-xl overflow-x-auto">
-        <table className="w-full text-left text-xs">
-          <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
-            <tr>
-              <th className="px-4 py-2.5 font-semibold">Backup Filename</th>
-              <th className="px-4 py-2.5 font-semibold">Date (IST)</th>
-              <th className="px-4 py-2.5 font-semibold text-right">Size</th>
-              <th className="px-4 py-2.5 font-semibold">Status</th>
-              <th className="px-4 py-2.5 font-semibold">Notes</th>
-              <th className="px-4 py-2.5 font-semibold text-right">Actions</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-slate-100">
-            {loading ? (
-              <tr><td colSpan={6} className="px-4 py-8 text-center text-slate-500">Loading backup history...</td></tr>
-            ) : backups.length === 0 ? (
+        {/* Config Readiness & Sync Health Grid */}
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
+            <div className="flex items-center justify-between">
+              <h2 className="text-sm font-semibold text-slate-900">Server Credential Readiness</h2>
+              <span
+                className={`text-[11px] font-semibold px-2 py-0.5 rounded ${
+                  cfg?.usingEnvCredentials
+                    ? 'bg-emerald-100 text-emerald-800'
+                    : 'bg-amber-100 text-amber-800'
+                }`}
+              >
+                {cfg?.usingEnvCredentials ? 'Configured via Env' : 'Env Vars Needed'}
+              </span>
+            </div>
+            <div className="space-y-2 text-xs">
+              <div className="flex items-center justify-between py-1 border-b border-slate-100">
+                <span className="font-mono text-slate-600">GOOGLE_SHEETS_SPREADSHEET_ID</span>
+                <span className={cfg?.hasSpreadsheetId ? 'font-mono font-semibold text-emerald-700' : 'text-red-600 font-semibold'}>
+                  {cfg?.hasSpreadsheetId ? `Set (${cfg.maskedSpreadsheetId})` : 'Missing'}
+                </span>
+              </div>
+              <div className="flex items-center justify-between py-1 border-b border-slate-100">
+                <span className="font-mono text-slate-600">GOOGLE_SERVICE_ACCOUNT_EMAIL</span>
+                <span className={cfg?.hasServiceAccountEmail ? 'font-semibold text-emerald-700' : 'text-red-600 font-semibold'}>
+                  {cfg?.hasServiceAccountEmail ? 'Configured (Hidden)' : 'Missing'}
+                </span>
+              </div>
+              <div className="flex items-center justify-between py-1">
+                <span className="font-mono text-slate-600">GOOGLE_PRIVATE_KEY</span>
+                <span className={cfg?.hasPrivateKey ? 'font-semibold text-emerald-700' : 'text-red-600 font-semibold'}>
+                  {cfg?.hasPrivateKey ? 'Configured (Server-Only)' : 'Missing'}
+                </span>
+              </div>
+            </div>
+            <p className="text-[11px] text-slate-500">
+              Secrets are read strictly on the backend from environment variables and never exposed to browsers or logs.
+            </p>
+          </div>
+
+          <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
+            <div className="flex items-center justify-between">
+              <h2 className="text-sm font-semibold text-slate-900">Synchronization Status</h2>
+              <StatusText status={syncState?.lastSyncStatus || 'IDLE'} />
+            </div>
+            <div className="grid grid-cols-2 gap-3 text-xs">
+              <div>
+                <p className="text-slate-500">Last Successful Sync</p>
+                <p className="font-mono font-medium text-slate-900 mt-0.5">
+                  {syncState?.lastSuccessAt ? formatDateTimeIST(syncState.lastSuccessAt) : 'Not synced yet'}
+                </p>
+              </div>
+              <div>
+                <p className="text-slate-500">Last Full Sync</p>
+                <p className="font-mono font-medium text-slate-900 mt-0.5">
+                  {syncState?.lastFullSyncAt ? formatDateTimeIST(syncState.lastFullSyncAt) : '—'}
+                </p>
+              </div>
+              <div>
+                <p className="text-slate-500">Last Startup Reconcile</p>
+                <p className="font-mono font-medium text-slate-900 mt-0.5">
+                  {syncState?.lastReconciledAt ? formatDateTimeIST(syncState.lastReconciledAt) : '—'}
+                </p>
+              </div>
+              <div>
+                <p className="text-slate-500">Queue (Pending / Failed)</p>
+                <p className="font-mono font-semibold text-slate-900 mt-0.5">
+                  {queue?.pendingCount || 0} pending /{' '}
+                  <span className={(queue?.failedCount || 0) > 0 ? 'text-red-600' : 'text-slate-700'}>
+                    {queue?.failedCount || 0} failed
+                  </span>
+                </p>
+              </div>
+            </div>
+            {syncState?.lastError && (
+              <div className="rounded-lg bg-red-50 border border-red-200 px-3 py-2 text-[11px] text-red-700 break-words">
+                <span className="font-semibold">Last Error:</span> {syncState.lastError}
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Owner-Controlled Safe Recovery Panel */}
+        <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-sm font-semibold text-slate-900 flex items-center gap-1.5">
+                <ShieldCheck className="w-4 h-4 text-blue-700" />
+                <span>Owner-Controlled Safe Recovery from Google Sheets</span>
+              </h2>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Inspects Google Sheets backup first, creates a pre-restore SQLite snapshot, and restores only missing records without overwriting existing database rows.
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={!cfg?.configured || Boolean(sheetsBusy)}
+              onClick={handleInspectRecovery}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-blue-800 bg-blue-50 border border-blue-300 rounded-lg hover:bg-blue-100 cursor-pointer disabled:opacity-50"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>{sheetsBusy === 'preview' ? 'Inspecting Sheet...' : 'Inspect Google Sheets Backup'}</span>
+            </button>
+          </div>
+
+          {recoveryPreview && (
+            <div className="border-t border-slate-200 pt-4 space-y-4">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+                <div className="bg-slate-50 rounded-lg p-3 border border-slate-200">
+                  <p className="text-slate-500">Customers in Sheet</p>
+                  <p className="text-base font-bold font-mono text-slate-900">{recoveryPreview.customersInSheet}</p>
+                  <p className="text-[11px] text-emerald-700 font-medium">
+                    {recoveryPreview.missingCustomersCount} missing in DB
+                  </p>
+                </div>
+                <div className="bg-slate-50 rounded-lg p-3 border border-slate-200">
+                  <p className="text-slate-500">Payments in Sheet</p>
+                  <p className="text-base font-bold font-mono text-slate-900">{recoveryPreview.paymentsInSheet}</p>
+                  <p className="text-[11px] text-emerald-700 font-medium">
+                    {recoveryPreview.missingPaymentsCount} missing in DB
+                  </p>
+                </div>
+                <div className="bg-slate-50 rounded-lg p-3 border border-slate-200">
+                  <p className="text-slate-500">Existing Protected</p>
+                  <p className="text-base font-bold font-mono text-slate-900">
+                    {recoveryPreview.skippedExistingCustomersCount + recoveryPreview.skippedExistingPaymentsCount}
+                  </p>
+                  <p className="text-[11px] text-slate-500">Will NOT be overwritten</p>
+                </div>
+                <div className="bg-slate-50 rounded-lg p-3 border border-slate-200">
+                  <p className="text-slate-500">Invalid Rows</p>
+                  <p className="text-base font-bold font-mono text-slate-900">{recoveryPreview.invalidRowsCount}</p>
+                  <p className="text-[11px] text-slate-500">Checked {recoveryPreview.checkedAt}</p>
+                </div>
+              </div>
+
+              {recoveryPreview.warnings.length > 0 && (
+                <div className="rounded-lg bg-amber-50 border border-amber-200 p-3 text-xs text-amber-900 space-y-1">
+                  <p className="font-semibold">Inspection Notes:</p>
+                  <ul className="list-disc pl-4 space-y-0.5">
+                    {recoveryPreview.warnings.map((w, idx) => (
+                      <li key={idx}>{w}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+              {recoveryPreview.sampleMissingCustomers.length > 0 && (
+                <div className="text-xs">
+                  <p className="font-semibold text-slate-800 mb-1">Sample Missing Customers to Restore:</p>
+                  <div className="bg-slate-50 border border-slate-200 rounded-lg divide-y divide-slate-200">
+                    {recoveryPreview.sampleMissingCustomers.map((c) => (
+                      <div key={c.customerCode} className="px-3 py-1.5 flex items-center justify-between">
+                        <span>
+                          <span className="font-mono font-semibold text-slate-800">{c.customerCode}</span> — {c.name} ({c.area})
+                        </span>
+                        <span className="font-mono text-slate-700">₹{c.totalMonthlyRupees}/mo</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {recoveryPreview.sampleMissingPayments.length > 0 && (
+                <div className="text-xs">
+                  <p className="font-semibold text-slate-800 mb-1">Sample Missing Payments to Restore:</p>
+                  <div className="bg-slate-50 border border-slate-200 rounded-lg divide-y divide-slate-200">
+                    {recoveryPreview.sampleMissingPayments.map((p) => (
+                      <div key={p.receiptNumber} className="px-3 py-1.5 flex items-center justify-between">
+                        <span>
+                          <span className="font-mono font-semibold text-slate-800">{p.receiptNumber}</span> — {p.customerName} ({p.accountingMonth})
+                        </span>
+                        <span className="font-mono text-slate-700">
+                          {formatINR(Math.round(p.amountRupees * 100))} ({p.method})
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {recoveryPreview.missingCustomersCount > 0 || recoveryPreview.missingPaymentsCount > 0 ? (
+                <form onSubmit={handleApplyRecovery} className="rounded-lg bg-slate-50 border border-slate-200 p-4 space-y-3">
+                  <p className="text-xs text-slate-700">
+                    To confirm restoring missing records only, type{' '}
+                    <code className="font-mono font-semibold bg-white px-1.5 py-0.5 border border-slate-300 rounded">
+                      RESTORE FROM GOOGLE SHEETS
+                    </code>{' '}
+                    below:
+                  </p>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <input
+                      type="text"
+                      required
+                      value={confirmPhrase}
+                      onChange={(e) => setConfirmPhrase(e.target.value)}
+                      placeholder="RESTORE FROM GOOGLE SHEETS"
+                      className="flex-1 min-w-[240px] px-3 py-2 text-xs font-mono border border-slate-300 rounded-lg bg-white"
+                    />
+                    <button
+                      type="submit"
+                      disabled={confirmPhrase !== 'RESTORE FROM GOOGLE SHEETS' || Boolean(sheetsBusy)}
+                      className="px-4 py-2 text-xs font-semibold text-white bg-blue-700 rounded-lg hover:bg-blue-800 cursor-pointer disabled:opacity-50"
+                    >
+                      {sheetsBusy === 'apply' ? 'Restoring...' : 'Confirm Safe Restore'}
+                    </button>
+                  </div>
+                </form>
+              ) : (
+                <p className="text-xs text-emerald-700 font-medium">
+                  Your local database already contains every customer and payment present in the Google Sheet backup.
+                </p>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* Recent Sync Queue Table */}
+        {(queue?.recentJobs?.length || 0) > 0 && (
+          <div className="bg-white border border-slate-200 rounded-xl overflow-x-auto">
+            <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between">
+              <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-600">Recent Google Sheets Sync Queue</h2>
+              <span className="text-[11px] text-slate-500">Automatic exponential retry backoff enabled</span>
+            </div>
+            <table className="w-full text-left text-xs">
+              <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                <tr>
+                  <th className="px-4 py-2 font-semibold">Event</th>
+                  <th className="px-4 py-2 font-semibold">Target</th>
+                  <th className="px-4 py-2 font-semibold">Status</th>
+                  <th className="px-4 py-2 font-semibold">Attempts</th>
+                  <th className="px-4 py-2 font-semibold">Next Retry / Updated</th>
+                  <th className="px-4 py-2 font-semibold">Details</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {queue?.recentJobs.slice(0, 12).map((job) => (
+                  <tr key={job.id} className="hover:bg-slate-50">
+                    <td className="px-4 py-2 font-mono text-slate-900">{job.eventType}</td>
+                    <td className="px-4 py-2 font-mono text-slate-600">
+                      {job.entityType} #{job.entityId}
+                    </td>
+                    <td className="px-4 py-2">
+                      <StatusText status={job.status} />
+                    </td>
+                    <td className="px-4 py-2 font-mono text-slate-700">
+                      {job.attempts}/{job.maxAttempts}
+                    </td>
+                    <td className="px-4 py-2 font-mono text-slate-500">
+                      {formatDateTimeIST(job.status === 'PENDING' ? job.nextRetryAt : job.updatedAt)}
+                    </td>
+                    <td className="px-4 py-2 text-slate-600 max-w-xs truncate" title={job.lastError || job.reason}>
+                      {job.lastError ? <span className="text-red-600">{job.lastError}</span> : job.reason}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+
+      {/* Section 2: Local SQLite (.db) Snapshots */}
+      <section className="space-y-4 pt-4 border-t border-slate-200">
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div>
+            <h2 className="text-lg font-bold text-slate-900">SQLite Backup &amp; Restore (.db)</h2>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Uses SQLite online backup API with SHA-256 verification and pre-restore safety snapshots
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <label className="inline-flex items-center gap-2 px-3 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer">
+              <Upload className="w-4 h-4" />
+              <span>Upload &amp; Restore .db</span>
+              <input
+                type="file"
+                accept=".db,.sqlite"
+                className="hidden"
+                onChange={(e) => {
+                  const f = e.target.files?.[0];
+                  if (f) handleUploadRestore(f);
+                }}
+              />
+            </label>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={createBackup}
+              className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-blue-700 rounded-lg hover:bg-blue-800 cursor-pointer disabled:opacity-50"
+            >
+              <Plus className="w-4 h-4" />
+              {busy ? 'Creating Backup...' : 'Create Backup Now'}
+            </button>
+          </div>
+        </div>
+
+        {msg && <div className="rounded-lg bg-emerald-50 border border-emerald-200 p-3 text-xs text-emerald-800">{msg}</div>}
+        {error && <div className="rounded-lg bg-red-50 border border-red-200 p-3 text-xs text-red-700">{error}</div>}
+
+        <div className="bg-white border border-slate-200 rounded-xl overflow-x-auto">
+          <table className="w-full text-left text-xs">
+            <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
               <tr>
-                <td colSpan={6} className="px-4 py-10 text-center text-slate-500">
-                  <Database className="w-7 h-7 text-slate-300 mx-auto mb-2" />
-                  No backups created yet. Click "Create Backup Now" to snapshot your SQLite database.
-                </td>
+                <th className="px-4 py-2.5 font-semibold">Backup Filename</th>
+                <th className="px-4 py-2.5 font-semibold">Date (IST)</th>
+                <th className="px-4 py-2.5 font-semibold text-right">Size</th>
+                <th className="px-4 py-2.5 font-semibold">Status</th>
+                <th className="px-4 py-2.5 font-semibold">Notes</th>
+                <th className="px-4 py-2.5 font-semibold text-right">Actions</th>
               </tr>
-            ) : (
-              backups.map((b) => (
-                <tr key={b.id} className="hover:bg-slate-50">
-                  <td className="px-4 py-2.5 font-mono text-slate-900">{b.filename}</td>
-                  <td className="px-4 py-2.5 font-mono text-slate-600">{formatDateTimeIST(b.createdAt)}</td>
-                  <td className="px-4 py-2.5 text-right font-mono tabular-nums">{(b.sizeBytes / 1024).toFixed(1)} KB</td>
-                  <td className="px-4 py-2.5"><StatusText status={b.status} /></td>
-                  <td className="px-4 py-2.5 text-slate-600">{b.notes || '—'}</td>
-                  <td className="px-4 py-2.5 text-right space-x-2">
-                    {b.status === 'COMPLETED' && (
-                      <>
-                        <button
-                          type="button"
-                          onClick={() => downloadFile(`/api/admin/backups/${encodeURIComponent(b.filename)}/download`, b.filename)}
-                          className="inline-flex items-center gap-1 px-2.5 py-1 border border-slate-300 rounded hover:bg-slate-50 cursor-pointer"
-                        >
-                          <Download className="w-3.5 h-3.5" />
-                          Download
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setRestoreTarget(b.filename)}
-                          className="inline-flex items-center gap-1 px-2.5 py-1 border border-amber-300 text-amber-800 rounded hover:bg-amber-50 cursor-pointer"
-                        >
-                          <RotateCcw className="w-3.5 h-3.5" />
-                          Restore
-                        </button>
-                      </>
-                    )}
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {loading ? (
+                <tr><td colSpan={6} className="px-4 py-8 text-center text-slate-500">Loading backup history...</td></tr>
+              ) : backups.length === 0 ? (
+                <tr>
+                  <td colSpan={6} className="px-4 py-10 text-center text-slate-500">
+                    <Database className="w-7 h-7 text-slate-300 mx-auto mb-2" />
+                    No backups created yet. Click "Create Backup Now" to snapshot your SQLite database.
                   </td>
                 </tr>
-              ))
-            )}
-          </tbody>
-        </table>
-      </div>
+              ) : (
+                backups.map((b) => (
+                  <tr key={b.id} className="hover:bg-slate-50">
+                    <td className="px-4 py-2.5 font-mono text-slate-900">{b.filename}</td>
+                    <td className="px-4 py-2.5 font-mono text-slate-600">{formatDateTimeIST(b.createdAt)}</td>
+                    <td className="px-4 py-2.5 text-right font-mono tabular-nums">{(b.sizeBytes / 1024).toFixed(1)} KB</td>
+                    <td className="px-4 py-2.5"><StatusText status={b.status} /></td>
+                    <td className="px-4 py-2.5 text-slate-600">{b.notes || '—'}</td>
+                    <td className="px-4 py-2.5 text-right space-x-2">
+                      {b.status === 'COMPLETED' && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => downloadFile(`/api/admin/backups/${encodeURIComponent(b.filename)}/download`, b.filename)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 border border-slate-300 rounded hover:bg-slate-50 cursor-pointer"
+                          >
+                            <Download className="w-3.5 h-3.5" />
+                            Download
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setRestoreTarget(b.filename)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 border border-amber-300 text-amber-800 rounded hover:bg-amber-50 cursor-pointer"
+                          >
+                            <RotateCcw className="w-3.5 h-3.5" />
+                            Restore
+                          </button>
+                        </>
+                      )}
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+      </section>
 
       <ConfirmDialog
         open={Boolean(restoreTarget)}

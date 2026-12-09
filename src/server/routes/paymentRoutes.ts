@@ -20,7 +20,6 @@ import {
   rejectPaymentReversalTx,
   requestPaymentReversalTx,
 } from '../services/ledgerService.ts';
-import { triggerPaymentReceiptWhatsApp } from '../services/whatsappService.ts';
 
 const router = Router();
 
@@ -290,10 +289,6 @@ router.post('/', requireAuth, async (req: AuthedRequest, res) => {
       ipAddress: req.ip,
     });
 
-    if (!result.duplicate && result.payment?.id && result.payment.status === 'CONFIRMED') {
-      void triggerPaymentReceiptWhatsApp(result.payment.id, req.authUser!.id);
-    }
-
     return res.status(result.duplicate ? 200 : 201).json(result);
   } catch (err) {
     return res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to record payment' });
@@ -310,9 +305,6 @@ router.post('/:id/approve', requireAuth, requireRole('OWNER'), async (req: Authe
       ownerId: req.authUser!.id,
       ipAddress: req.ip,
     });
-    if (result.payment?.id) {
-      void triggerPaymentReceiptWhatsApp(result.payment.id, req.authUser!.id);
-    }
     return res.json(result);
   } catch (err) {
     return res.status(400).json({ error: err instanceof Error ? err.message : 'Approval failed' });

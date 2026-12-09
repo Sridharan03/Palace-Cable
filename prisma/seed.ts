@@ -7,6 +7,10 @@ import { PDF_CUSTOMER_DATASET } from './customerDataset.ts';
 const prisma = new PrismaClient();
 
 export async function runSeed(force = false) {
+  if (force && process.env.NODE_ENV === 'production' && process.env.ALLOW_DESTRUCTIVE_SEED !== 'true') {
+    throw new Error('Refusing destructive seed reset in production without ALLOW_DESTRUCTIVE_SEED=true.');
+  }
+
   const existingUsers = await prisma.user.count();
   if (existingUsers > 0 && !force) {
     return { seeded: false, message: 'Database already contains records.' };
@@ -474,6 +478,86 @@ export async function repairIncompleteInitialSeed(): Promise<{ restored: number;
   });
 
   return { restored, totalCustomers: totalAfter };
+}
+
+/**
+ * Production-safe empty database bootstrap:
+ * Ensures only Roles, initial Owner/Worker accounts (only when zero users exist),
+ * and default BusinessSettings exist — NEVER inserts demo customers, invoices, or payments,
+ * and NEVER overwrites or resets existing records.
+ */
+export async function ensureProductionBootstrap() {
+  const existingUsers = await prisma.user.count();
+  const ownerRole = await prisma.role.upsert({
+    where: { name: 'OWNER' },
+    update: {},
+    create: { name: 'OWNER', description: 'Business Owner with full administrative and financial approval access' },
+  });
+
+  const workerRole = await prisma.role.upsert({
+    where: { name: 'WORKER' },
+    update: {},
+    create: { name: 'WORKER', description: 'Field Collection Worker for daily cash and UPI collections' },
+  });
+
+  await prisma.businessSettings.upsert({
+    where: { id: 1 },
+    update: {},
+    create: {
+      id: 1,
+      businessName: 'CableNet Manager',
+      businessAddress: 'Main Network Office, Local Cable & Broadband Services',
+      contactNumber: '+91 98450 12345',
+      defaultCurrency: 'INR',
+      timezone: 'Asia/Kolkata',
+      financialYear: '2026-27',
+      monthlyBillingDay: 1,
+      paymentDueDay: 10,
+      defaultCableChargePaise: 30000,
+      defaultInternetChargePaise: 50000,
+      receiptPrefix: 'CN-RCP',
+      customerIdPrefix: 'CN-',
+      autoBackupSchedule: 'DAILY',
+      whatsappBusinessNumber: '',
+    },
+  });
+
+  if (existingUsers > 0) {
+    return { bootstrapped: false, reason: 'Users already exist; no records modified.' };
+  }
+
+  const ownerPass = process.env.SEED_OWNER_PASSWORD || 'Owner@1234';
+  const workerPass = process.env.SEED_WORKER_PASSWORD || 'Worker@1234';
+  const [ownerHash, workerHash] = await Promise.all([
+    bcrypt.hash(ownerPass, 10),
+    bcrypt.hash(workerPass, 10),
+  ]);
+
+  await prisma.user.create({
+    data: {
+      username: 'owner',
+      email: 'owner@cablenet.in',
+      fullName: 'Owner',
+      phone: '+91 98450 12345',
+      passwordHash: ownerHash,
+      roleId: ownerRole.id,
+      isActive: true,
+    },
+  });
+
+  await prisma.user.create({
+    data: {
+      username: 'worker',
+      email: 'worker@cablenet.in',
+      fullName: 'Field Worker',
+      phone: '+91 98450 67890',
+      passwordHash: workerHash,
+      roleId: workerRole.id,
+      isActive: true,
+    },
+  });
+
+  return { bootstrapped: true, demoCustomersSeeded: 0 };
 }
 
 const isMain = process.argv[1]?.endsWith('seed.ts');

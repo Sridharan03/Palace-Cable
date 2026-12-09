@@ -278,9 +278,9 @@ export const CustomerFormPage: React.FC<{
                 className="mt-0.5 rounded border-slate-300 text-blue-700"
               />
               <span>
-                Customer explicitly opted in to receive WhatsApp monthly PDF bills, payment confirmations &amp; service alerts
+                Customer explicitly opted in to receive WhatsApp monthly bills, payment confirmations &amp; service alerts
                 <span className="block text-[11px] font-normal text-slate-500 mt-0.5">
-                  Unchecked by default. Only enable after the customer gives explicit permission. Unchecking records a revocation timestamp and stops automated WhatsApp alerts.
+                  Unchecked by default. Enable after the customer agrees to WhatsApp reminders/receipts. Unchecking records a revocation timestamp.
                 </span>
               </span>
             </label>

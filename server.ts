@@ -13,7 +13,7 @@ if (!process.env.DATABASE_URL) {
 
 import { verifyMutationSecurity } from './src/server/auth.ts';
 import { getPrisma, resetPrismaClient } from './src/server/db.ts';
-import { repairIncompleteInitialSeed, runSeed } from './prisma/seed.ts';
+import { ensureProductionBootstrap, repairIncompleteInitialSeed, runSeed } from './prisma/seed.ts';
 import authRoutes from './src/server/routes/authRoutes.ts';
 import dashboardRoutes from './src/server/routes/dashboardRoutes.ts';
 import customerRoutes from './src/server/routes/customerRoutes.ts';
@@ -22,13 +22,14 @@ import paymentRoutes from './src/server/routes/paymentRoutes.ts';
 import ledgerRoutes from './src/server/routes/ledgerRoutes.ts';
 import closingRoutes from './src/server/routes/closingRoutes.ts';
 import adminRoutes from './src/server/routes/adminRoutes.ts';
+import googleSheetsRoutes from './src/server/routes/googleSheetsRoutes.ts';
 import whatsappRoutes from './src/server/routes/whatsappRoutes.ts';
 import aiRoutes from './src/server/routes/aiRoutes.ts';
 import cronRoutes from './src/server/routes/cronRoutes.ts';
 import reportRoutes from './src/server/routes/reportRoutes.ts';
 import calendarRoutes from './src/server/routes/calendarRoutes.ts';
-import { startWhatsAppScheduler } from './src/server/services/whatsappService.ts';
-import { catchUpMonthlyCycle } from './src/server/services/monthlyResetService.ts';
+import { catchUpMonthlyCycle, startMonthlyCycleScheduler } from './src/server/services/monthlyResetService.ts';
+import { reconcileGoogleSheetsOnStartup, startGoogleSheetsSyncWorker } from './src/server/services/googleSheetsService.ts';
 
 async function ensureMigrationsApplied() {
   const prisma = getPrisma();
@@ -44,6 +45,8 @@ async function ensureMigrationsApplied() {
       await prisma.billingPeriod.findFirst({ select: { id: true } });
       await prisma.calendarHolidayCache.findFirst({ select: { id: true } });
       await prisma.paymentReversal.findFirst({ select: { id: true } });
+      await prisma.googleSheetSyncJob.findFirst({ select: { id: true } });
+      await prisma.googleSheetSyncState.findFirst({ select: { id: true } });
       schemaReady = true;
     }
   } catch {
@@ -65,11 +68,18 @@ async function ensureMigrationsApplied() {
 async function bootstrapDatabase() {
   await ensureMigrationsApplied();
   const prisma = getPrisma();
+  const isProduction = process.env.NODE_ENV === 'production';
   const userCount = await prisma.user.count().catch(() => 0);
+
   if (userCount === 0) {
-    console.log('[CableNet] Empty database detected — running initial seed...');
-    await runSeed();
-  } else {
+    if (isProduction && process.env.RUN_DEMO_SEED !== 'true') {
+      console.log('[CableNet] Production empty database — initializing roles and auth accounts only (demo customer seed disabled).');
+      await ensureProductionBootstrap();
+    } else {
+      console.log('[CableNet] Empty database detected — running initial development seed...');
+      await runSeed();
+    }
+  } else if (!isProduction || process.env.RUN_DEMO_SEED === 'true') {
     const repaired = await repairIncompleteInitialSeed().catch((err) => {
       console.error('[CableNet] Seed repair check failed:', err);
       return { restored: 0, totalCustomers: 0 };
@@ -89,14 +99,7 @@ async function startServer() {
 
   app.set('trust proxy', 1);
   app.use(cookieParser());
-  app.use(
-    express.json({
-      limit: '15mb',
-      verify: (req, _res, buf) => {
-        (req as express.Request & { rawBody?: Buffer }).rawBody = buf;
-      },
-    })
-  );
+  app.use(express.json({ limit: '15mb' }));
   app.use(express.urlencoded({ extended: true }));
 
   // Basic security headers & CSRF origin check on /api mutations
@@ -106,11 +109,7 @@ async function startServer() {
     next();
   });
 
-  app.use('/api', (req, res, next) => {
-    // Meta webhook POST authenticates via X-Hub-Signature-256 instead of browser headers
-    if (req.path === '/whatsapp/webhook') return next();
-    return verifyMutationSecurity(req, res, next);
-  });
+  app.use('/api', (req, res, next) => verifyMutationSecurity(req, res, next));
 
   app.get('/api/health', (_req, res) => {
     res.json({ status: 'ok', app: 'CableNet Manager', timezone: 'Asia/Kolkata' });
@@ -124,6 +123,7 @@ async function startServer() {
   app.use('/api/ledger', ledgerRoutes);
   app.use('/api/closings', closingRoutes);
   app.use('/api/admin', adminRoutes);
+  app.use('/api/admin/google-sheets', googleSheetsRoutes);
   app.use('/api/whatsapp', whatsappRoutes);
   app.use('/api/ai', aiRoutes);
   app.use('/api/cron', cronRoutes);
@@ -165,7 +165,11 @@ async function startServer() {
     void catchUpMonthlyCycle().catch((err) => {
       console.error('[Monthly Cycle] Startup catch-up error:', err);
     });
-    startWhatsAppScheduler();
+    startMonthlyCycleScheduler();
+    startGoogleSheetsSyncWorker();
+    void reconcileGoogleSheetsOnStartup().catch((err) => {
+      console.error('[GoogleSheets] Startup reconciliation error:', err);
+    });
   });
 }
 

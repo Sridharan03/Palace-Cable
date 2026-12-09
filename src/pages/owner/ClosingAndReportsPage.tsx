@@ -442,7 +442,7 @@ export const ClosingAndReportsPage: React.FC<{
                 onClick={() =>
                   runAction(
                     '/api/cron/monthly-start',
-                    { billingPeriod: cycleStatus.currentMonth, triggerWhatsApp: false },
+                    { billingPeriod: cycleStatus.currentMonth },
                     `${cycleStatus.currentMonthLabel} billing period active with carried-forward balances.`
                   )
                 }

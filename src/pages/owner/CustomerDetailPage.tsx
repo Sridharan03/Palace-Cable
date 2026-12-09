@@ -4,6 +4,7 @@ import { apiFetch } from '../../lib/api.ts';
 import { formatDateDDMMYYYY, formatDateTimeIST, formatINR, formatMonthLabel } from '../../shared/date.ts';
 import { StatusText } from '../../components/ui/StatusText.tsx';
 import { ConfirmDialog } from '../../components/ui/ConfirmDialog.tsx';
+import { WhatsAppComposerModal } from '../../components/WhatsAppComposerModal.tsx';
 
 interface CustomerDetailResponse {
   customer: {
@@ -102,7 +103,7 @@ export const CustomerDetailPage: React.FC<{
   const [error, setError] = useState('');
   const [statusModal, setStatusModal] = useState(false);
   const [newStatus, setNewStatus] = useState('INACTIVE');
-  const [waMsg, setWaMsg] = useState('');
+  const [waOpen, setWaOpen] = useState(false);
 
   const load = () => {
     setLoading(true);
@@ -159,32 +160,11 @@ export const CustomerDetailPage: React.FC<{
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            onClick={async () => {
-              setWaMsg('');
-              try {
-                const res = await apiFetch<{ sent: number; skipped: number; failed: number }>('/api/whatsapp/bill-reminders', {
-                  method: 'POST',
-                  body: JSON.stringify({
-                    accountingMonth: data.currentLedger.accountingMonth,
-                    templateName: 'monthly_bill',
-                    customerId: c.id,
-                  }),
-                });
-                setWaMsg(
-                  res.sent > 0
-                    ? 'WhatsApp monthly PDF bill sent.'
-                    : res.skipped > 0
-                    ? 'WhatsApp PDF bill skipped (customer has not opted in, invalid mobile, or already sent this month).'
-                    : 'WhatsApp credentials missing or Meta rejected template.'
-                );
-              } catch (err) {
-                setWaMsg(err instanceof Error ? err.message : 'Unable to send WhatsApp monthly PDF bill');
-              }
-            }}
+            onClick={() => setWaOpen(true)}
             className="inline-flex items-center gap-2 px-3 py-2 text-xs font-semibold text-emerald-800 bg-emerald-50 border border-emerald-300 rounded-lg hover:bg-emerald-100 cursor-pointer"
           >
             <MessageSquare className="w-4 h-4" />
-            Send PDF Bill on WhatsApp
+            WhatsApp Message
           </button>
           <a
             href={`/api/ledger/invoice-pdf/${c.id}?month=${encodeURIComponent(data.currentLedger.accountingMonth)}`}
@@ -222,12 +202,6 @@ export const CustomerDetailPage: React.FC<{
         </div>
       </div>
 
-      {waMsg && (
-        <div className="rounded-lg border border-slate-200 bg-white px-4 py-2.5 text-xs text-slate-700">
-          {waMsg}
-        </div>
-      )}
-
       {/* Top Grid: Contact + Services + Current Ledger */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
         <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-3 text-sm">
@@ -254,8 +228,8 @@ export const CustomerDetailPage: React.FC<{
           )}
           <div className="pt-2 border-t border-slate-100">
             <p className="text-xs text-slate-500">WhatsApp Opt-In Consent</p>
-            <p className={`text-xs font-semibold ${c.whatsappConsent ? 'text-emerald-700' : 'text-amber-700'}`}>
-              {c.whatsappConsent ? 'Opted In (Active)' : 'Not Opted In (Messages Blocked)'}
+            <p className={`text-xs font-semibold ${c.whatsappConsent ? 'text-emerald-700' : 'text-slate-600'}`}>
+              {c.whatsappConsent ? 'Opted In (Recorded)' : 'Not Recorded'}
             </p>
             {c.whatsappConsentAt && (
               <p className="text-[11px] text-slate-500">
@@ -461,6 +435,38 @@ export const CustomerDetailPage: React.FC<{
         onConfirm={handleToggleStatus}
         onCancel={() => setStatusModal(false)}
       />
+
+      {(() => {
+        const latestValidPayment =
+          c.payments.find((p) => p.status === 'CONFIRMED' || p.status === 'FLAGGED') || c.payments[0];
+        const serviceLabel =
+          c.cableEnabled && c.internetEnabled
+            ? 'Cable TV & Internet'
+            : c.internetEnabled
+            ? 'Internet Broadband'
+            : 'Cable TV';
+        return (
+          <WhatsAppComposerModal
+            open={waOpen}
+            onClose={() => setWaOpen(false)}
+            customer={{
+              id: c.id,
+              customerCode: c.customerCode,
+              name: c.name,
+              mobile: c.mobile,
+              area: c.area,
+              remainingDuePaise: l.remainingDuePaise,
+              monthlyBillPaise: l.currentBillPaise,
+              dueDateText: c.nextPaymentDueDate ? formatDateDDMMYYYY(c.nextPaymentDueDate) : null,
+              lastPaymentAmountPaise: latestValidPayment?.amountPaise ?? null,
+              lastPaymentMethod: latestValidPayment?.method ?? null,
+              lastPaymentDateText: latestValidPayment ? formatDateDDMMYYYY(latestValidPayment.paymentDate) : null,
+              receiptNumber: latestValidPayment?.receiptNumber ?? null,
+              serviceLabel,
+            }}
+          />
+        );
+      })()}
     </div>
   );
 };

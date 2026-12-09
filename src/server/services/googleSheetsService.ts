@@ -1,0 +1,1677 @@
+import crypto from 'crypto';
+import { google, type sheets_v4 } from 'googleapis';
+import { getPrisma } from '../db.ts';
+import { createNotification, writeAuditLog } from '../audit.ts';
+import { addISTCalendarDays, formatDateDDMMYYYY, formatDateTimeIST, getISTParts } from '../../shared/date.ts';
+import { computeInvoiceStatus, ensureMonthlyInvoiceForCustomer } from './ledgerService.ts';
+import { createSQLiteBackup } from './backupService.ts';
+
+export const GOOGLE_SHEET_TABS = [
+  'Customer Master',
+  'Payment History',
+  'Monthly Summary',
+  'Pending Customers',
+  'Payment Reversals',
+  'Backup Log',
+] as const;
+
+export type GoogleSheetTabName = (typeof GOOGLE_SHEET_TABS)[number];
+
+export type SheetCellValue = string | number | boolean;
+
+export interface SheetsGateway {
+  getSpreadsheetMeta(): Promise<{ title: string; sheetTitles: string[] }>;
+  addSheets(titles: string[]): Promise<void>;
+  getValues(range: string): Promise<string[][]>;
+  updateValues(range: string, values: SheetCellValue[][]): Promise<void>;
+  batchUpdateValues(data: Array<{ range: string; values: SheetCellValue[][] }>): Promise<void>;
+  appendValues(range: string, values: SheetCellValue[][]): Promise<void>;
+}
+
+let testGatewayOverride: SheetsGateway | null = null;
+
+/**
+ * Internal server-side test hook (never exposed over HTTP) so automated test suites
+ * can exercise retry/failure recovery/idempotency deterministically.
+ */
+export function setGoogleSheetsTestGateway(gateway: SheetsGateway | null): void {
+  testGatewayOverride = gateway;
+}
+
+function normalizePrivateKey(raw?: string): string {
+  if (!raw) return '';
+  let key = raw.trim();
+  if ((key.startsWith('"') && key.endsWith('"')) || (key.startsWith("'") && key.endsWith("'"))) {
+    key = key.slice(1, -1);
+  }
+  return key.replace(/\\n/g, '\n').trim();
+}
+
+function getEnvCredentials() {
+  const spreadsheetId = (process.env.GOOGLE_SHEETS_SPREADSHEET_ID || '').trim();
+  const clientEmail = (process.env.GOOGLE_SERVICE_ACCOUNT_EMAIL || '').trim();
+  const privateKey = normalizePrivateKey(process.env.GOOGLE_PRIVATE_KEY);
+  return { spreadsheetId, clientEmail, privateKey };
+}
+
+export function getGoogleSheetsConfigStatus() {
+  const { spreadsheetId, clientEmail, privateKey } = getEnvCredentials();
+  const hasSpreadsheetId = spreadsheetId.length > 0;
+  const hasServiceAccountEmail = clientEmail.length > 0 && clientEmail.includes('@');
+  const hasPrivateKey =
+    privateKey.length > 50 && privateKey.includes('BEGIN') && privateKey.includes('PRIVATE KEY');
+
+  const maskedSpreadsheetId = hasSpreadsheetId
+    ? spreadsheetId.length > 10
+      ? `${spreadsheetId.slice(0, 6)}...${spreadsheetId.slice(-4)}`
+      : '***'
+    : null;
+
+  return {
+    configured: Boolean(testGatewayOverride || (hasSpreadsheetId && hasServiceAccountEmail && hasPrivateKey)),
+    usingEnvCredentials: hasSpreadsheetId && hasServiceAccountEmail && hasPrivateKey,
+    hasSpreadsheetId,
+    hasServiceAccountEmail,
+    hasPrivateKey,
+    maskedSpreadsheetId,
+    spreadsheetUrl: hasSpreadsheetId ? `https://docs.google.com/spreadsheets/d/${spreadsheetId}` : null,
+  };
+}
+
+function sanitizeErrorMessage(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err || 'Unknown Google Sheets error');
+  return raw
+    .replace(/-----BEGIN[^-]+-----[\s\S]*?-----END[^-]+-----/g, '[REDACTED_KEY]')
+    .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.iam\.gserviceaccount\.com/g, '[REDACTED_SERVICE_ACCOUNT]')
+    .slice(0, 500);
+}
+
+function quoteTab(tab: GoogleSheetTabName): string {
+  return `'${tab.replace(/'/g, "''")}'`;
+}
+
+async function createLiveGateway(): Promise<SheetsGateway> {
+  if (testGatewayOverride) {
+    return testGatewayOverride;
+  }
+
+  const { spreadsheetId, clientEmail, privateKey } = getEnvCredentials();
+  if (!spreadsheetId || !clientEmail || !privateKey) {
+    throw new Error(
+      'Google Sheets credentials are not configured. Set GOOGLE_SHEETS_SPREADSHEET_ID, GOOGLE_SERVICE_ACCOUNT_EMAIL, and GOOGLE_PRIVATE_KEY on the server.'
+    );
+  }
+
+  const auth = new google.auth.JWT({
+    email: clientEmail,
+    key: privateKey,
+    scopes: ['https://www.googleapis.com/auth/spreadsheets'],
+  });
+
+  const sheets: sheets_v4.Sheets = google.sheets({ version: 'v4', auth });
+
+  return {
+    async getSpreadsheetMeta() {
+      const resp = await sheets.spreadsheets.get({
+        spreadsheetId,
+        fields: 'properties.title,sheets.properties.title',
+      });
+      const title = resp.data.properties?.title || 'CableNet Backup';
+      const sheetTitles = (resp.data.sheets || [])
+        .map((s) => s.properties?.title || '')
+        .filter(Boolean);
+      return { title, sheetTitles };
+    },
+
+    async addSheets(titles: string[]) {
+      if (titles.length === 0) return;
+      await sheets.spreadsheets.batchUpdate({
+        spreadsheetId,
+        requestBody: {
+          requests: titles.map((title) => ({
+            addSheet: { properties: { title } },
+          })),
+        },
+      });
+    },
+
+    async getValues(range: string) {
+      const resp = await sheets.spreadsheets.values.get({
+        spreadsheetId,
+        range,
+      });
+      if (!resp || !resp.data) {
+        throw new Error(`Incomplete Google Sheets API response while reading ${range}`);
+      }
+      const values = resp.data.values || [];
+      return values.map((row) => row.map((cell) => String(cell ?? '')));
+    },
+
+    async updateValues(range: string, values: SheetCellValue[][]) {
+      await sheets.spreadsheets.values.update({
+        spreadsheetId,
+        range,
+        valueInputOption: 'USER_ENTERED',
+        requestBody: { values },
+      });
+    },
+
+    async batchUpdateValues(data: Array<{ range: string; values: SheetCellValue[][] }>) {
+      if (data.length === 0) return;
+      // Chunk into batches of 200 ranges to respect Google Sheets request limits
+      for (let i = 0; i < data.length; i += 200) {
+        const chunk = data.slice(i, i + 200);
+        await sheets.spreadsheets.values.batchUpdate({
+          spreadsheetId,
+          requestBody: {
+            valueInputOption: 'USER_ENTERED',
+            data: chunk,
+          },
+        });
+      }
+    },
+
+    async appendValues(range: string, values: SheetCellValue[][]) {
+      if (values.length === 0) return;
+      for (let i = 0; i < values.length; i += 500) {
+        const chunk = values.slice(i, i + 500);
+        await sheets.spreadsheets.values.append({
+          spreadsheetId,
+          range,
+          valueInputOption: 'USER_ENTERED',
+          insertDataOption: 'INSERT_ROWS',
+          requestBody: { values: chunk },
+        });
+      }
+    },
+  };
+}
+
+const HEADERS: Record<GoogleSheetTabName, string[]> = {
+  'Customer Master': [
+    'Customer ID',
+    'Customer Code',
+    'Name',
+    'Mobile',
+    'Address',
+    'Area',
+    'Cable Connected',
+    'Cable Monthly Charge (INR)',
+    'Internet Connected',
+    'Internet Monthly Charge (INR)',
+    'Total Monthly Charge (INR)',
+    'Opening Balance (INR)',
+    'Customer Status',
+    'Registration Date (IST)',
+    'Last Payment Date (IST)',
+    'Next Payment Due Date (IST)',
+    'Last Synced (IST)',
+  ],
+  'Payment History': [
+    'Payment ID',
+    'Transaction ID',
+    'Receipt Number',
+    'Customer ID',
+    'Customer Code',
+    'Customer Name',
+    'Payment Date (IST)',
+    'Accounting Month',
+    'Amount (INR)',
+    'Payment Method',
+    'UPI Reference',
+    'Payment Status',
+    'Collected By Worker',
+    'Created Date (IST)',
+    'Cancellation / Reversal Status',
+    'Cancellation / Reversal Reason',
+  ],
+  'Monthly Summary': [
+    'Accounting Month (YYYY-MM)',
+    'Year',
+    'Month',
+    'Total Customers',
+    'Active Customers',
+    'Total Collections (INR)',
+    'Cable Collections (INR)',
+    'Internet Collections (INR)',
+    'Pending Amounts (INR)',
+    'Paid Customer Count',
+    'Unpaid Customer Count',
+    'Closing Status',
+    'Last Synced (IST)',
+  ],
+  'Pending Customers': [
+    'Customer ID',
+    'Customer Code',
+    'Customer Name',
+    'Mobile Number',
+    'Area',
+    'Monthly Charge (INR)',
+    'Outstanding Balance (INR)',
+    'Last Payment Date (IST)',
+    'Next Payment Due Date (IST)',
+    'Payment Status',
+    'Last Synced (IST)',
+  ],
+  'Payment Reversals': [
+    'Reversal / Cancel Key',
+    'Type',
+    'Original Payment ID',
+    'Original Transaction ID',
+    'Receipt Number',
+    'Customer ID',
+    'Customer Name',
+    'Amount (INR)',
+    'Method',
+    'Status',
+    'Reason Category',
+    'Reason',
+    'Initiated By',
+    'Reviewed By',
+    'Event Date (IST)',
+  ],
+  'Backup Log': [
+    'Log ID',
+    'Timestamp (IST)',
+    'Trigger Event',
+    'Target Scope',
+    'Rows Synced',
+    'Status',
+    'Triggered By',
+    'Notes',
+  ],
+};
+
+function paiseToInrNumber(paise: number): number {
+  return Number((paise / 100).toFixed(2));
+}
+
+function rowsEqual(existing: string[] | undefined, next: SheetCellValue[]): boolean {
+  if (!existing) return false;
+  for (let i = 0; i < next.length; i++) {
+    const a = String(existing[i] ?? '').trim();
+    const b = String(next[i] ?? '').trim();
+    if (a !== b) return false;
+  }
+  return true;
+}
+
+export async function ensureRequiredTabsExist(gw?: SheetsGateway): Promise<{
+  spreadsheetTitle: string;
+  createdTabs: string[];
+  existingTabs: string[];
+}> {
+  const gateway = gw || (await createLiveGateway());
+  const meta = await gateway.getSpreadsheetMeta();
+  if (!meta || !Array.isArray(meta.sheetTitles)) {
+    throw new Error('Google Sheets metadata returned an incomplete response.');
+  }
+
+  const existingSet = new Set(meta.sheetTitles);
+  const missingTabs = GOOGLE_SHEET_TABS.filter((t) => !existingSet.has(t));
+  if (missingTabs.length > 0) {
+    await gateway.addSheets(missingTabs);
+  }
+
+  // Ensure row 1 header exists on each tab (never overwriting non-empty data)
+  for (const tab of GOOGLE_SHEET_TABS) {
+    const existingHeader = await gateway.getValues(`${quoteTab(tab)}!A1:Z1`);
+    const firstRow = existingHeader[0] || [];
+    if (firstRow.length === 0 || firstRow.every((cell) => cell.trim() === '')) {
+      await gateway.updateValues(`${quoteTab(tab)}!A1`, [HEADERS[tab]]);
+    }
+  }
+
+  return {
+    spreadsheetTitle: meta.title,
+    createdTabs: missingTabs,
+    existingTabs: meta.sheetTitles,
+  };
+}
+
+async function syncCustomerMasterRows(gw: SheetsGateway, customerIds?: number[]): Promise<number> {
+  const prisma = getPrisma();
+  const existingRows = await gw.getValues(`${quoteTab('Customer Master')}!A1:Q`);
+  const rowMap = new Map<string, { rowNum: number; values: string[] }>();
+  for (let i = 1; i < existingRows.length; i++) {
+    const idKey = String(existingRows[i][0] || '').trim();
+    if (idKey) {
+      rowMap.set(idKey, { rowNum: i + 1, values: existingRows[i] });
+    }
+  }
+
+  const customers = await prisma.customer.findMany({
+    where: {
+      isDeleted: false,
+      ...(customerIds && customerIds.length > 0 ? { id: { in: customerIds } } : {}),
+    },
+    orderBy: { id: 'asc' },
+  });
+
+  const syncedAt = formatDateTimeIST(new Date());
+  const updates: Array<{ range: string; values: SheetCellValue[][] }> = [];
+  const appends: SheetCellValue[][] = [];
+
+  for (const c of customers) {
+    const existing = rowMap.get(String(c.id));
+    // Protect against accidentally overwriting valid positive monthly charges in sheet with 0
+    // if an anomalous zero were ever encountered on an enabled service
+    let cablePaise = c.cableChargePaise;
+    let internetPaise = c.internetChargePaise;
+    if (existing) {
+      const prevCableInr = Number(existing.values[7] || 0);
+      const prevNetInr = Number(existing.values[9] || 0);
+      if (c.cableEnabled && cablePaise === 0 && Number.isFinite(prevCableInr) && prevCableInr > 0) {
+        cablePaise = Math.round(prevCableInr * 100);
+      }
+      if (c.internetEnabled && internetPaise === 0 && Number.isFinite(prevNetInr) && prevNetInr > 0) {
+        internetPaise = Math.round(prevNetInr * 100);
+      }
+    }
+
+    const totalMonthlyPaise =
+      (c.cableEnabled ? cablePaise : 0) + (c.internetEnabled ? internetPaise : 0);
+
+    const row: SheetCellValue[] = [
+      String(c.id),
+      c.customerCode,
+      c.name,
+      c.mobile,
+      c.address,
+      c.area,
+      c.cableEnabled ? 'YES' : 'NO',
+      paiseToInrNumber(cablePaise),
+      c.internetEnabled ? 'YES' : 'NO',
+      paiseToInrNumber(internetPaise),
+      paiseToInrNumber(totalMonthlyPaise),
+      paiseToInrNumber(c.openingBalancePaise),
+      c.status,
+      formatDateDDMMYYYY(c.registrationDate),
+      c.lastPaymentDate ? formatDateDDMMYYYY(c.lastPaymentDate) : '—',
+      c.nextPaymentDueDate ? formatDateDDMMYYYY(c.nextPaymentDueDate) : '—',
+      syncedAt,
+    ];
+
+    if (existing) {
+      // Compare excluding column Q (timestamp) so unchanged rows aren't rewritten unnecessarily
+      if (!rowsEqual(existing.values.slice(0, 16), row.slice(0, 16))) {
+        updates.push({
+          range: `${quoteTab('Customer Master')}!A${existing.rowNum}:Q${existing.rowNum}`,
+          values: [row],
+        });
+      }
+    } else {
+      appends.push(row);
+    }
+  }
+
+  await gw.batchUpdateValues(updates);
+  await gw.appendValues(`${quoteTab('Customer Master')}!A:Q`, appends);
+
+  return updates.length + appends.length;
+}
+
+async function syncPaymentHistoryRows(gw: SheetsGateway, paymentIds?: number[]): Promise<number> {
+  const prisma = getPrisma();
+  const existingRows = await gw.getValues(`${quoteTab('Payment History')}!A1:P`);
+  const rowMap = new Map<string, { rowNum: number; values: string[] }>();
+  for (let i = 1; i < existingRows.length; i++) {
+    const idKey = String(existingRows[i][0] || '').trim();
+    if (idKey) {
+      rowMap.set(idKey, { rowNum: i + 1, values: existingRows[i] });
+    }
+  }
+
+  const payments = await prisma.payment.findMany({
+    where: paymentIds && paymentIds.length > 0 ? { id: { in: paymentIds } } : undefined,
+    include: {
+      customer: { select: { id: true, customerCode: true, name: true } },
+      collectedBy: { select: { fullName: true } },
+      reversals: { orderBy: { createdAt: 'desc' }, take: 1 },
+    },
+    orderBy: { id: 'asc' },
+  });
+
+  const updates: Array<{ range: string; values: SheetCellValue[][] }> = [];
+  const appends: SheetCellValue[][] = [];
+
+  for (const p of payments) {
+    const latestRev = p.reversals[0];
+    const reasonText = p.reversalReason || p.cancelReason || latestRev?.reason || p.flagReason || '';
+    const row: SheetCellValue[] = [
+      String(p.id),
+      p.transactionId,
+      p.receiptNumber,
+      String(p.customerId),
+      p.customer.customerCode,
+      p.customer.name,
+      formatDateTimeIST(p.paymentDate),
+      p.accountingMonth,
+      paiseToInrNumber(p.amountPaise),
+      p.method,
+      p.upiReference || '',
+      p.status,
+      p.collectedBy?.fullName || '',
+      formatDateTimeIST(p.createdAt),
+      p.reversalStatus || 'NONE',
+      reasonText,
+    ];
+
+    const existing = rowMap.get(String(p.id));
+    if (existing) {
+      if (!rowsEqual(existing.values, row)) {
+        updates.push({
+          range: `${quoteTab('Payment History')}!A${existing.rowNum}:P${existing.rowNum}`,
+          values: [row],
+        });
+      }
+    } else {
+      appends.push(row);
+    }
+  }
+
+  await gw.batchUpdateValues(updates);
+  await gw.appendValues(`${quoteTab('Payment History')}!A:P`, appends);
+
+  return updates.length + appends.length;
+}
+
+async function syncMonthlySummaryRows(gw: SheetsGateway, targetMonths?: string[]): Promise<number> {
+  const prisma = getPrisma();
+  const existingRows = await gw.getValues(`${quoteTab('Monthly Summary')}!A1:M`);
+  const rowMap = new Map<string, { rowNum: number; values: string[] }>();
+  for (let i = 1; i < existingRows.length; i++) {
+    const monthKey = String(existingRows[i][0] || '').trim();
+    if (monthKey) {
+      rowMap.set(monthKey, { rowNum: i + 1, values: existingRows[i] });
+    }
+  }
+
+  let months: string[] = [];
+  if (targetMonths && targetMonths.length > 0) {
+    months = Array.from(new Set(targetMonths)).sort();
+  } else {
+    const [invM, payM, clsM, perM] = await Promise.all([
+      prisma.invoice.findMany({ distinct: ['accountingMonth'], select: { accountingMonth: true } }),
+      prisma.payment.findMany({ distinct: ['accountingMonth'], select: { accountingMonth: true } }),
+      prisma.monthlyClosing.findMany({ select: { accountingMonth: true } }),
+      prisma.billingPeriod.findMany({ select: { billingPeriod: true } }),
+    ]);
+    const set = new Set<string>([
+      getISTParts().yearMonth,
+      ...invM.map((r) => r.accountingMonth),
+      ...payM.map((r) => r.accountingMonth),
+      ...clsM.map((r) => r.accountingMonth),
+      ...perM.map((r) => r.billingPeriod),
+    ]);
+    months = Array.from(set).sort();
+  }
+
+  const allCustomers = await prisma.customer.findMany({
+    where: { isDeleted: false },
+    select: { id: true, status: true, cableEnabled: true, cableChargePaise: true, internetEnabled: true, internetChargePaise: true },
+  });
+  const custMap = new Map(allCustomers.map((c) => [c.id, c]));
+
+  const syncedAt = formatDateTimeIST(new Date());
+  const updates: Array<{ range: string; values: SheetCellValue[][] }> = [];
+  const appends: SheetCellValue[][] = [];
+
+  for (const month of months) {
+    if (!/^\d{4}-\d{2}$/.test(month)) continue;
+    const [yearStr, monthNumStr] = month.split('-');
+    const monthName = new Intl.DateTimeFormat('en-IN', { month: 'long', timeZone: 'Asia/Kolkata' }).format(
+      new Date(`${month}-15T12:00:00+05:30`)
+    );
+
+    const [closing, period, invoices, payments] = await Promise.all([
+      prisma.monthlyClosing.findUnique({ where: { accountingMonth: month } }),
+      prisma.billingPeriod.findUnique({ where: { billingPeriod: month } }),
+      prisma.invoice.findMany({ where: { accountingMonth: month } }),
+      prisma.payment.findMany({
+        where: { accountingMonth: month, status: { in: ['CONFIRMED', 'FLAGGED'] } },
+      }),
+    ]);
+
+    const invByCust = new Map(invoices.map((inv) => [inv.customerId, inv]));
+
+    let totalCollectionsPaise = 0;
+    let cableCollectionsPaise = 0;
+    let internetCollectionsPaise = 0;
+
+    for (const p of payments) {
+      totalCollectionsPaise += p.amountPaise;
+      const inv = invByCust.get(p.customerId);
+      const cust = custMap.get(p.customerId);
+      const cCharge = inv ? inv.cableChargePaise : cust?.cableEnabled ? cust.cableChargePaise : 0;
+      const iCharge = inv ? inv.internetChargePaise : cust?.internetEnabled ? cust.internetChargePaise : 0;
+
+      if (cCharge > 0 && iCharge <= 0) {
+        cableCollectionsPaise += p.amountPaise;
+      } else if (iCharge > 0 && cCharge <= 0) {
+        internetCollectionsPaise += p.amountPaise;
+      } else if (cCharge > 0 && iCharge > 0) {
+        const cableShare = Math.round((p.amountPaise * cCharge) / (cCharge + iCharge));
+        cableCollectionsPaise += cableShare;
+        internetCollectionsPaise += p.amountPaise - cableShare;
+      } else {
+        cableCollectionsPaise += p.amountPaise;
+      }
+    }
+
+    const totalCustomers = closing?.status === 'FINALIZED' ? closing.totalCustomers : allCustomers.length;
+    const activeCustomers =
+      closing?.status === 'FINALIZED'
+        ? closing.activeCustomers
+        : allCustomers.filter((c) => c.status === 'ACTIVE').length;
+    const pendingAmountsPaise = invoices.reduce((s, inv) => s + Math.max(0, inv.remainingDuePaise), 0);
+    const paidCustomerCount = invoices.filter((inv) => inv.remainingDuePaise <= 0).length;
+    const unpaidCustomerCount = invoices.filter((inv) => inv.remainingDuePaise > 0).length;
+    const closingStatus = closing?.status || period?.status || 'OPEN';
+
+    const row: SheetCellValue[] = [
+      month,
+      Number(yearStr),
+      monthName || monthNumStr,
+      totalCustomers,
+      activeCustomers,
+      paiseToInrNumber(
+        closing?.status === 'FINALIZED' ? closing.totalCollectionsPaise : totalCollectionsPaise
+      ),
+      paiseToInrNumber(cableCollectionsPaise),
+      paiseToInrNumber(internetCollectionsPaise),
+      paiseToInrNumber(
+        closing?.status === 'FINALIZED' ? closing.totalClosingOutstandingPaise : pendingAmountsPaise
+      ),
+      paidCustomerCount,
+      unpaidCustomerCount,
+      closingStatus,
+      syncedAt,
+    ];
+
+    const existing = rowMap.get(month);
+    if (existing) {
+      if (!rowsEqual(existing.values.slice(0, 12), row.slice(0, 12))) {
+        updates.push({
+          range: `${quoteTab('Monthly Summary')}!A${existing.rowNum}:M${existing.rowNum}`,
+          values: [row],
+        });
+      }
+    } else {
+      appends.push(row);
+    }
+  }
+
+  await gw.batchUpdateValues(updates);
+  await gw.appendValues(`${quoteTab('Monthly Summary')}!A:M`, appends);
+
+  return updates.length + appends.length;
+}
+
+async function syncPendingCustomersTab(gw: SheetsGateway): Promise<number> {
+  const prisma = getPrisma();
+  const currMonth = getISTParts().yearMonth;
+  const existingRows = await gw.getValues(`${quoteTab('Pending Customers')}!A1:K`);
+  const syncedAt = formatDateTimeIST(new Date());
+
+  const invoices = await prisma.invoice.findMany({
+    where: {
+      accountingMonth: currMonth,
+      remainingDuePaise: { gt: 0 },
+      customer: { isDeleted: false },
+    },
+    include: { customer: true },
+    orderBy: [{ remainingDuePaise: 'desc' }, { customer: { customerCode: 'asc' } }],
+  });
+
+  const rows: SheetCellValue[][] = invoices.map((inv) => {
+    const c = inv.customer;
+    const monthlyPaise =
+      (c.cableEnabled ? c.cableChargePaise : 0) + (c.internetEnabled ? c.internetChargePaise : 0);
+    const status = computeInvoiceStatus(
+      inv.remainingDuePaise,
+      inv.paidAmountPaise,
+      inv.creditAppliedPaise,
+      inv.dueDate
+    );
+    return [
+      String(c.id),
+      c.customerCode,
+      c.name,
+      c.mobile,
+      c.area,
+      paiseToInrNumber(monthlyPaise),
+      paiseToInrNumber(inv.remainingDuePaise),
+      c.lastPaymentDate ? formatDateDDMMYYYY(c.lastPaymentDate) : '—',
+      c.nextPaymentDueDate
+        ? formatDateDDMMYYYY(c.nextPaymentDueDate)
+        : formatDateDDMMYYYY(inv.dueDate),
+      status,
+      syncedAt,
+    ];
+  });
+
+  const payload: SheetCellValue[][] = [HEADERS['Pending Customers'], ...rows];
+  await gw.updateValues(`${quoteTab('Pending Customers')}!A1:K${payload.length}`, payload);
+
+  // Only blank out trailing old rows AFTER new rows succeed cleanly
+  if (existingRows.length > payload.length) {
+    const clearRows: SheetCellValue[][] = [];
+    for (let r = payload.length; r < existingRows.length; r++) {
+      clearRows.push(new Array(11).fill(''));
+    }
+    await gw.updateValues(
+      `${quoteTab('Pending Customers')}!A${payload.length + 1}:K${existingRows.length}`,
+      clearRows
+    );
+  }
+
+  return rows.length;
+}
+
+async function syncPaymentReversalsRows(gw: SheetsGateway): Promise<number> {
+  const prisma = getPrisma();
+  const existingRows = await gw.getValues(`${quoteTab('Payment Reversals')}!A1:O`);
+  const rowMap = new Map<string, { rowNum: number; values: string[] }>();
+  for (let i = 1; i < existingRows.length; i++) {
+    const key = String(existingRows[i][0] || '').trim();
+    if (key) {
+      rowMap.set(key, { rowNum: i + 1, values: existingRows[i] });
+    }
+  }
+
+  const [reversals, cancelledPayments] = await Promise.all([
+    prisma.paymentReversal.findMany({
+      include: {
+        originalPayment: { select: { receiptNumber: true } },
+        customer: { select: { id: true, name: true } },
+        initiatedBy: { select: { fullName: true } },
+        reviewedBy: { select: { fullName: true } },
+      },
+      orderBy: { id: 'asc' },
+    }),
+    prisma.payment.findMany({
+      where: { status: { in: ['CANCELLED', 'REJECTED', 'VOIDED'] } },
+      include: {
+        customer: { select: { id: true, name: true } },
+        collectedBy: { select: { fullName: true } },
+        cancelledBy: { select: { fullName: true } },
+      },
+      orderBy: { id: 'asc' },
+    }),
+  ]);
+
+  const updates: Array<{ range: string; values: SheetCellValue[][] }> = [];
+  const appends: SheetCellValue[][] = [];
+
+  for (const r of reversals) {
+    const key = r.reversalTransactionId || `REV-${r.id}`;
+    const row: SheetCellValue[] = [
+      key,
+      r.requestType,
+      String(r.originalPaymentId),
+      r.originalTransactionId,
+      r.originalPayment?.receiptNumber || '',
+      String(r.customerId),
+      r.customer?.name || '',
+      paiseToInrNumber(r.amountPaise),
+      r.method,
+      r.status,
+      r.reasonCategory || 'OTHER',
+      r.reason,
+      r.initiatedBy?.fullName || '',
+      r.reviewedBy?.fullName || '',
+      formatDateTimeIST(r.reviewedAt || r.createdAt),
+    ];
+    const existing = rowMap.get(key);
+    if (existing) {
+      if (!rowsEqual(existing.values, row)) {
+        updates.push({
+          range: `${quoteTab('Payment Reversals')}!A${existing.rowNum}:O${existing.rowNum}`,
+          values: [row],
+        });
+      }
+    } else {
+      appends.push(row);
+    }
+  }
+
+  for (const p of cancelledPayments) {
+    const key = `CAN-${p.id}`;
+    const row: SheetCellValue[] = [
+      key,
+      p.status,
+      String(p.id),
+      p.transactionId,
+      p.receiptNumber,
+      String(p.customerId),
+      p.customer?.name || '',
+      paiseToInrNumber(p.amountPaise),
+      p.method,
+      p.status,
+      'CANCELLATION',
+      p.cancelReason || p.flagReason || '',
+      p.collectedBy?.fullName || '',
+      p.cancelledBy?.fullName || '',
+      formatDateTimeIST(p.cancelledAt || p.updatedAt),
+    ];
+    const existing = rowMap.get(key);
+    if (existing) {
+      if (!rowsEqual(existing.values, row)) {
+        updates.push({
+          range: `${quoteTab('Payment Reversals')}!A${existing.rowNum}:O${existing.rowNum}`,
+          values: [row],
+        });
+      }
+    } else {
+      appends.push(row);
+    }
+  }
+
+  await gw.batchUpdateValues(updates);
+  await gw.appendValues(`${quoteTab('Payment Reversals')}!A:O`, appends);
+
+  return updates.length + appends.length;
+}
+
+async function appendBackupLogEntry(
+  gw: SheetsGateway,
+  params: {
+    triggerEvent: string;
+    scope: string;
+    rowsSynced: number;
+    status: string;
+    triggeredBy: string;
+    notes: string;
+  }
+) {
+  const logId = `LOG-${getISTParts().isoDate.replace(/-/g, '')}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+  await gw.appendValues(`${quoteTab('Backup Log')}!A:H`, [
+    [
+      logId,
+      formatDateTimeIST(new Date()),
+      params.triggerEvent,
+      params.scope,
+      params.rowsSynced,
+      params.status,
+      params.triggeredBy,
+      params.notes.slice(0, 300),
+    ],
+  ]);
+}
+
+async function updateSyncState(data: {
+  lastSyncStatus?: string;
+  lastAttemptAt?: Date;
+  lastSuccessAt?: Date;
+  lastFullSyncAt?: Date;
+  lastReconciledAt?: Date;
+  lastError?: string | null;
+  lastSummaryJson?: string;
+}) {
+  const prisma = getPrisma();
+  await prisma.googleSheetSyncState.upsert({
+    where: { id: 1 },
+    update: data,
+    create: {
+      id: 1,
+      lastSyncStatus: data.lastSyncStatus || 'IDLE',
+      ...data,
+    },
+  });
+}
+
+function getBackoffMs(attempts: number): number {
+  const scheduleSec = [10, 30, 120, 600, 1800, 3600];
+  const idx = Math.max(0, Math.min(scheduleSec.length - 1, attempts - 1));
+  return scheduleSec[idx] * 1000;
+}
+
+export interface EnqueueSyncInput {
+  eventType:
+    | 'CUSTOMER_UPSERT'
+    | 'PAYMENT_UPSERT'
+    | 'REVERSAL_UPSERT'
+    | 'ADJUSTMENT'
+    | 'MONTHLY_SUMMARY'
+    | 'FULL_SYNC';
+  entityType: 'Customer' | 'Payment' | 'PaymentReversal' | 'MonthlyClosing' | 'System';
+  entityId: string | number;
+  reason: string;
+}
+
+/**
+ * Persists a sync job into SQLite so failed Google API calls automatically retry with backoff.
+ * Never throws so primary database operations (especially payments) are never blocked.
+ */
+export async function enqueueGoogleSheetsSync(input: EnqueueSyncInput): Promise<void> {
+  try {
+    const prisma = getPrisma();
+    const entityIdStr = String(input.entityId);
+    const dedupeKey = `${input.eventType}:${entityIdStr}`;
+    const now = new Date();
+
+    await prisma.googleSheetSyncJob.upsert({
+      where: { dedupeKey },
+      update: {
+        reason: input.reason,
+        status: 'PENDING',
+        attempts: 0,
+        nextRetryAt: now,
+        lastError: null,
+        completedAt: null,
+      },
+      create: {
+        dedupeKey,
+        eventType: input.eventType,
+        entityType: input.entityType,
+        entityId: entityIdStr,
+        reason: input.reason,
+        status: 'PENDING',
+        attempts: 0,
+        nextRetryAt: now,
+      },
+    });
+
+    // Kick off async non-blocking queue processing
+    setImmediate(() => {
+      void processPendingSyncQueue().catch((err) => {
+        console.error('[GoogleSheets] Background sync error:', sanitizeErrorMessage(err));
+      });
+    });
+  } catch (err) {
+    console.error('[GoogleSheets] Failed to enqueue sync job:', sanitizeErrorMessage(err));
+  }
+}
+
+async function executeSyncJob(gw: SheetsGateway, job: { eventType: string; entityId: string; reason: string }): Promise<number> {
+  let rowsSynced = 0;
+  await ensureRequiredTabsExist(gw);
+
+  switch (job.eventType) {
+    case 'CUSTOMER_UPSERT': {
+      const id = Number(job.entityId);
+      rowsSynced += await syncCustomerMasterRows(gw, Number.isInteger(id) && id > 0 ? [id] : undefined);
+      rowsSynced += await syncPendingCustomersTab(gw);
+      rowsSynced += await syncMonthlySummaryRows(gw, [getISTParts().yearMonth]);
+      break;
+    }
+
+    case 'PAYMENT_UPSERT': {
+      const paymentId = Number(job.entityId);
+      const prisma = getPrisma();
+      const payment = Number.isInteger(paymentId)
+        ? await prisma.payment.findUnique({ where: { id: paymentId }, select: { customerId: true, accountingMonth: true } })
+        : null;
+      rowsSynced += await syncPaymentHistoryRows(gw, Number.isInteger(paymentId) ? [paymentId] : undefined);
+      if (payment) {
+        rowsSynced += await syncCustomerMasterRows(gw, [payment.customerId]);
+        rowsSynced += await syncMonthlySummaryRows(gw, [payment.accountingMonth]);
+      } else {
+        rowsSynced += await syncMonthlySummaryRows(gw);
+      }
+      rowsSynced += await syncPendingCustomersTab(gw);
+      break;
+    }
+
+    case 'REVERSAL_UPSERT': {
+      const paymentId = Number(job.entityId);
+      const prisma = getPrisma();
+      const payment = Number.isInteger(paymentId)
+        ? await prisma.payment.findUnique({ where: { id: paymentId }, select: { customerId: true, accountingMonth: true } })
+        : null;
+      rowsSynced += await syncPaymentReversalsRows(gw);
+      rowsSynced += await syncPaymentHistoryRows(gw, Number.isInteger(paymentId) ? [paymentId] : undefined);
+      if (payment) {
+        rowsSynced += await syncCustomerMasterRows(gw, [payment.customerId]);
+        rowsSynced += await syncMonthlySummaryRows(gw, [payment.accountingMonth]);
+      }
+      rowsSynced += await syncPendingCustomersTab(gw);
+      break;
+    }
+
+    case 'ADJUSTMENT': {
+      const [cidStr, monthStr] = job.entityId.split(':');
+      const cid = Number(cidStr);
+      if (Number.isInteger(cid) && cid > 0) {
+        rowsSynced += await syncCustomerMasterRows(gw, [cid]);
+      }
+      if (monthStr && /^\d{4}-\d{2}$/.test(monthStr)) {
+        rowsSynced += await syncMonthlySummaryRows(gw, [monthStr]);
+      }
+      rowsSynced += await syncPendingCustomersTab(gw);
+      break;
+    }
+
+    case 'MONTHLY_SUMMARY': {
+      const monthStr = /^\d{4}-\d{2}$/.test(job.entityId) ? job.entityId : getISTParts().yearMonth;
+      rowsSynced += await syncMonthlySummaryRows(gw, [monthStr]);
+      rowsSynced += await syncPendingCustomersTab(gw);
+      break;
+    }
+
+    case 'FULL_SYNC':
+    default: {
+      rowsSynced += await syncCustomerMasterRows(gw);
+      rowsSynced += await syncPaymentHistoryRows(gw);
+      rowsSynced += await syncMonthlySummaryRows(gw);
+      rowsSynced += await syncPendingCustomersTab(gw);
+      rowsSynced += await syncPaymentReversalsRows(gw);
+      break;
+    }
+  }
+
+  await appendBackupLogEntry(gw, {
+    triggerEvent: job.eventType,
+    scope: job.entityId,
+    rowsSynced,
+    status: 'SUCCESS',
+    triggeredBy: 'AUTO_QUEUE',
+    notes: job.reason,
+  });
+
+  return rowsSynced;
+}
+
+let queueWorkerRunning = false;
+let queuePollTimer: NodeJS.Timeout | null = null;
+
+export async function processPendingSyncQueue(limit = 15): Promise<{
+  processed: number;
+  succeeded: number;
+  failed: number;
+  skippedUnconfigured?: boolean;
+}> {
+  if (queueWorkerRunning) {
+    return { processed: 0, succeeded: 0, failed: 0 };
+  }
+
+  const cfg = getGoogleSheetsConfigStatus();
+  if (!cfg.configured) {
+    await updateSyncState({
+      lastSyncStatus: 'UNCONFIGURED',
+      lastError: null,
+    });
+    return { processed: 0, succeeded: 0, failed: 0, skippedUnconfigured: true };
+  }
+
+  queueWorkerRunning = true;
+  const prisma = getPrisma();
+  let processed = 0;
+  let succeeded = 0;
+  let failed = 0;
+
+  try {
+    const now = new Date();
+    const jobs = await prisma.googleSheetSyncJob.findMany({
+      where: {
+        status: 'PENDING',
+        nextRetryAt: { lte: now },
+      },
+      orderBy: { createdAt: 'asc' },
+      take: limit,
+    });
+
+    if (jobs.length === 0) {
+      return { processed: 0, succeeded: 0, failed: 0 };
+    }
+
+    await updateSyncState({ lastSyncStatus: 'SYNCING', lastAttemptAt: now });
+    const gw = await createLiveGateway();
+
+    for (const job of jobs) {
+      processed++;
+      try {
+        await prisma.googleSheetSyncJob.update({
+          where: { id: job.id },
+          data: { status: 'PROCESSING' },
+        });
+
+        await executeSyncJob(gw, job);
+
+        await prisma.googleSheetSyncJob.update({
+          where: { id: job.id },
+          data: {
+            status: 'COMPLETED',
+            lastError: null,
+            completedAt: new Date(),
+          },
+        });
+        succeeded++;
+      } catch (err) {
+        const cleanErr = sanitizeErrorMessage(err);
+        const nextAttempts = job.attempts + 1;
+        const exhausted = nextAttempts >= job.maxAttempts;
+        const nextRetryAt = new Date(Date.now() + getBackoffMs(nextAttempts));
+
+        await prisma.googleSheetSyncJob.update({
+          where: { id: job.id },
+          data: {
+            status: exhausted ? 'FAILED' : 'PENDING',
+            attempts: nextAttempts,
+            nextRetryAt,
+            lastError: cleanErr,
+          },
+        });
+        failed++;
+        await updateSyncState({
+          lastSyncStatus: 'ERROR',
+          lastAttemptAt: new Date(),
+          lastError: cleanErr,
+        });
+      }
+    }
+
+    if (succeeded > 0 && failed === 0) {
+      await updateSyncState({
+        lastSyncStatus: 'SUCCESS',
+        lastSuccessAt: new Date(),
+        lastError: null,
+      });
+    } else if (succeeded > 0 && failed > 0) {
+      await updateSyncState({
+        lastSyncStatus: 'PARTIAL',
+        lastSuccessAt: new Date(),
+      });
+    }
+  } catch (err) {
+    const cleanErr = sanitizeErrorMessage(err);
+    await updateSyncState({
+      lastSyncStatus: 'ERROR',
+      lastAttemptAt: new Date(),
+      lastError: cleanErr,
+    });
+  } finally {
+    queueWorkerRunning = false;
+  }
+
+  return { processed, succeeded, failed };
+}
+
+export async function runFullGoogleSheetsSync(options: {
+  triggeredByName: string;
+  actorId?: number | null;
+  reason?: string;
+  isReconciliation?: boolean;
+}) {
+  const cfg = getGoogleSheetsConfigStatus();
+  if (!cfg.configured) {
+    await updateSyncState({
+      lastSyncStatus: 'UNCONFIGURED',
+      lastError: 'Google Sheets credentials are not configured in server environment variables.',
+    });
+    throw new Error('Google Sheets credentials are not configured in server environment variables.');
+  }
+
+  const now = new Date();
+  await updateSyncState({ lastSyncStatus: 'SYNCING', lastAttemptAt: now });
+
+  try {
+    const gw = await createLiveGateway();
+    const tabsInfo = await ensureRequiredTabsExist(gw);
+
+    const customerRows = await syncCustomerMasterRows(gw);
+    const paymentRows = await syncPaymentHistoryRows(gw);
+    const monthlyRows = await syncMonthlySummaryRows(gw);
+    const pendingRows = await syncPendingCustomersTab(gw);
+    const reversalRows = await syncPaymentReversalsRows(gw);
+
+    const totalRows = customerRows + paymentRows + monthlyRows + pendingRows + reversalRows;
+    const summary = {
+      spreadsheetTitle: tabsInfo.spreadsheetTitle,
+      createdTabs: tabsInfo.createdTabs,
+      customerRows,
+      paymentRows,
+      monthlyRows,
+      pendingRows,
+      reversalRows,
+      totalRows,
+    };
+
+    await appendBackupLogEntry(gw, {
+      triggerEvent: options.isReconciliation ? 'STARTUP_RECONCILE' : 'FULL_SYNC',
+      scope: 'ALL_TABS',
+      rowsSynced: totalRows,
+      status: 'SUCCESS',
+      triggeredBy: options.triggeredByName,
+      notes: options.reason || 'Full database-to-Google-Sheets synchronization',
+    });
+
+    const prisma = getPrisma();
+    // Mark any older pending queue items as superseded/completed since full sync covered all entities
+    await prisma.googleSheetSyncJob.updateMany({
+      where: { status: { in: ['PENDING', 'FAILED'] } },
+      data: { status: 'COMPLETED', completedAt: new Date(), lastError: null },
+    });
+
+    await updateSyncState({
+      lastSyncStatus: 'SUCCESS',
+      lastSuccessAt: new Date(),
+      lastFullSyncAt: new Date(),
+      ...(options.isReconciliation ? { lastReconciledAt: new Date() } : {}),
+      lastError: null,
+      lastSummaryJson: JSON.stringify(summary),
+    });
+
+    if (options.actorId) {
+      await writeAuditLog({
+        userId: options.actorId,
+        userRole: 'OWNER',
+        actionType: 'GOOGLE_SHEETS_FULL_SYNC',
+        entityType: 'GoogleSheets',
+        entityId: cfg.maskedSpreadsheetId || 'SPREADSHEET',
+        newData: summary,
+        reason: options.reason || 'Manual owner full sync',
+      });
+    }
+
+    return summary;
+  } catch (err) {
+    const cleanErr = sanitizeErrorMessage(err);
+    await updateSyncState({
+      lastSyncStatus: 'ERROR',
+      lastAttemptAt: new Date(),
+      lastError: cleanErr,
+    });
+    throw new Error(cleanErr);
+  }
+}
+
+export async function testGoogleSheetsConnection(actorId?: number | null) {
+  const cfg = getGoogleSheetsConfigStatus();
+  if (!cfg.configured) {
+    throw new Error(
+      'Missing server environment variables: GOOGLE_SHEETS_SPREADSHEET_ID, GOOGLE_SERVICE_ACCOUNT_EMAIL, and GOOGLE_PRIVATE_KEY.'
+    );
+  }
+
+  const gw = await createLiveGateway();
+  const tabsInfo = await ensureRequiredTabsExist(gw);
+
+  await appendBackupLogEntry(gw, {
+    triggerEvent: 'CONNECTION_TEST',
+    scope: 'SPREADSHEET_TABS',
+    rowsSynced: 0,
+    status: 'SUCCESS',
+    triggeredBy: actorId ? `OWNER#${actorId}` : 'SYSTEM',
+    notes: `Verified access and ensured 6 backup tabs exist (${tabsInfo.createdTabs.length} created).`,
+  });
+
+  await updateSyncState({
+    lastSyncStatus: 'SUCCESS',
+    lastSuccessAt: new Date(),
+    lastError: null,
+  });
+
+  return {
+    ok: true,
+    spreadsheetTitle: tabsInfo.spreadsheetTitle,
+    createdTabs: tabsInfo.createdTabs,
+    requiredTabs: [...GOOGLE_SHEET_TABS],
+    spreadsheetUrl: cfg.spreadsheetUrl,
+  };
+}
+
+export async function getGoogleSheetsStatusSummary() {
+  const prisma = getPrisma();
+  const cfg = getGoogleSheetsConfigStatus();
+
+  const [state, pendingCount, failedCount, recentJobs] = await Promise.all([
+    prisma.googleSheetSyncState.findUnique({ where: { id: 1 } }),
+    prisma.googleSheetSyncJob.count({ where: { status: 'PENDING' } }),
+    prisma.googleSheetSyncJob.count({ where: { status: 'FAILED' } }),
+    prisma.googleSheetSyncJob.findMany({
+      orderBy: { updatedAt: 'desc' },
+      take: 25,
+    }),
+  ]);
+
+  let lastSummary: Record<string, unknown> | null = null;
+  if (state?.lastSummaryJson) {
+    try {
+      lastSummary = JSON.parse(state.lastSummaryJson);
+    } catch {
+      lastSummary = null;
+    }
+  }
+
+  return {
+    config: cfg,
+    state: state || {
+      id: 1,
+      lastSyncStatus: cfg.configured ? 'IDLE' : 'UNCONFIGURED',
+      lastAttemptAt: null,
+      lastSuccessAt: null,
+      lastFullSyncAt: null,
+      lastReconciledAt: null,
+      lastError: null,
+    },
+    lastSummary,
+    queue: {
+      pendingCount,
+      failedCount,
+      recentJobs,
+    },
+    renderWarning:
+      'Render Free uses an ephemeral filesystem: SQLite files on local disk can be lost on server restarts or redeploys. Google Sheets keeps an external ledger backup, while a persistent database or Render Persistent Disk is recommended for primary durability.',
+  };
+}
+
+export async function retryFailedGoogleSheetsJobs() {
+  const prisma = getPrisma();
+  await prisma.googleSheetSyncJob.updateMany({
+    where: { status: { in: ['FAILED', 'PENDING'] } },
+    data: { status: 'PENDING', nextRetryAt: new Date(), attempts: 0 },
+  });
+  return processPendingSyncQueue(30);
+}
+
+export async function reconcileGoogleSheetsOnStartup(): Promise<void> {
+  const cfg = getGoogleSheetsConfigStatus();
+  if (!cfg.configured) return;
+
+  try {
+    // First process any queued jobs persisted before restart
+    await processPendingSyncQueue(30);
+    // Run startup reconciliation across all tabs without modifying SQLite
+    await runFullGoogleSheetsSync({
+      triggeredByName: 'STARTUP_RECONCILE',
+      reason: 'Startup reconciliation from primary SQLite database to Google Sheets',
+      isReconciliation: true,
+    });
+  } catch (err) {
+    console.error('[GoogleSheets] Startup reconciliation error:', sanitizeErrorMessage(err));
+  }
+}
+
+export function startGoogleSheetsSyncWorker() {
+  if (queuePollTimer) return;
+  queuePollTimer = setInterval(() => {
+    void processPendingSyncQueue(15).catch((err) => {
+      console.error('[GoogleSheets] Queue poll error:', sanitizeErrorMessage(err));
+    });
+  }, 20_000);
+}
+
+// =========================================================================
+// Safe Owner-Controlled Recovery from Google Sheets -> SQLite
+// Never automatically overwrites existing or newer DB records!
+// =========================================================================
+
+function parseDdMmYyyyToDate(str: string): Date | null {
+  const m = String(str || '').trim().match(/^(\d{2})\/(\d{2})\/(\d{4})(?:\s+(\d{2}):(\d{2}))?/);
+  if (!m) return null;
+  const [, dd, mm, yyyy, hh = '12', min = '00'] = m;
+  const dt = new Date(`${yyyy}-${mm}-${dd}T${hh}:${min}:00+05:30`);
+  return Number.isNaN(dt.getTime()) ? null : dt;
+}
+
+export interface RecoveryPreviewResult {
+  checkedAt: string;
+  spreadsheetTitle: string;
+  customersInSheet: number;
+  paymentsInSheet: number;
+  missingCustomersCount: number;
+  missingPaymentsCount: number;
+  skippedExistingCustomersCount: number;
+  skippedExistingPaymentsCount: number;
+  invalidRowsCount: number;
+  warnings: string[];
+  sampleMissingCustomers: Array<{ customerCode: string; name: string; mobile: string; area: string; totalMonthlyRupees: number }>;
+  sampleMissingPayments: Array<{ receiptNumber: string; customerName: string; amountRupees: number; method: string; accountingMonth: string }>;
+}
+
+interface ParsedSheetCustomer {
+  sheetId: number;
+  customerCode: string;
+  name: string;
+  mobile: string;
+  address: string;
+  area: string;
+  cableEnabled: boolean;
+  cableChargePaise: number;
+  internetEnabled: boolean;
+  internetChargePaise: number;
+  openingBalancePaise: number;
+  status: string;
+  registrationDate: Date;
+  lastPaymentDate: Date | null;
+  nextPaymentDueDate: Date | null;
+}
+
+interface ParsedSheetPayment {
+  sheetPaymentId: number;
+  transactionId: string;
+  receiptNumber: string;
+  customerCode: string;
+  customerName: string;
+  paymentDate: Date;
+  accountingMonth: string;
+  amountPaise: number;
+  method: 'CASH' | 'UPI';
+  upiReference: string | null;
+  status: string;
+  collectedByName: string;
+  reversalStatus: string;
+  reason: string;
+}
+
+async function parseBackupFromSheets(): Promise<{
+  title: string;
+  customers: ParsedSheetCustomer[];
+  payments: ParsedSheetPayment[];
+  invalidRows: string[];
+}> {
+  const gw = await createLiveGateway();
+  const meta = await gw.getSpreadsheetMeta();
+  if (!meta.sheetTitles.includes('Customer Master')) {
+    throw new Error('Spreadsheet does not contain a "Customer Master" tab yet.');
+  }
+
+  const custRaw = await gw.getValues(`${quoteTab('Customer Master')}!A1:Q`);
+  const payRaw = meta.sheetTitles.includes('Payment History')
+    ? await gw.getValues(`${quoteTab('Payment History')}!A1:P`)
+    : [];
+
+  const invalidRows: string[] = [];
+  const customers: ParsedSheetCustomer[] = [];
+  const payments: ParsedSheetPayment[] = [];
+
+  for (let i = 1; i < custRaw.length; i++) {
+    const r = custRaw[i];
+    if (!r || r.every((c) => !String(c || '').trim())) continue;
+    const customerCode = String(r[1] || '').trim();
+    const name = String(r[2] || '').trim();
+    const cableRupees = Number(r[7] || 0);
+    const internetRupees = Number(r[9] || 0);
+    const openingRupees = Number(r[11] || 0);
+
+    if (!customerCode || !name || !Number.isFinite(cableRupees) || cableRupees < 0 || !Number.isFinite(internetRupees) || internetRupees < 0) {
+      invalidRows.push(`Customer Master row ${i + 1}: invalid code, name, or negative charge`);
+      continue;
+    }
+
+    const statusRaw = String(r[12] || 'ACTIVE').trim().toUpperCase();
+    const status = ['ACTIVE', 'INACTIVE', 'SUSPENDED', 'DISCONNECTED'].includes(statusRaw) ? statusRaw : 'ACTIVE';
+
+    customers.push({
+      sheetId: Number(r[0]) || 0,
+      customerCode,
+      name,
+      mobile: String(r[3] || 'Not Provided').trim() || 'Not Provided',
+      address: String(r[4] || 'Address Not Provided').trim() || 'Address Not Provided',
+      area: String(r[5] || 'General').trim() || 'General',
+      cableEnabled: String(r[6] || '').trim().toUpperCase() === 'YES' || cableRupees > 0,
+      cableChargePaise: Math.round(cableRupees * 100),
+      internetEnabled: String(r[8] || '').trim().toUpperCase() === 'YES' || internetRupees > 0,
+      internetChargePaise: Math.round(internetRupees * 100),
+      openingBalancePaise: Math.max(0, Math.round((Number.isFinite(openingRupees) ? openingRupees : 0) * 100)),
+      status,
+      registrationDate: parseDdMmYyyyToDate(r[13]) || new Date(),
+      lastPaymentDate: parseDdMmYyyyToDate(r[14]),
+      nextPaymentDueDate: parseDdMmYyyyToDate(r[15]),
+    });
+  }
+
+  for (let i = 1; i < payRaw.length; i++) {
+    const r = payRaw[i];
+    if (!r || r.every((c) => !String(c || '').trim())) continue;
+    const transactionId = String(r[1] || '').trim();
+    const receiptNumber = String(r[2] || '').trim();
+    const customerCode = String(r[4] || '').trim();
+    const customerName = String(r[5] || '').trim();
+    const amountRupees = Number(r[8] || 0);
+    const methodRaw = String(r[9] || 'CASH').trim().toUpperCase();
+
+    if (!transactionId || !receiptNumber || !customerCode || !Number.isFinite(amountRupees) || amountRupees <= 0) {
+      invalidRows.push(`Payment History row ${i + 1}: missing receipt/transaction/customerCode or invalid amount`);
+      continue;
+    }
+
+    const parsedDate = parseDdMmYyyyToDate(r[6]) || new Date();
+    const accountingMonth = /^\d{4}-\d{2}$/.test(String(r[7] || '').trim())
+      ? String(r[7]).trim()
+      : getISTParts(parsedDate).yearMonth;
+
+    payments.push({
+      sheetPaymentId: Number(r[0]) || 0,
+      transactionId,
+      receiptNumber,
+      customerCode,
+      customerName,
+      paymentDate: parsedDate,
+      accountingMonth,
+      amountPaise: Math.round(amountRupees * 100),
+      method: methodRaw === 'UPI' ? 'UPI' : 'CASH',
+      upiReference: String(r[10] || '').trim() || null,
+      status: String(r[11] || 'CONFIRMED').trim().toUpperCase(),
+      collectedByName: String(r[12] || '').trim(),
+      reversalStatus: String(r[14] || 'NONE').trim().toUpperCase(),
+      reason: String(r[15] || '').trim(),
+    });
+  }
+
+  return { title: meta.title, customers, payments, invalidRows };
+}
+
+export async function previewGoogleSheetsRecovery(): Promise<RecoveryPreviewResult> {
+  const cfg = getGoogleSheetsConfigStatus();
+  if (!cfg.configured) {
+    throw new Error('Google Sheets credentials are not configured on the server.');
+  }
+
+  const parsed = await parseBackupFromSheets();
+  const prisma = getPrisma();
+
+  const [dbCustomers, dbPayments] = await Promise.all([
+    prisma.customer.findMany({ select: { customerCode: true } }),
+    prisma.payment.findMany({ select: { receiptNumber: true, transactionId: true } }),
+  ]);
+
+  const existingCodes = new Set(dbCustomers.map((c) => c.customerCode.toUpperCase()));
+  const existingReceipts = new Set(dbPayments.map((p) => p.receiptNumber));
+  const existingTxns = new Set(dbPayments.map((p) => p.transactionId));
+
+  const missingCustomers = parsed.customers.filter((c) => !existingCodes.has(c.customerCode.toUpperCase()));
+  const missingPayments = parsed.payments.filter(
+    (p) => !existingReceipts.has(p.receiptNumber) && !existingTxns.has(p.transactionId)
+  );
+
+  const warnings: string[] = [...parsed.invalidRows.slice(0, 10)];
+  if (parsed.customers.length === 0) {
+    warnings.push('Google Sheets Customer Master returned 0 customer rows. Recovery is blocked for empty sheets.');
+  }
+
+  return {
+    checkedAt: formatDateTimeIST(new Date()),
+    spreadsheetTitle: parsed.title,
+    customersInSheet: parsed.customers.length,
+    paymentsInSheet: parsed.payments.length,
+    missingCustomersCount: missingCustomers.length,
+    missingPaymentsCount: missingPayments.length,
+    skippedExistingCustomersCount: parsed.customers.length - missingCustomers.length,
+    skippedExistingPaymentsCount: parsed.payments.length - missingPayments.length,
+    invalidRowsCount: parsed.invalidRows.length,
+    warnings,
+    sampleMissingCustomers: missingCustomers.slice(0, 10).map((c) => ({
+      customerCode: c.customerCode,
+      name: c.name,
+      mobile: c.mobile,
+      area: c.area,
+      totalMonthlyRupees: (c.cableChargePaise + c.internetChargePaise) / 100,
+    })),
+    sampleMissingPayments: missingPayments.slice(0, 10).map((p) => ({
+      receiptNumber: p.receiptNumber,
+      customerName: p.customerName,
+      amountRupees: p.amountPaise / 100,
+      method: p.method,
+      accountingMonth: p.accountingMonth,
+    })),
+  };
+}
+
+export async function applyGoogleSheetsRecovery(params: {
+  confirmPhrase: string;
+  actorId: number;
+  ipAddress?: string | null;
+}) {
+  if (params.confirmPhrase !== 'RESTORE FROM GOOGLE SHEETS') {
+    throw new Error('Confirmation phrase mismatch. Type "RESTORE FROM GOOGLE SHEETS" exactly to proceed.');
+  }
+
+  const parsed = await parseBackupFromSheets();
+  if (parsed.customers.length === 0 && parsed.payments.length === 0) {
+    throw new Error('Google Sheets backup contains no valid customer or payment rows to restore.');
+  }
+
+  // Always take a pre-recovery SQLite snapshot first if DB file exists
+  try {
+    await createSQLiteBackup(params.actorId, 'Pre-recovery safety backup before Google Sheets recovery');
+  } catch (err) {
+    console.warn('[GoogleSheets Recovery] Pre-recovery SQLite snapshot skipped:', sanitizeErrorMessage(err));
+  }
+
+  const prisma = getPrisma();
+  const [dbCustomers, dbPayments, users] = await Promise.all([
+    prisma.customer.findMany({ select: { id: true, customerCode: true } }),
+    prisma.payment.findMany({ select: { receiptNumber: true, transactionId: true } }),
+    prisma.user.findMany({ select: { id: true, fullName: true } }),
+  ]);
+
+  const codeToCustId = new Map(dbCustomers.map((c) => [c.customerCode.toUpperCase(), c.id]));
+  const existingReceipts = new Set(dbPayments.map((p) => p.receiptNumber));
+  const existingTxns = new Set(dbPayments.map((p) => p.transactionId));
+  const userByName = new Map(users.map((u) => [u.fullName.toLowerCase(), u.id]));
+  const fallbackUserId = params.actorId;
+  const currMonth = getISTParts().yearMonth;
+
+  let restoredCustomers = 0;
+  let restoredPayments = 0;
+
+  await prisma.$transaction(async (tx) => {
+    for (const c of parsed.customers) {
+      const key = c.customerCode.toUpperCase();
+      if (codeToCustId.has(key)) {
+        // Never overwrite existing or newer database records!
+        continue;
+      }
+
+      const created = await tx.customer.create({
+        data: {
+          customerCode: c.customerCode,
+          name: c.name,
+          mobile: c.mobile,
+          address: c.address,
+          area: c.area,
+          status: c.status,
+          registrationDate: c.registrationDate,
+          cableEnabled: c.cableEnabled,
+          cableChargePaise: c.cableChargePaise,
+          internetEnabled: c.internetEnabled,
+          internetChargePaise: c.internetChargePaise,
+          openingBalancePaise: c.openingBalancePaise,
+          lastPaymentDate: c.lastPaymentDate,
+          nextPaymentDueDate: c.nextPaymentDueDate,
+        },
+      });
+      codeToCustId.set(key, created.id);
+      await ensureMonthlyInvoiceForCustomer(tx, created.id, currMonth);
+      restoredCustomers++;
+    }
+
+    for (const p of parsed.payments) {
+      if (existingReceipts.has(p.receiptNumber) || existingTxns.has(p.transactionId)) {
+        continue;
+      }
+      const customerId = codeToCustId.get(p.customerCode.toUpperCase());
+      if (!customerId) continue;
+
+      const collectorId = userByName.get(p.collectedByName.toLowerCase()) || fallbackUserId;
+      const inv = await ensureMonthlyInvoiceForCustomer(tx, customerId, p.accountingMonth);
+
+      const createdPay = await tx.payment.create({
+        data: {
+          transactionId: p.transactionId,
+          receiptNumber: p.receiptNumber,
+          idempotencyKey: `SHEET-RESTORE-${p.transactionId}`,
+          customerId,
+          collectedById: collectorId,
+          accountingMonth: p.accountingMonth,
+          amountPaise: p.amountPaise,
+          method: p.method,
+          upiReference: p.upiReference,
+          paymentDate: p.paymentDate,
+          status: p.status,
+          reversalStatus: p.reversalStatus,
+          reversalReason: p.reason || null,
+        },
+      });
+
+      if (p.status === 'CONFIRMED' || p.status === 'FLAGGED') {
+        const alloc = Math.min(p.amountPaise, inv.remainingDuePaise);
+        if (alloc > 0) {
+          await tx.paymentAllocation.create({
+            data: {
+              paymentId: createdPay.id,
+              invoiceId: inv.id,
+              allocatedAmountPaise: alloc,
+            },
+          });
+          const newPaid = inv.paidAmountPaise + alloc;
+          const newRem = Math.max(0, inv.remainingDuePaise - alloc);
+          await tx.invoice.update({
+            where: { id: inv.id },
+            data: {
+              paidAmountPaise: newPaid,
+              remainingDuePaise: newRem,
+              status: computeInvoiceStatus(newRem, newPaid, inv.creditAppliedPaise, inv.dueDate),
+            },
+          });
+        }
+        await tx.customer.update({
+          where: { id: customerId },
+          data: {
+            lastPaymentDate: p.paymentDate,
+            nextPaymentDueDate: addISTCalendarDays(p.paymentDate, 30),
+          },
+        });
+      }
+
+      existingReceipts.add(p.receiptNumber);
+      existingTxns.add(p.transactionId);
+      restoredPayments++;
+    }
+
+    await writeAuditLog(
+      {
+        userId: params.actorId,
+        userRole: 'OWNER',
+        actionType: 'GOOGLE_SHEETS_RECOVERY_APPLIED',
+        entityType: 'Database',
+        entityId: 'GOOGLE_SHEETS_RESTORE',
+        newData: { restoredCustomers, restoredPayments },
+        reason: 'Owner-confirmed recovery of missing records from Google Sheets backup',
+        ipAddress: params.ipAddress,
+      },
+      tx as unknown as ReturnType<typeof getPrisma>
+    );
+
+    await createNotification(
+      {
+        targetRole: 'OWNER',
+        title: 'Google Sheets Recovery Completed',
+        message: `Restored ${restoredCustomers} missing customer(s) and ${restoredPayments} historical payment(s) without overwriting existing DB records.`,
+        category: 'BACKUP',
+        linkPath: '/owner/backup',
+      },
+      tx as unknown as ReturnType<typeof getPrisma>
+    );
+  });
+
+  return {
+    restoredCustomers,
+    restoredPayments,
+    skippedExistingCustomers: parsed.customers.length - restoredCustomers,
+    skippedExistingPayments: parsed.payments.length - restoredPayments,
+  };
+}

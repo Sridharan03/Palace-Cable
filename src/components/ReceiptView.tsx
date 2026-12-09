@@ -3,6 +3,7 @@ import { ArrowLeft, MessageSquare, Printer } from 'lucide-react';
 import { apiFetch } from '../lib/api.ts';
 import { formatDateDDMMYYYY, formatDateTimeIST, formatINR } from '../shared/date.ts';
 import { StatusText } from './ui/StatusText.tsx';
+import { WhatsAppComposerModal } from './WhatsAppComposerModal.tsx';
 
 interface ReceiptResponse {
   payment: {
@@ -42,8 +43,7 @@ export const ReceiptView: React.FC<{ paymentId: number; onBack?: () => void }> =
   const [data, setData] = useState<ReceiptResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
-  const [waStatus, setWaStatus] = useState('');
-  const [sendingWa, setSendingWa] = useState(false);
+  const [waOpen, setWaOpen] = useState(false);
 
   useEffect(() => {
     setLoading(true);
@@ -83,42 +83,11 @@ export const ReceiptView: React.FC<{ paymentId: number; onBack?: () => void }> =
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            disabled={sendingWa}
-            onClick={async () => {
-              setSendingWa(true);
-              setWaStatus('');
-              try {
-                const res = await apiFetch<{ skipped?: boolean; reason?: string; messageId?: string }>('/api/whatsapp/send', {
-                  method: 'POST',
-                  body: JSON.stringify({
-                    phone: payment.customer.mobile,
-                    templateName: 'payment_receipt',
-                    customerId: payment.customer.id,
-                    dedupeKey: `receipt-${payment.id}`,
-                    parameters: [
-                      payment.customer.name,
-                      (payment.amountPaise / 100).toFixed(0),
-                      payment.method,
-                      payment.receiptNumber,
-                      formatDateDDMMYYYY(payment.paymentDate),
-                    ],
-                  }),
-                });
-                setWaStatus(
-                  res.skipped
-                    ? `WhatsApp skipped: ${res.reason}`
-                    : `Receipt sent on WhatsApp (ID: ${res.messageId || 'logged'})`
-                );
-              } catch (err) {
-                setWaStatus(err instanceof Error ? err.message : 'Unable to send WhatsApp receipt');
-              } finally {
-                setSendingWa(false);
-              }
-            }}
-            className="inline-flex items-center gap-2 px-3 py-2 text-sm font-medium text-emerald-800 bg-emerald-50 border border-emerald-300 rounded-lg hover:bg-emerald-100 disabled:opacity-60 cursor-pointer"
+            onClick={() => setWaOpen(true)}
+            className="inline-flex items-center gap-2 px-3 py-2 text-sm font-medium text-emerald-800 bg-emerald-50 border border-emerald-300 rounded-lg hover:bg-emerald-100 cursor-pointer"
           >
             <MessageSquare className="w-4 h-4" />
-            {sendingWa ? 'Sending...' : 'Send via WhatsApp'}
+            Share via WhatsApp
           </button>
           <button
             type="button"
@@ -130,12 +99,6 @@ export const ReceiptView: React.FC<{ paymentId: number; onBack?: () => void }> =
           </button>
         </div>
       </div>
-
-      {waStatus && (
-        <div className="no-print mx-auto max-w-lg rounded-lg border border-slate-200 bg-white px-4 py-2.5 text-xs text-slate-700">
-          {waStatus}
-        </div>
-      )}
 
       <div className="mx-auto max-w-lg bg-white border border-slate-200 rounded-xl p-6 sm:p-8 print:border-0 print:shadow-none">
         <div className="text-center border-b border-slate-200 pb-5">
@@ -243,6 +206,24 @@ export const ReceiptView: React.FC<{ paymentId: number; onBack?: () => void }> =
           )}
         </div>
       </div>
+
+      <WhatsAppComposerModal
+        open={waOpen}
+        onClose={() => setWaOpen(false)}
+        initialTemplate="PAYMENT_CONFIRMATION"
+        customer={{
+          id: payment.customer.id,
+          customerCode: payment.customer.customerCode,
+          name: payment.customer.name,
+          mobile: payment.customer.mobile,
+          area: payment.customer.area,
+          remainingDuePaise: remainingBalancePaise,
+          lastPaymentAmountPaise: payment.amountPaise,
+          lastPaymentMethod: payment.method,
+          lastPaymentDateText: formatDateDDMMYYYY(payment.paymentDate),
+          receiptNumber: payment.receiptNumber,
+        }}
+      />
     </div>
   );
 };

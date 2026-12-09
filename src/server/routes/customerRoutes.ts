@@ -11,7 +11,8 @@ import {
   generateCustomerMasterExport,
   parseSpreadsheetBuffer,
 } from '../services/excelService.ts';
-import { triggerNewConnectionWhatsApp, recordCustomerConsentChange } from '../services/whatsappService.ts';
+import { recordCustomerConsentChange } from '../services/whatsappService.ts';
+import { enqueueGoogleSheetsSync } from '../services/googleSheetsService.ts';
 
 const router = Router();
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024 } });
@@ -286,6 +287,15 @@ router.post('/import/commit', requireAuth, requireRole('OWNER'), async (req: Aut
     );
   });
 
+  if (imported > 0) {
+    await enqueueGoogleSheetsSync({
+      eventType: 'FULL_SYNC',
+      entityType: 'Customer',
+      entityId: 'BULK_IMPORT',
+      reason: `Bulk imported ${imported} customers`,
+    });
+  }
+
   return res.json({
     summary: {
       totalRows: rows.length,
@@ -534,7 +544,12 @@ router.post('/', requireAuth, requireRole('OWNER'), async (req: AuthedRequest, r
     return c;
   });
 
-  void triggerNewConnectionWhatsApp(created.id, req.authUser!.id);
+  await enqueueGoogleSheetsSync({
+    eventType: 'CUSTOMER_UPSERT',
+    entityType: 'Customer',
+    entityId: created.id,
+    reason: `Customer ${created.customerCode} created`,
+  });
 
   return res.status(201).json({ customer: created });
 });
@@ -635,6 +650,13 @@ router.put('/:id', requireAuth, requireRole('OWNER'), async (req: AuthedRequest,
     return c;
   });
 
+  await enqueueGoogleSheetsSync({
+    eventType: 'CUSTOMER_UPSERT',
+    entityType: 'Customer',
+    entityId: updated.id,
+    reason: `Customer ${updated.customerCode} updated`,
+  });
+
   return res.json({ customer: updated });
 });
 
@@ -663,6 +685,13 @@ router.patch('/:id/status', requireAuth, requireRole('OWNER'), async (req: Authe
     newData: { status: parsed.data.status },
     reason: parsed.data.reason || null,
     ipAddress: req.ip,
+  });
+
+  await enqueueGoogleSheetsSync({
+    eventType: 'CUSTOMER_UPSERT',
+    entityType: 'Customer',
+    entityId: updated.id,
+    reason: `Customer ${updated.customerCode} status changed to ${parsed.data.status}`,
   });
 
   return res.json({ customer: updated });

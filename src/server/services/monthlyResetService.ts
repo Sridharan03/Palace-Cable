@@ -200,3 +200,44 @@ export async function catchUpMonthlyCycle(now: Date = new Date()): Promise<{
     alreadyUpToDate: closedMonths.length === 0 && startedCurrentMonth.alreadyStarted,
   };
 }
+
+let monthlyCycleTimer: NodeJS.Timeout | null = null;
+let monthlyCycleRunning = false;
+
+export function startMonthlyCycleScheduler() {
+  if (monthlyCycleTimer) return;
+
+  const enabledRaw = (process.env.MONTHLY_AUTOMATION_ENABLED ?? 'true').trim().toLowerCase();
+  if (enabledRaw === 'false' || enabledRaw === '0' || enabledRaw === 'no') {
+    return;
+  }
+
+  const tick = async () => {
+    if (monthlyCycleRunning) return;
+    monthlyCycleRunning = true;
+    try {
+      const now = new Date();
+      const ist = getISTParts(now);
+      const daysInMonth = new Date(Date.UTC(ist.year, ist.month, 0)).getUTCDate();
+
+      await catchUpMonthlyCycle(now);
+
+      if (ist.day === daysInMonth && (ist.hour > 23 || (ist.hour === 23 && ist.minute >= 30))) {
+        await autoCloseMonth(ist.yearMonth, {
+          actorRole: 'SYSTEM',
+          reason: `Automatic month-end cutoff closing on ${ist.isoDate}`,
+        });
+      }
+    } catch (err) {
+      console.error('[Monthly Cycle] Scheduler tick error:', err);
+    } finally {
+      monthlyCycleRunning = false;
+    }
+  };
+
+  console.log('[Monthly Cycle Scheduler] Started (Asia/Kolkata)');
+  monthlyCycleTimer = setInterval(() => {
+    void tick();
+  }, 15 * 60 * 1000);
+}
+

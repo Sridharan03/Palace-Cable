@@ -73,7 +73,7 @@ export const OWNER_NAV_GROUPS = [
       { path: '/owner/audit-logs', label: 'Audit Logs', Icon: ShieldAlert },
       { path: '/owner/settings', label: 'Business Settings', Icon: Settings },
       { path: '/owner/users', label: 'User Management', Icon: Users },
-      { path: '/owner/backup', label: 'Backup & Restore', Icon: Database },
+      { path: '/owner/backup', label: 'Backup & Sheets Sync', Icon: Database },
     ],
   },
 ];

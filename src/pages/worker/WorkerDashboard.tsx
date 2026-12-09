@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from 'react';
-import { CalendarCheck, CalendarClock, CloudUpload, ExternalLink, History, IndianRupee, Search } from 'lucide-react';
+import { CalendarCheck, CalendarClock, CloudUpload, History, IndianRupee, MessageSquare, Search } from 'lucide-react';
 import { apiFetch } from '../../lib/api.ts';
 import { formatDateTimeIST, formatINR } from '../../shared/date.ts';
+import { type WhatsAppCustomerContext } from '../../shared/whatsapp.ts';
 import {
   getOfflineQueue,
   markOfflineQueueError,
@@ -10,6 +11,7 @@ import {
 } from '../../lib/offlineQueue.ts';
 import { useOnlineStatus } from '../../hooks/useOnlineStatus.ts';
 import { StatusText } from '../../components/ui/StatusText.tsx';
+import { WhatsAppComposerModal } from '../../components/WhatsAppComposerModal.tsx';
 
 interface WorkerDashboardData {
   accountingMonthLabel: string;
@@ -64,6 +66,7 @@ export const WorkerDashboard: React.FC<{ onNavigate: (path: string) => void }> =
   const [syncing, setSyncing] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+  const [waCustomer, setWaCustomer] = useState<WhatsAppCustomerContext | null>(null);
 
   const load = () => {
     setLoading(true);
@@ -333,18 +336,27 @@ export const WorkerDashboard: React.FC<{ onNavigate: (path: string) => void }> =
                 </div>
 
                 <div className="flex items-center gap-2 shrink-0">
-                  {item.clickToChatUrl && (
-                    <a
-                      href={item.clickToChatUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      title={item.messageText}
-                      className="min-h-[44px] inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-emerald-800 bg-emerald-50 border border-emerald-300 rounded-xl hover:bg-emerald-100"
-                    >
-                      <ExternalLink className="w-3.5 h-3.5" />
-                      WhatsApp
-                    </a>
-                  )}
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setWaCustomer({
+                        id: item.id,
+                        customerCode: item.customerCode,
+                        name: item.name,
+                        mobile: item.mobile,
+                        area: item.area,
+                        remainingDuePaise: item.remainingDuePaise,
+                        dueDateText: item.nextPaymentDueFormatted,
+                        lastPaymentAmountPaise: item.lastPaymentAmountPaise,
+                        lastPaymentMethod: item.lastPaymentMethod,
+                        lastPaymentDateText: item.lastPaymentFormatted !== '—' ? item.lastPaymentFormatted : null,
+                      })
+                    }
+                    className="min-h-[44px] inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-emerald-800 bg-emerald-50 border border-emerald-300 rounded-xl hover:bg-emerald-100 cursor-pointer"
+                  >
+                    <MessageSquare className="w-3.5 h-3.5" />
+                    WhatsApp
+                  </button>
                   <button
                     type="button"
                     onClick={() => onNavigate(`/worker/collect/${item.id}`)}
@@ -398,6 +410,11 @@ export const WorkerDashboard: React.FC<{ onNavigate: (path: string) => void }> =
           )}
         </div>
       </div>
+      <WhatsAppComposerModal
+        open={Boolean(waCustomer)}
+        customer={waCustomer}
+        onClose={() => setWaCustomer(null)}
+      />
     </div>
   );
 };

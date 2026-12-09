@@ -444,6 +444,18 @@ export async function finalizeMonthEndClosing(accountingMonth: string, ownerId: 
     return result;
   });
 
+  try {
+    const { enqueueGoogleSheetsSync } = await import('./googleSheetsService.ts');
+    await enqueueGoogleSheetsSync({
+      eventType: 'MONTHLY_SUMMARY',
+      entityType: 'MonthlyClosing',
+      entityId: accountingMonth,
+      reason: `Monthly closing finalized for ${finalized.monthLabel}`,
+    });
+  } catch (err) {
+    console.error('[GoogleSheets] Finalize sync trigger error:', err instanceof Error ? err.message : err);
+  }
+
   return finalized;
 }
 

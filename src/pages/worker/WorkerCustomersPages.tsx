@@ -1,8 +1,10 @@
 import React, { useEffect, useState } from 'react';
-import { ArrowLeft, CalendarClock, ExternalLink, IndianRupee, MapPin, Phone, Search } from 'lucide-react';
+import { ArrowLeft, CalendarClock, IndianRupee, MapPin, MessageSquare, Phone, Search } from 'lucide-react';
 import { apiFetch } from '../../lib/api.ts';
 import { formatDateDDMMYYYY, formatDateTimeIST, formatINR, getISTParts } from '../../shared/date.ts';
+import { type WhatsAppCustomerContext } from '../../shared/whatsapp.ts';
 import { StatusText } from '../../components/ui/StatusText.tsx';
+import { WhatsAppComposerModal } from '../../components/WhatsAppComposerModal.tsx';
 
 interface WorkerCustomer {
   id: number;
@@ -13,6 +15,8 @@ interface WorkerCustomer {
   area: string;
   address: string;
   status: string;
+  cableEnabled?: boolean;
+  internetEnabled?: boolean;
   monthlyBillPaise: number;
   remainingDuePaise: number;
   invoiceStatus: string;
@@ -32,6 +36,7 @@ export const WorkerCustomerSearch: React.FC<{ onNavigate: (path: string) => void
   const [areas, setAreas] = useState<string[]>([]);
   const [customers, setCustomers] = useState<WorkerCustomer[]>([]);
   const [loading, setLoading] = useState(true);
+  const [waCustomer, setWaCustomer] = useState<WhatsAppCustomerContext | null>(null);
 
   useEffect(() => {
     apiFetch<{ areas: string[] }>('/api/customers/areas').then((r) => setAreas(r.areas)).catch(() => {});
@@ -74,57 +79,97 @@ export const WorkerCustomerSearch: React.FC<{ onNavigate: (path: string) => void
         ) : customers.length === 0 ? (
           <div className="p-8 text-center text-xs text-slate-500">No customers match your search.</div>
         ) : (
-          customers.map((c) => (
-            <div key={c.id} className="p-4 flex items-center justify-between gap-3 hover:bg-slate-50">
-              <div
-                onClick={() => onNavigate(`/worker/customers/${c.id}`)}
-                className="min-w-0 flex-1 cursor-pointer"
-              >
-                <div className="flex items-center gap-2">
-                  <span className="font-semibold text-sm text-slate-900 truncate">{c.name}</span>
-                  <span className="font-mono text-xs text-slate-500">{c.customerCode}</span>
+          customers.map((c) => {
+            const serviceLabel =
+              c.cableEnabled && c.internetEnabled
+                ? 'Cable TV & Internet'
+                : c.internetEnabled
+                ? 'Internet Broadband'
+                : 'Cable TV';
+            return (
+              <div key={c.id} className="p-4 flex items-center justify-between gap-3 hover:bg-slate-50">
+                <div
+                  onClick={() => onNavigate(`/worker/customers/${c.id}`)}
+                  className="min-w-0 flex-1 cursor-pointer"
+                >
+                  <div className="flex items-center gap-2">
+                    <span className="font-semibold text-sm text-slate-900 truncate">{c.name}</span>
+                    <span className="font-mono text-xs text-slate-500">{c.customerCode}</span>
+                  </div>
+                  <p className="text-xs text-slate-500 mt-0.5 font-mono">
+                    {c.mobile} · {c.area}
+                    {c.setTopBoxNo ? ` · Box ${c.setTopBoxNo}` : ''}
+                  </p>
+                  <p className="text-xs mt-1">
+                    Bill: <span className="font-mono font-semibold">{formatINR(c.monthlyBillPaise)}</span> · Due:{' '}
+                    <span className={`font-mono font-bold ${c.remainingDuePaise > 0 ? 'text-red-700' : 'text-emerald-700'}`}>
+                      {formatINR(c.remainingDuePaise)}
+                    </span>
+                  </p>
+                  <p className="text-[11px] text-slate-600 mt-0.5">
+                    Previous Payment:{' '}
+                    <span className="font-mono font-medium">
+                      {c.previousPayment
+                        ? `${formatDateDDMMYYYY(c.previousPayment.paymentDate)} (${formatINR(c.previousPayment.amountPaise)} · ${c.previousPayment.method})`
+                        : c.lastPaymentDate
+                        ? formatDateDDMMYYYY(c.lastPaymentDate)
+                        : 'No payments yet'}
+                    </span>
+                    {c.nextPaymentDueDate && (
+                      <>
+                        {' '}· Next 30d Due:{' '}
+                        <span className="font-mono font-semibold text-slate-900">
+                          {formatDateDDMMYYYY(c.nextPaymentDueDate)}
+                        </span>
+                      </>
+                    )}
+                  </p>
                 </div>
-                <p className="text-xs text-slate-500 mt-0.5 font-mono">
-                  {c.mobile} · {c.area}
-                  {c.setTopBoxNo ? ` · Box ${c.setTopBoxNo}` : ''}
-                </p>
-                <p className="text-xs mt-1">
-                  Bill: <span className="font-mono font-semibold">{formatINR(c.monthlyBillPaise)}</span> · Due:{' '}
-                  <span className={`font-mono font-bold ${c.remainingDuePaise > 0 ? 'text-red-700' : 'text-emerald-700'}`}>
-                    {formatINR(c.remainingDuePaise)}
-                  </span>
-                </p>
-                <p className="text-[11px] text-slate-600 mt-0.5">
-                  Previous Payment:{' '}
-                  <span className="font-mono font-medium">
-                    {c.previousPayment
-                      ? `${formatDateDDMMYYYY(c.previousPayment.paymentDate)} (${formatINR(c.previousPayment.amountPaise)} · ${c.previousPayment.method})`
-                      : c.lastPaymentDate
-                      ? formatDateDDMMYYYY(c.lastPaymentDate)
-                      : 'No payments yet'}
-                  </span>
-                  {c.nextPaymentDueDate && (
-                    <>
-                      {' '}· Next 30d Due:{' '}
-                      <span className="font-mono font-semibold text-slate-900">
-                        {formatDateDDMMYYYY(c.nextPaymentDueDate)}
-                      </span>
-                    </>
-                  )}
-                </p>
-              </div>
 
-              <button
-                type="button"
-                onClick={() => onNavigate(`/worker/collect/${c.id}`)}
-                className="min-h-[44px] px-3.5 py-2 bg-blue-700 text-white text-xs font-semibold rounded-xl hover:bg-blue-800 shrink-0 cursor-pointer"
-              >
-                Collect
-              </button>
-            </div>
-          ))
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setWaCustomer({
+                        id: c.id,
+                        customerCode: c.customerCode,
+                        name: c.name,
+                        mobile: c.mobile,
+                        area: c.area,
+                        remainingDuePaise: c.remainingDuePaise,
+                        monthlyBillPaise: c.monthlyBillPaise,
+                        dueDateText: c.nextPaymentDueDate ? formatDateDDMMYYYY(c.nextPaymentDueDate) : null,
+                        lastPaymentAmountPaise: c.previousPayment?.amountPaise ?? null,
+                        lastPaymentMethod: c.previousPayment?.method ?? null,
+                        lastPaymentDateText: c.previousPayment ? formatDateDDMMYYYY(c.previousPayment.paymentDate) : null,
+                        receiptNumber: c.previousPayment?.receiptNumber ?? null,
+                        serviceLabel,
+                      })
+                    }
+                    className="min-h-[44px] inline-flex items-center gap-1.5 px-3 py-2 bg-emerald-50 text-emerald-800 border border-emerald-300 text-xs font-semibold rounded-xl hover:bg-emerald-100 cursor-pointer"
+                  >
+                    <MessageSquare className="w-3.5 h-3.5" />
+                    WhatsApp
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onNavigate(`/worker/collect/${c.id}`)}
+                    className="min-h-[44px] px-3.5 py-2 bg-blue-700 text-white text-xs font-semibold rounded-xl hover:bg-blue-800 cursor-pointer"
+                  >
+                    Collect
+                  </button>
+                </div>
+              </div>
+            );
+          })
         )}
       </div>
+
+      <WhatsAppComposerModal
+        open={Boolean(waCustomer)}
+        customer={waCustomer}
+        onClose={() => setWaCustomer(null)}
+      />
     </div>
   );
 };
@@ -162,6 +207,7 @@ export const WorkerCustomerDetail: React.FC<{
     };
   } | null>(null);
   const [loading, setLoading] = useState(true);
+  const [waOpen, setWaOpen] = useState(false);
 
   useEffect(() => {
     setLoading(true);
@@ -175,6 +221,13 @@ export const WorkerCustomerDetail: React.FC<{
   }
 
   const { customer: c, currentLedger: l } = data;
+  const latestValidPayment = c.payments.find((p) => p.status === 'CONFIRMED' || p.status === 'FLAGGED') || c.payments[0];
+  const serviceLabel =
+    c.cableEnabled && c.internetEnabled
+      ? 'Cable TV & Internet'
+      : c.internetEnabled
+      ? 'Internet Broadband'
+      : 'Cable TV';
 
   return (
     <div className="space-y-4">
@@ -223,67 +276,62 @@ export const WorkerCustomerDetail: React.FC<{
           </div>
         </div>
 
-        <button
-          type="button"
-          onClick={() => onNavigate(`/worker/collect/${c.id}`)}
-          className="w-full min-h-[48px] mt-2 flex items-center justify-center gap-2 bg-blue-700 text-white font-semibold rounded-xl hover:bg-blue-800 cursor-pointer"
-        >
-          <IndianRupee className="w-4 h-4" />
-          Record Payment
-        </button>
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-2">
+          <button
+            type="button"
+            onClick={() => onNavigate(`/worker/collect/${c.id}`)}
+            className="w-full min-h-[48px] flex items-center justify-center gap-2 bg-blue-700 text-white font-semibold rounded-xl hover:bg-blue-800 cursor-pointer"
+          >
+            <IndianRupee className="w-4 h-4" />
+            Record Payment
+          </button>
+          <button
+            type="button"
+            onClick={() => setWaOpen(true)}
+            className="w-full min-h-[48px] flex items-center justify-center gap-2 bg-emerald-50 border border-emerald-300 text-emerald-800 font-semibold rounded-xl hover:bg-emerald-100 cursor-pointer"
+          >
+            <MessageSquare className="w-4 h-4" />
+            WhatsApp Message
+          </button>
+        </div>
       </div>
 
       {/* Previous Payment & Rolling 30-Day Cycle Card */}
-      {(() => {
-        const latestValidPayment = c.payments.find((p) => p.status === 'CONFIRMED' || p.status === 'FLAGGED') || c.payments[0];
-        const digits = c.mobile.replace(/\D/g, '');
-        const waPhone = digits.length === 10 || digits.length === 9 ? `91${digits}` : digits.length >= 11 ? digits : '';
-        const waDueText = c.nextPaymentDueDate ? formatDateDDMMYYYY(c.nextPaymentDueDate) : null;
-        const waAmount = Math.round(Math.max(0, l.remainingDuePaise) / 100);
-        const waMsg = `Hello ${c.name} (${c.customerCode}), payment reminder from CableNet.${waDueText ? ` Your 30-day due date is ${waDueText}.` : ''}${waAmount > 0 ? ` Current payable amount: ₹${waAmount}.` : ''} Thank you!`;
-        const waHref = c.whatsappConsent && waPhone ? `https://wa.me/${waPhone}?text=${encodeURIComponent(waMsg)}` : null;
-
-        return (
-          <div className="bg-white border border-slate-200 rounded-2xl p-5 space-y-2.5 text-sm">
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <CalendarClock className="w-4 h-4 text-blue-700" />
-                <h2 className="text-sm font-semibold text-slate-900">Previous Payment &amp; 30-Day Due Cycle</h2>
-              </div>
-              {waHref && (
-                <a
-                  href={waHref}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-emerald-800 bg-emerald-50 border border-emerald-300 rounded-lg hover:bg-emerald-100"
-                >
-                  <ExternalLink className="w-3.5 h-3.5" />
-                  WhatsApp Reminder
-                </a>
-              )}
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs bg-slate-50 rounded-xl p-3">
-              <div>
-                <p className="text-slate-500">Previous Payment</p>
-                {latestValidPayment ? (
-                  <p className="font-mono font-semibold text-slate-900 mt-0.5">
-                    {formatDateDDMMYYYY(latestValidPayment.paymentDate)} · {formatINR(latestValidPayment.amountPaise)} ({latestValidPayment.method})
-                  </p>
-                ) : (
-                  <p className="text-slate-500 mt-0.5">No previous payments recorded</p>
-                )}
-              </div>
-              <div>
-                <p className="text-slate-500">Next Rolling 30-Day Due</p>
-                <p className="font-mono font-semibold text-slate-900 mt-0.5">
-                  {c.nextPaymentDueDate ? formatDateDDMMYYYY(c.nextPaymentDueDate) : 'Starts on next payment'}
-                </p>
-              </div>
-            </div>
+      <div className="bg-white border border-slate-200 rounded-2xl p-5 space-y-2.5 text-sm">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <CalendarClock className="w-4 h-4 text-blue-700" />
+            <h2 className="text-sm font-semibold text-slate-900">Previous Payment &amp; 30-Day Due Cycle</h2>
           </div>
-        );
-      })()}
+          <button
+            type="button"
+            onClick={() => setWaOpen(true)}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-emerald-800 bg-emerald-50 border border-emerald-300 rounded-lg hover:bg-emerald-100 cursor-pointer"
+          >
+            <MessageSquare className="w-3.5 h-3.5" />
+            WhatsApp Reminder
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs bg-slate-50 rounded-xl p-3">
+          <div>
+            <p className="text-slate-500">Previous Payment</p>
+            {latestValidPayment ? (
+              <p className="font-mono font-semibold text-slate-900 mt-0.5">
+                {formatDateDDMMYYYY(latestValidPayment.paymentDate)} · {formatINR(latestValidPayment.amountPaise)} ({latestValidPayment.method})
+              </p>
+            ) : (
+              <p className="text-slate-500 mt-0.5">No previous payments recorded</p>
+            )}
+          </div>
+          <div>
+            <p className="text-slate-500">Next Rolling 30-Day Due</p>
+            <p className="font-mono font-semibold text-slate-900 mt-0.5">
+              {c.nextPaymentDueDate ? formatDateDDMMYYYY(c.nextPaymentDueDate) : 'Starts on next payment'}
+            </p>
+          </div>
+        </div>
+      </div>
 
       <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden">
         <div className="px-5 py-3 border-b border-slate-200">
@@ -309,6 +357,26 @@ export const WorkerCustomerDetail: React.FC<{
           )}
         </div>
       </div>
+
+      <WhatsAppComposerModal
+        open={waOpen}
+        onClose={() => setWaOpen(false)}
+        customer={{
+          id: c.id,
+          customerCode: c.customerCode,
+          name: c.name,
+          mobile: c.mobile,
+          area: c.area,
+          remainingDuePaise: l.remainingDuePaise,
+          monthlyBillPaise: l.currentBillPaise,
+          dueDateText: c.nextPaymentDueDate ? formatDateDDMMYYYY(c.nextPaymentDueDate) : null,
+          lastPaymentAmountPaise: latestValidPayment?.amountPaise ?? null,
+          lastPaymentMethod: latestValidPayment?.method ?? null,
+          lastPaymentDateText: latestValidPayment ? formatDateDDMMYYYY(latestValidPayment.paymentDate) : null,
+          receiptNumber: latestValidPayment?.receiptNumber ?? null,
+          serviceLabel,
+        }}
+      />
     </div>
   );
 };
@@ -337,14 +405,18 @@ export const WorkerPendingCollections: React.FC<{ onNavigate: (path: string) => 
     area: string;
     lastPaymentFormatted: string;
     lastPaymentAmountPaise: number | null;
+    lastPaymentMethod?: string | null;
     nextPaymentDueFormatted: string;
     dueBucket: 'OVERDUE' | 'DUE_TODAY' | 'DUE_SOON' | 'DUE_IN_3_DAYS';
     remainingDuePaise: number;
+    monthlyChargePaise?: number;
+    serviceLabel?: string;
     messageText: string;
     clickToChatUrl: string | null;
   }>>([]);
   const [filterMode, setFilterMode] = useState<'ALL' | 'HAS_PREV' | 'ROLLING_DUE'>('ALL');
   const [loading, setLoading] = useState(true);
+  const [waCustomer, setWaCustomer] = useState<WhatsAppCustomerContext | null>(null);
 
   useEffect(() => {
     const m = getISTParts().yearMonth;
@@ -431,18 +503,29 @@ export const WorkerPendingCollections: React.FC<{ onNavigate: (path: string) => 
                   </p>
                 </div>
                 <div className="flex items-center gap-2 shrink-0">
-                  {item.clickToChatUrl && (
-                    <a
-                      href={item.clickToChatUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      title={item.messageText}
-                      className="min-h-[44px] inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-emerald-800 bg-emerald-50 border border-emerald-300 rounded-xl hover:bg-emerald-100"
-                    >
-                      <ExternalLink className="w-3.5 h-3.5" />
-                      WhatsApp
-                    </a>
-                  )}
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setWaCustomer({
+                        id: item.id,
+                        customerCode: item.customerCode,
+                        name: item.name,
+                        mobile: item.mobile,
+                        area: item.area,
+                        remainingDuePaise: item.remainingDuePaise,
+                        monthlyBillPaise: item.monthlyChargePaise ?? null,
+                        dueDateText: item.nextPaymentDueFormatted,
+                        lastPaymentAmountPaise: item.lastPaymentAmountPaise,
+                        lastPaymentMethod: item.lastPaymentMethod ?? null,
+                        lastPaymentDateText: item.lastPaymentFormatted !== '—' ? item.lastPaymentFormatted : null,
+                        serviceLabel: item.serviceLabel || null,
+                      })
+                    }
+                    className="min-h-[44px] inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-emerald-800 bg-emerald-50 border border-emerald-300 rounded-xl hover:bg-emerald-100 cursor-pointer"
+                  >
+                    <MessageSquare className="w-3.5 h-3.5" />
+                    WhatsApp
+                  </button>
                   <button
                     type="button"
                     onClick={() => onNavigate(`/worker/collect/${item.id}`)}
@@ -491,8 +574,29 @@ export const WorkerPendingCollections: React.FC<{ onNavigate: (path: string) => 
                   )}
                 </p>
               </div>
-              <div className="text-right shrink-0 flex items-center gap-3">
+              <div className="text-right shrink-0 flex items-center gap-2">
                 <span className="font-mono font-bold text-red-700 tabular-nums">{formatINR(r.remainingDuePaise)}</span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setWaCustomer({
+                      id: r.customerId,
+                      customerCode: r.customerCode,
+                      name: r.customerName,
+                      mobile: r.mobile,
+                      area: r.area,
+                      remainingDuePaise: r.remainingDuePaise,
+                      dueDateText: r.nextPaymentDueDate || r.dueDate,
+                      lastPaymentAmountPaise: r.lastPaymentAmountPaise ?? null,
+                      lastPaymentMethod: r.lastPaymentMethod ?? null,
+                      lastPaymentDateText: r.lastPaymentDate !== '—' ? r.lastPaymentDate : null,
+                    })
+                  }
+                  className="min-h-[44px] inline-flex items-center gap-1 px-2.5 py-2 text-xs font-semibold text-emerald-800 bg-emerald-50 border border-emerald-300 rounded-xl hover:bg-emerald-100 cursor-pointer"
+                >
+                  <MessageSquare className="w-3.5 h-3.5" />
+                  WhatsApp
+                </button>
                 <button
                   type="button"
                   onClick={() => onNavigate(`/worker/collect/${r.customerId}`)}
@@ -505,6 +609,12 @@ export const WorkerPendingCollections: React.FC<{ onNavigate: (path: string) => 
           ))
         )}
       </div>
+
+      <WhatsAppComposerModal
+        open={Boolean(waCustomer)}
+        customer={waCustomer}
+        onClose={() => setWaCustomer(null)}
+      />
     </div>
   );
 };

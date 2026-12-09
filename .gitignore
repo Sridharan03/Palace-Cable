@@ -12,3 +12,8 @@ prisma/*.db-wal
 prisma/*.db-shm
 prisma/.session_secret
 data/
+*service-account*.json
+*google-credentials*.json
+*cablenet-backup*.json
+*.pem
+

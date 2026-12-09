@@ -119,52 +119,75 @@ Production-ready full-stack business management application for local Cable TV &
 
 - Every newly recorded confirmed payment updates that customer's `lastPaymentDate` and sets `nextPaymentDueDate` to exactly 30 calendar days after the actual payment date (Asia/Kolkata date).
 - If a customer pays early, the new payment date becomes the start of the next 30-day cycle. Older backdated entries do not overwrite a newer payment date.
-- Owner -> WhatsApp & Support -> Reminders & Outages includes **Due in 3 days** and **Due today** lists. The lists include active customers with explicit WhatsApp opt-in and provide a pre-filled WhatsApp Click-to-Chat link.
-- Click-to-Chat requires the owner/worker to review and press **Send** in WhatsApp; it does not send scheduled messages in the background.
+- Owner -> WhatsApp & Support -> 30-Day Due Reminders includes **Due today** and **Due in 3 days** lists with pre-filled WhatsApp Click-to-Chat links.
+- Click-to-Chat opens WhatsApp / WhatsApp Web with an editable pre-filled message (`https://wa.me/91XXXXXXXXXX?text=...`). The owner or worker always reviews and presses **Send** manually inside WhatsApp.
 - Existing customers start their rolling cycle when their next payment is recorded. The migration adds nullable `lastPaymentDate` and `nextPaymentDueDate` fields without changing historical payment records.
 
-## WhatsApp Cloud API Integration
+## WhatsApp Click-to-Chat Integration
 
-CableNet Manager includes a server-side Meta WhatsApp Cloud API integration. Keep all Meta credentials in the backend `.env` file; never put access tokens in React/Vite variables.
+CableNet Manager uses **WhatsApp Click-to-Chat** (`https://wa.me/<formattedPhone>?text=<encodedMessage>`) directly from the Owner and Worker portals — no Meta Cloud API tokens, Phone Number IDs, webhooks, or background messaging jobs are required.
 
-### Required environment variables
+### Supported Message Templates
+
+Every WhatsApp button across the Customer List, Customer Profile, Payment Receipt, 30-Day Due Reminders, and Support Tickets opens an editable composer modal with 4 built-in templates:
+
+1. **Monthly Payment Reminder**: Prefills customer name, code, service, due/bill amount, and due date.
+2. **Payment Confirmation**: Prefills paid amount, payment mode (Cash/UPI), receipt number, payment date, and remaining balance.
+3. **General Customer Message**: Prefills greeting with customer name, code, and business name for custom messages.
+4. **Service Outage / Maintenance**: Prefills area maintenance / service restoration update.
+
+### Indian Mobile Number Formatting
+
+- Automatically strips spaces, hyphens, parentheses, `+` signs, and leading `0` / `00` trunk prefixes.
+- Formats 10-digit Indian mobile numbers with country code `91` (e.g. `+91 98765-43210`, `09876543210`, or `9876543210` -> `919876543210`) without duplicating `91`.
+
+### Monthly Cycle & Indian Calendar (`Asia/Kolkata`)
+
+- On the 1st of each month (via the local monthly cycle scheduler or manual Owner action in Closing & Reports), the server prepares the previous month's closing report in `READY_FOR_APPROVAL` (Owner approval required; never silently finalized), starts the new month's billing period with carried-forward balances, and generates missing monthly invoices.
+- The Owner Portal includes an **Indian Calendar** (`Asia/Kolkata`, Gregorian + Indian Saka dates, Nager.Date India public holidays, and Tamil Nadu regional holidays via Office Holidays ICS or `TAMIL_NADU_HOLIDAY_ICS_URL`).
+
+---
+
+## Automatic Google Sheets Backup & Recovery
+
+CableNet Manager automatically synchronizes business records from SQLite to Google Sheets after database transactions commit using the official `googleapis` Node.js library on the server.
+
+### 1. Required Server Environment Variables
+
+Set these variables in `.env` (locally) or in **Render Dashboard -> Environment** (never commit credentials or JSON key files to Git):
+
+- `GOOGLE_SHEETS_SPREADSHEET_ID` — Target spreadsheet ID (`10gM1_tKdMmHWBIqxQHTN7Ay0enGIqXFPgiO1JKvL-8M`)
+- `GOOGLE_SERVICE_ACCOUNT_EMAIL` — Service account `client_email` (e.g., `...iam.gserviceaccount.com`)
+- `GOOGLE_PRIVATE_KEY` — Service account `private_key` (escaped `\n` newlines are automatically restored by the server)
+
+Ensure the target spreadsheet is shared with the service account email as **Editor**.
+
+### 2. Automatic Tabs Created Without Deleting Existing Data
+
+On connection test, startup reconciliation, or sync, missing tabs are added automatically without deleting existing sheets or rows:
+
+1. `Customer Master`
+2. `Payment History` (historical append/update by Payment ID — older payments are never overwritten or deleted)
+3. `Monthly Summary` (separate Year/Month rows — previous months are preserved when new months start)
+4. `Pending Customers`
+5. `Payment Reversals`
+6. `Backup Log`
+
+### 3. Render Free & SQLite Safety Notice
+
+- **Render Free uses an ephemeral filesystem**: local SQLite files (`prisma/cablenet.db`) can be wiped whenever Render restarts, sleeps/redeploys, or replaces the container.
+- **Google Sheets complements but does not replace a persistent database**: every committed customer, payment, reversal, adjustment, and monthly closing is queued in `GoogleSheetSyncJob` with automatic exponential retry backoff, and failed Google Sheets API calls never block or roll back saved SQLite payments.
+- **Production Seed Guard**: When `NODE_ENV=production`, demo seed data never runs automatically (`ensureProductionBootstrap` only creates roles, default settings, and initial Owner/Worker logins if `users` count is `0`, using `SEED_OWNER_PASSWORD` / `SEED_WORKER_PASSWORD`).
+- **Owner-Controlled Safe Recovery**: Under **Administration -> Backup & Sheets Sync**, the Owner can run **Inspect Google Sheets Backup** (dry run) and confirm restoration with `"RESTORE FROM GOOGLE SHEETS"`. Recovery creates a pre-restore SQLite snapshot first and restores only missing customers/payments without overwriting newer existing database records.
+
+### 4. Recommended Render Environment Variables
 
 ```env
-WHATSAPP_ACCESS_TOKEN="YOUR_META_PERMANENT_ACCESS_TOKEN"
-WHATSAPP_PHONE_NUMBER_ID="YOUR_NUMERIC_META_PHONE_NUMBER_ID"
-WHATSAPP_VERIFY_TOKEN="A_LONG_RANDOM_WEBHOOK_VERIFY_TOKEN"
-WHATSAPP_APP_SECRET="YOUR_META_APP_SECRET"
-WHATSAPP_API_VERSION="v27.0"
-WHATSAPP_SCHEDULER_ENABLED="true"
-WHATSAPP_SCHEDULER_HOUR_IST="09"
+NODE_ENV=production
+DATABASE_URL="file:./cablenet.db"
+SEED_OWNER_PASSWORD="<strong-owner-password>"
+SEED_WORKER_PASSWORD="<strong-worker-password>"
+GOOGLE_SHEETS_SPREADSHEET_ID="10gM1_tKdMmHWBIqxQHTN7Ay0enGIqXFPgiO1JKvL-8M"
+GOOGLE_SERVICE_ACCOUNT_EMAIL="<your-service-account>@<project>.iam.gserviceaccount.com"
+GOOGLE_PRIVATE_KEY="-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----\n"
 ```
-
-Configure the Meta webhook callback shown in **Owner -> WhatsApp & Support** and subscribe to the `messages` webhook field. The public HTTPS URL must be reachable by Meta.
-
-### Connect your real mobile/business number (required before messages can send)
-
-1. In Meta for Developers, create/select your business app and add **WhatsApp**. Complete the WhatsApp Business Account onboarding and add/verify the business phone number you intend to send from. If you want to keep using the same number in the WhatsApp Business mobile app, check Meta's **Coexistence** eligibility/onboarding flow. Do not deregister, delete, or migrate your existing number as an experiment.
-2. In the WhatsApp product's API Setup, select the correct WhatsApp Business Account and phone number. Copy the **Phone Number ID** (a numeric Meta ID, not the mobile number) and create a long-lived/permanent server-side access token with `whatsapp_business_messaging` and `whatsapp_business_management` permissions and access to that WABA/phone number.
-3. On the server hosting CableNet Manager, set `WHATSAPP_ACCESS_TOKEN`, `WHATSAPP_PHONE_NUMBER_ID`, `WHATSAPP_APP_SECRET`, `WHATSAPP_VERIFY_TOKEN`, and `WHATSAPP_API_VERSION`. Restart the server after changing environment variables. Never paste tokens into the website, mobile browser, chat, or source code.
-4. Log in as **Owner -> WhatsApp & Support -> Connection & Settings**. Enter the real sender mobile number (with country code, e.g. `+91...`) in **Business WhatsApp Sender Number (FROM)**, save, and press **Test WhatsApp Number Connection**. The app performs a read-only Meta Graph API check and displays the number/name returned by Meta (or clear diagnostics if the token is expired, permissions are missing, or the Phone Number ID is invalid). This test does not register or migrate a number.
-5. Copy the displayed webhook URL. In Meta for Developers -> WhatsApp -> Configuration, set it as the Callback URL, enter the same `WHATSAPP_VERIFY_TOKEN`, verify, and subscribe to the `messages` webhook field. Also ensure the app's webhook subscription is connected to the same WABA.
-6. In WhatsApp Manager, create and get approval for the message templates below. Template names and language codes must match exactly. Add the template's document header to `monthly_bill` because CableNet attaches a PDF invoice.
-7. In CableNet Manager, enable the required automation switches. Add your own phone as a consenting test customer, save explicit WhatsApp opt-in, and use **Test Single Customer** or **Send Approved Template** to test an approved template to that recipient mobile. The business sender number is the number Meta sends **FROM**; the recipient mobile is the number entered in the customer record or send/test form (**TO**).
-8. Confirm a message appears in the app's WhatsApp Delivery Logs and test delivery/read webhook updates. Only then enable automatic messages for the rest of your consenting customers.
-
-**Important number distinction:** `WHATSAPP_PHONE_NUMBER_ID` is Meta's numeric sender ID; `whatsappBusinessNumber` is the human-readable sender phone number (sent **FROM**); each customer's `mobile` is the recipient (sent **TO**). They are three different values. The app intentionally no longer fills a demo sender number.
-
-### Required Meta message templates
-
-Create and get approval for the templates referenced by the application: `monthly_bill`, `payment_receipt`, `payment_reminder`, `new_connection`, `renewal_reminder`, and `service_alert`. The `monthly_bill` template must have a **DOCUMENT header** and four body text parameters in this order: customer name, billing month, balance due, due date. The application uploads a generated PDF invoice to Meta media storage and supplies that media ID as the template's document header. A body-only `monthly_bill` template will reject the PDF send; update/approve the template in WhatsApp Manager before enabling automatic PDF billing. Template language must match the language selected in the owner settings.
-
-### Automatic schedule, monthly cycle & Indian calendar (`Asia/Kolkata`)
-
-- On the 1st of each month at the configured IST hour (default `09:00`), the server prepares the previous month's closing report in `READY_FOR_APPROVAL` (Owner approval required; never silently finalized), starts the new month's billing period with carried-forward balances, generates missing monthly invoices, and sends each opted-in active customer their PDF invoice.
-- During the final five calendar days of each month, send daily reminders to opted-in active customers whose invoice balance is greater than zero.
-- The Owner Portal includes an **Indian Calendar** (`Asia/Kolkata`, Gregorian + Indian Saka dates, Nager.Date India public holidays, and Tamil Nadu regional holidays via Office Holidays ICS or `TAMIL_NADU_HOLIDAY_ICS_URL`).
-- Run exactly one scheduler-enabled application instance against the persistent SQLite database. Successful sends are idempotent and stored in `WhatsAppMessage`.
-
-### Customer consent
-
-WhatsApp consent defaults to **false**. The customer form checkbox is an owner confirmation that the customer explicitly opted in. The app stores the opt-in timestamp/source and records a revocation timestamp when consent is switched off. The migration intentionally resets existing `whatsappConsent=true` values to false because an old default value is not proof of customer permission. Confirm permission with customers and record it before re-enabling notifications. Imports and AI-created customers also default to no consent unless an explicit opt-in is recorded. See `WHATSAPP_SETUP.md` for complete setup details.

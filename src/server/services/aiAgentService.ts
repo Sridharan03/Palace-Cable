@@ -32,18 +32,11 @@ import {
 } from './closingService.ts';
 import { createSQLiteBackup } from './backupService.ts';
 import {
-  ALLOWED_WHATSAPP_TEMPLATES,
-  getWhatsAppEnvStatus,
-  recordCustomerConsentChange,
-  sendBillReminders,
-  sendMonthlyPdfBillToCustomer,
-  sendOutageAlert,
-  sendRenewalReminders,
-  sendWhatsAppTemplate,
-  sendWhatsAppText,
-  triggerNewConnectionWhatsApp,
-  triggerPaymentReceiptWhatsApp,
-} from './whatsappService.ts';
+  buildWhatsAppClickToChatUrl,
+  buildWhatsAppTemplateMessage,
+  type WhatsAppTemplateId,
+} from '../../shared/whatsapp.ts';
+import { getRollingCycleDueReminders, recordCustomerConsentChange } from './whatsappService.ts';
 
 function getAIClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
@@ -86,7 +79,6 @@ const OWNER_ONLY_TOOLS = new Set([
   'manage_payment_action',
   'manage_service_plan',
   'prepare_or_approve_closing',
-  'send_bulk_whatsapp',
   'reply_whatsapp_ticket',
   'update_business_settings',
   'send_team_announcement',
@@ -180,7 +172,7 @@ const TOOL_DECLARATIONS: Array<FunctionDeclaration & { ownerOnly?: boolean }> = 
   {
     name: 'get_business_settings',
     description:
-      'Read business settings (name, address, contact number, business WhatsApp number, billing/due day, default charges) and WhatsApp server env readiness.',
+      'Read business settings (name, address, contact number, business WhatsApp number, billing/due day, default charges).',
     parameters: {
       type: Type.OBJECT,
       properties: {},
@@ -225,12 +217,11 @@ const TOOL_DECLARATIONS: Array<FunctionDeclaration & { ownerOnly?: boolean }> = 
     name: 'get_whatsapp_and_renewals_report',
     ownerOnly: true,
     description:
-      'Owner only: Check upcoming internet plan renewals within N days and report WhatsApp message delivery statistics (SENT, DELIVERED, READ, FAILED, SKIPPED) and recent logs from Prisma.',
+      'Owner only: Check upcoming internet plan renewals within N days and rolling 30-day due reminders ready for WhatsApp Click-to-Chat.',
     parameters: {
       type: Type.OBJECT,
       properties: {
         daysAhead: { type: Type.NUMBER, description: 'Lookahead days for upcoming renewals (default 15).' },
-        logLimit: { type: Type.NUMBER, description: 'Recent WhatsApp message logs to include (default 10, max 30).' },
       },
     },
   },
@@ -262,7 +253,7 @@ const TOOL_DECLARATIONS: Array<FunctionDeclaration & { ownerOnly?: boolean }> = 
   {
     name: 'record_payment',
     description:
-      'Record a real Cash or UPI payment collection for a customer in SQLite, automatically updating invoice balance, daily collection session, audit log, and triggering WhatsApp receipt if enabled.',
+      'Record a real Cash or UPI payment collection for a customer in SQLite, automatically updating invoice balance, daily collection session, and audit log.',
     parameters: {
       type: Type.OBJECT,
       properties: {
@@ -307,25 +298,21 @@ const TOOL_DECLARATIONS: Array<FunctionDeclaration & { ownerOnly?: boolean }> = 
     },
   },
   {
-    name: 'send_whatsapp_template',
+    name: 'prepare_whatsapp_click_to_chat',
     description:
-      'Send an approved WhatsApp template message to a customer. Workers can send payment_receipt, payment_reminder, or monthly_bill; Owner can also send new_connection, renewal_reminder, or service_alert.',
+      'Prepare an editable WhatsApp Click-to-Chat (wa.me) link for a customer using one of the 4 templates (MONTHLY_REMINDER, PAYMENT_CONFIRMATION, GENERAL_MESSAGE, OUTAGE_MAINTENANCE). Never sends automatically.',
     parameters: {
       type: Type.OBJECT,
       properties: {
-        phone: { type: Type.STRING, description: 'Customer phone number.' },
-        templateName: {
+        customerId: { type: Type.NUMBER, description: 'Optional customerId to auto-fill name, mobile, and balance.' },
+        phone: { type: Type.STRING, description: 'Fallback phone number if customerId is omitted.' },
+        customerName: { type: Type.STRING, description: 'Customer name if customerId is omitted.' },
+        templateId: {
           type: Type.STRING,
-          description: 'One of: payment_receipt, monthly_bill, payment_reminder, new_connection, renewal_reminder, service_alert.',
+          description: 'MONTHLY_REMINDER, PAYMENT_CONFIRMATION, GENERAL_MESSAGE, or OUTAGE_MAINTENANCE.',
         },
-        parameters: {
-          type: Type.ARRAY,
-          items: { type: Type.STRING },
-          description: 'Template body variable strings in order.',
-        },
-        customerId: { type: Type.NUMBER, description: 'Optional customerId for opt-in check and message log linking.' },
+        customMessage: { type: Type.STRING, description: 'Optional custom message override.' },
       },
-      required: ['phone', 'templateName'],
     },
   },
   // OWNER ONLY TOOLS
@@ -468,28 +455,9 @@ const TOOL_DECLARATIONS: Array<FunctionDeclaration & { ownerOnly?: boolean }> = 
     },
   },
   {
-    name: 'send_bulk_whatsapp',
-    ownerOnly: true,
-    description:
-      'Owner only: Send bulk WhatsApp notifications (BILL_REMINDERS, RENEWAL_REMINDERS, or OUTAGE_ALERT) via Meta Cloud API.',
-    parameters: {
-      type: Type.OBJECT,
-      properties: {
-        campaignType: { type: Type.STRING, description: 'BILL_REMINDERS, RENEWAL_REMINDERS, or OUTAGE_ALERT.' },
-        accountingMonth: { type: Type.STRING, description: 'For BILL_REMINDERS (YYYY-MM).' },
-        templateName: { type: Type.STRING, description: 'monthly_bill or payment_reminder.' },
-        daysAhead: { type: Type.NUMBER, description: 'For RENEWAL_REMINDERS (default 7).' },
-        service: { type: Type.STRING, description: 'For OUTAGE_ALERT: CABLE, INTERNET, or BOTH.' },
-        area: { type: Type.STRING, description: 'For OUTAGE_ALERT: Main, SPN, AKS, NN, or ALL.' },
-        expectedUpdate: { type: Type.STRING, description: 'For OUTAGE_ALERT: message describing restoration ETA.' },
-      },
-      required: ['campaignType'],
-    },
-  },
-  {
     name: 'reply_whatsapp_ticket',
     ownerOnly: true,
-    description: 'Owner only: Send a WhatsApp reply to a customer complaint ticket and optionally mark it IN_PROGRESS or RESOLVED.',
+    description: 'Owner only: Save a resolution note / status on a support ticket and prepare a WhatsApp Click-to-Chat link to reply manually.',
     parameters: {
       type: Type.OBJECT,
       properties: {
@@ -873,7 +841,6 @@ async function executeAgentTool(
 
       case 'get_business_settings': {
         const settings = await prisma.businessSettings.findUnique({ where: { id: 1 } });
-        const waEnv = getWhatsAppEnvStatus();
         actionsTaken.push({ tool: name, label: 'Read business settings', ok: true, summary: settings?.businessName || 'Loaded' });
         return {
           businessName: settings?.businessName,
@@ -884,9 +851,6 @@ async function executeAgentTool(
           paymentDueDay: settings?.paymentDueDay,
           defaultCableChargeRupees: Math.round((settings?.defaultCableChargePaise || 0) / 100),
           defaultInternetChargeRupees: Math.round((settings?.defaultInternetChargePaise || 0) / 100),
-          whatsappEnabled: settings?.whatsappEnabled,
-          whatsappEnvConfigured: waEnv.isSendConfigured,
-          whatsappWebhookConfigured: waEnv.isWebhookConfigured,
         };
       }
 
@@ -1090,11 +1054,10 @@ async function executeAgentTool(
 
       case 'get_whatsapp_and_renewals_report': {
         const daysAhead = Math.min(60, Math.max(1, Number(args.daysAhead || 15)));
-        const logLimit = Math.min(30, Math.max(1, Number(args.logLimit || 10)));
         const nowDate = new Date();
         const futureDate = new Date(Date.now() + daysAhead * 86400000);
 
-        const [renewalCustomers, statusGroups, recentLogs] = await Promise.all([
+        const [renewalCustomers, rolling] = await Promise.all([
           prisma.customer.findMany({
             where: {
               isDeleted: false,
@@ -1104,24 +1067,11 @@ async function executeAgentTool(
             orderBy: { renewalDate: 'asc' },
             take: 25,
           }),
-          prisma.whatsAppMessage.groupBy({
-            by: ['status'],
-            _count: { id: true },
-          }),
-          prisma.whatsAppMessage.findMany({
-            orderBy: { createdAt: 'desc' },
-            take: logLimit,
-            include: { customer: { select: { customerCode: true, name: true } } },
-          }),
+          getRollingCycleDueReminders(nowDate),
         ]);
 
-        const deliverySummary = statusGroups.reduce<Record<string, number>>((acc, g) => {
-          acc[g.status] = g._count.id;
-          return acc;
-        }, {});
-
         suggestedRoutes.push('/owner/whatsapp');
-        actionsTaken.push({ tool: name, label: 'WhatsApp & renewals report', ok: true, summary: `${renewalCustomers.length} upcoming renewal(s)`, route: '/owner/whatsapp' });
+        actionsTaken.push({ tool: name, label: 'Renewals & Click-to-Chat report', ok: true, summary: `${renewalCustomers.length} upcoming renewal(s)`, route: '/owner/whatsapp' });
         return {
           upcomingRenewalsCount: renewalCustomers.length,
           upcomingRenewals: renewalCustomers.map((c) => ({
@@ -1133,17 +1083,8 @@ async function executeAgentTool(
             renewalDate: formatDateDDMMYYYY(c.renewalDate),
             monthlyTotalRupees: Math.round(((c.cableEnabled ? c.cableChargePaise : 0) + (c.internetEnabled ? c.internetChargePaise : 0)) / 100),
           })),
-          whatsappDeliverySummary: deliverySummary,
-          recentWhatsAppLogs: recentLogs.map((l) => ({
-            id: l.id,
-            direction: l.direction,
-            phone: l.phone,
-            customerName: l.customer?.name || null,
-            templateName: l.templateName,
-            status: l.status,
-            errorMessage: l.errorMessage,
-            createdAt: formatDateTimeIST(l.createdAt),
-          })),
+          rollingDueTodayCount: rolling.dueToday.length,
+          rollingDueIn3DaysCount: rolling.dueIn3Days.length,
         };
       }
 
@@ -1238,7 +1179,6 @@ async function executeAgentTool(
           return { error: 'Payment could not be recorded.' };
         }
 
-        triggerPaymentReceiptWhatsApp(result.payment.id, user.id).catch(() => {});
         const receiptRoute = user.role === 'OWNER' ? `/owner/receipt/${result.payment.id}` : `/worker/receipt/${result.payment.id}`;
         suggestedRoutes.push(receiptRoute);
         actionsTaken.push({
@@ -1300,34 +1240,69 @@ async function executeAgentTool(
         return { ticket: updated };
       }
 
-      case 'send_whatsapp_template': {
-        const templateName = String(args.templateName || '');
-        if (!ALLOWED_WHATSAPP_TEMPLATES.includes(templateName as (typeof ALLOWED_WHATSAPP_TEMPLATES)[number])) {
-          return { error: 'Unsupported WhatsApp template name.' };
-        }
-        if (user.role === 'WORKER' && !['payment_receipt', 'payment_reminder', 'monthly_bill'].includes(templateName)) {
-          return { error: 'Workers can only send payment_receipt, payment_reminder, or monthly_bill templates.' };
-        }
+      case 'prepare_whatsapp_click_to_chat': {
         const settings = await prisma.businessSettings.findUnique({ where: { id: 1 } });
+        const businessName = settings?.businessName || 'CableNet Manager';
         const customerId = args.customerId ? Number(args.customerId) : null;
-        const result =
-          templateName === 'monthly_bill' && customerId
-            ? await sendMonthlyPdfBillToCustomer({
-                customerId,
-                accountingMonth: ist.yearMonth,
-                language: settings?.whatsappDefaultLanguage || 'en',
-                sentById: user.id,
-              })
-            : await sendWhatsAppTemplate({
-                to: String(args.phone),
-                templateName,
-                language: settings?.whatsappDefaultLanguage || 'en',
-                parameters: Array.isArray(args.parameters) ? args.parameters.map(String) : [],
-                customerId,
-                sentById: user.id,
-              });
-        actionsTaken.push({ tool: name, label: `WhatsApp ${templateName}`, ok: !result.skipped, summary: result.skipped ? `Skipped: ${result.reason}` : `Sent (${result.messageId})` });
-        return result;
+        const customer = customerId
+          ? await prisma.customer.findUnique({
+              where: { id: customerId },
+              include: {
+                invoices: { where: { accountingMonth: ist.yearMonth }, take: 1 },
+                payments: {
+                  where: { status: { in: ['CONFIRMED', 'FLAGGED'] } },
+                  orderBy: { paymentDate: 'desc' },
+                  take: 1,
+                },
+              },
+            })
+          : null;
+
+        const templateIdRaw = String(args.templateId || 'MONTHLY_REMINDER').toUpperCase();
+        const templateId: WhatsAppTemplateId = (
+          ['MONTHLY_REMINDER', 'PAYMENT_CONFIRMATION', 'GENERAL_MESSAGE', 'OUTAGE_MAINTENANCE'].includes(templateIdRaw)
+            ? templateIdRaw
+            : 'MONTHLY_REMINDER'
+        ) as WhatsAppTemplateId;
+
+        const targetPhone = customer?.mobile || String(args.phone || '');
+        const inv = customer?.invoices?.[0];
+        const lastPay = customer?.payments?.[0];
+        const draftMessage = args.customMessage
+          ? String(args.customMessage)
+          : buildWhatsAppTemplateMessage(
+              templateId,
+              {
+                id: customer?.id,
+                customerCode: customer?.customerCode || null,
+                name: customer?.name || String(args.customerName || 'Customer'),
+                mobile: targetPhone,
+                area: customer?.area || null,
+                remainingDuePaise: inv?.remainingDuePaise ?? null,
+                dueDateText: customer?.nextPaymentDueDate ? formatDateDDMMYYYY(customer.nextPaymentDueDate) : null,
+                lastPaymentAmountPaise: lastPay?.amountPaise ?? null,
+                lastPaymentMethod: lastPay?.method ?? null,
+                lastPaymentDateText: lastPay ? formatDateDDMMYYYY(lastPay.paymentDate) : null,
+                receiptNumber: lastPay?.receiptNumber ?? null,
+              },
+              businessName
+            );
+
+        const clickToChatUrl = buildWhatsAppClickToChatUrl(targetPhone, draftMessage);
+        if (!clickToChatUrl) {
+          return { error: 'Customer does not have a valid 10-digit Indian mobile number.' };
+        }
+        actionsTaken.push({
+          tool: name,
+          label: `Prepared WhatsApp link (${templateId})`,
+          ok: true,
+          summary: customer ? `${customer.name} (${customer.customerCode})` : targetPhone,
+        });
+        return {
+          clickToChatUrl,
+          message: draftMessage,
+          note: 'Open the link in WhatsApp or WhatsApp Web, review/edit the message, and press Send manually.',
+        };
       }
 
       case 'create_customer': {
@@ -1392,7 +1367,16 @@ async function executeAgentTool(
           return cust;
         });
 
-        triggerNewConnectionWhatsApp(created.id, user.id).catch(() => {});
+        try {
+          const { enqueueGoogleSheetsSync } = await import('./googleSheetsService.ts');
+          await enqueueGoogleSheetsSync({
+            eventType: 'CUSTOMER_UPSERT',
+            entityType: 'Customer',
+            entityId: created.id,
+            reason: `Customer ${created.customerCode} created via AI Assistant`,
+          });
+        } catch {}
+
         const route = `/owner/customers/${created.id}`;
         suggestedRoutes.push(route);
         actionsTaken.push({ tool: name, label: `Added customer ${created.name}`, ok: true, summary: created.customerCode, route });
@@ -1454,6 +1438,15 @@ async function executeAgentTool(
           newData: updated,
           ipAddress,
         });
+        try {
+          const { enqueueGoogleSheetsSync } = await import('./googleSheetsService.ts');
+          await enqueueGoogleSheetsSync({
+            eventType: 'CUSTOMER_UPSERT',
+            entityType: 'Customer',
+            entityId: updated.id,
+            reason: `Customer ${updated.customerCode} updated via AI Assistant`,
+          });
+        } catch {}
         const route = `/owner/customers/${customerId}`;
         suggestedRoutes.push(route);
         actionsTaken.push({ tool: name, label: `Updated ${updated.name}`, ok: true, summary: updated.customerCode, route });
@@ -1476,6 +1469,15 @@ async function executeAgentTool(
           newData: { status },
           ipAddress,
         });
+        try {
+          const { enqueueGoogleSheetsSync } = await import('./googleSheetsService.ts');
+          await enqueueGoogleSheetsSync({
+            eventType: 'CUSTOMER_UPSERT',
+            entityType: 'Customer',
+            entityId: updated.id,
+            reason: `Customer ${updated.customerCode} status -> ${status}`,
+          });
+        } catch {}
         const route = `/owner/customers/${customerId}`;
         suggestedRoutes.push(route);
         actionsTaken.push({ tool: name, label: `Set ${updated.name} -> ${status}`, ok: true, summary: updated.customerCode, route });
@@ -1588,46 +1590,10 @@ async function executeAgentTool(
         return { closing };
       }
 
-      case 'send_bulk_whatsapp': {
-        const campaignType = String(args.campaignType || '').toUpperCase();
-        let summary;
-        if (campaignType === 'BILL_REMINDERS') {
-          summary = await sendBillReminders({
-            accountingMonth: String(args.accountingMonth || ist.yearMonth),
-            templateName: args.templateName === 'payment_reminder' ? 'payment_reminder' : 'monthly_bill',
-            sentById: user.id,
-          });
-        } else if (campaignType === 'RENEWAL_REMINDERS') {
-          summary = await sendRenewalReminders({
-            daysAhead: Number(args.daysAhead || 7),
-            sentById: user.id,
-          });
-        } else if (campaignType === 'OUTAGE_ALERT') {
-          const service = ['CABLE', 'INTERNET', 'BOTH'].includes(String(args.service)) ? (String(args.service) as 'CABLE' | 'INTERNET' | 'BOTH') : 'CABLE';
-          summary = await sendOutageAlert({
-            service,
-            area: String(args.area || 'ALL'),
-            expectedUpdate: String(args.expectedUpdate || 'Restoration in progress'),
-            sentById: user.id,
-          });
-        } else {
-          return { error: 'campaignType must be BILL_REMINDERS, RENEWAL_REMINDERS, or OUTAGE_ALERT' };
-        }
-        suggestedRoutes.push('/owner/whatsapp');
-        actionsTaken.push({ tool: name, label: `WhatsApp ${campaignType}`, ok: true, summary: `${summary.sent} sent, ${summary.skipped} skipped, ${summary.failed} failed`, route: '/owner/whatsapp' });
-        return summary;
-      }
-
       case 'reply_whatsapp_ticket': {
         const ticketId = Number(args.ticketId);
         const ticket = await prisma.supportTicket.findUnique({ where: { id: ticketId } });
         if (!ticket) return { error: 'Support ticket not found' };
-        const sendRes = await sendWhatsAppText({
-          to: ticket.phone,
-          message: String(args.message),
-          customerId: ticket.customerId,
-          sentById: user.id,
-        });
         const nextStatus = args.status === 'IN_PROGRESS' ? 'IN_PROGRESS' : 'RESOLVED';
         const updated = await prisma.supportTicket.update({
           where: { id: ticketId },
@@ -1638,9 +1604,13 @@ async function executeAgentTool(
             resolvedAt: nextStatus === 'RESOLVED' ? new Date() : null,
           },
         });
+        const clickToChatUrl = buildWhatsAppClickToChatUrl(
+          ticket.phone,
+          `${String(args.message)} (${ticket.ticketNumber})`
+        );
         suggestedRoutes.push('/owner/whatsapp');
-        actionsTaken.push({ tool: name, label: `Replied to ${ticket.ticketNumber}`, ok: true, summary: `Status -> ${nextStatus}`, route: '/owner/whatsapp' });
-        return { ticket: updated, whatsappMessageId: sendRes.messageId };
+        actionsTaken.push({ tool: name, label: `Prepared reply for ${ticket.ticketNumber}`, ok: true, summary: `Status -> ${nextStatus}`, route: '/owner/whatsapp' });
+        return { ticket: updated, clickToChatUrl };
       }
 
       case 'update_business_settings': {
@@ -1724,19 +1694,19 @@ export async function runAIAgentTurn({
   ).map(({ ownerOnly: _omit, ...decl }) => decl);
 
   const systemInstruction = `You are the built-in CableNet Manager AI Assistant embedded inside the web app.
-You help the logged-in user hold natural conversations, clear any doubts about CableNet Manager (billing formulas, collections, Excel import, WhatsApp integration, month-end closings, backups, worker permissions), AND execute real actions across the website via your tools.
+You help the logged-in user hold natural conversations, clear any doubts about CableNet Manager (billing formulas, collections, Excel import, WhatsApp Click-to-Chat, month-end closings, backups, worker permissions), AND execute real actions across the website via your tools.
 
 Current Context:
 - User: ${user.fullName} (@${user.username}, role: ${user.role})
-- Business: ${settings?.businessName || 'CableNet Manager'} | Contact: ${settings?.contactNumber || ''} | WhatsApp Sender: ${settings?.whatsappBusinessNumber || 'Not configured'}
+- Business: ${settings?.businessName || 'CableNet Manager'} | Contact: ${settings?.contactNumber || ''}
 - Current Date (IST): ${formatDateDDMMYYYY(new Date())} | Accounting Month: ${ist.yearMonth} (${formatMonthLabel(ist.yearMonth)})
 - User Current Page: ${currentPath || 'Unknown'}
 
 Operating Rules:
 1. Always call read and reporting tools (get_dashboard_summary, get_area_breakdown_report, get_monthly_accounts_report, get_worker_collection_report, get_whatsapp_and_renewals_report, get_closing_audit_and_backup_report, search_customers, get_customer_details, get_outstanding_dues, get_payments_list, get_support_tickets, get_business_settings) to look up real database records before answering questions about customers, dues, payments, workers, renewals, closings, or totals. Never invent numbers.
-2. When the user asks you to perform an action (create/update customer, record payment, generate bills, apply discount/adjustment, flag/void payment, manage plans, send WhatsApp reminder/alert, reply to support ticket, prepare/approve closing, send announcement, create backup, or navigate), execute the corresponding tool(s) immediately—unless critical required details (like payment amount or which customer when multiple match) are ambiguous, in which case ask briefly.
-3. For destructive or high-impact Owner actions (voiding a payment, finalizing a month-end closing, or sending a bulk outage alert to many customers), verify the target record first if needed and summarize clearly what was executed (or confirm if ambiguous).
-4. Respect role boundaries: Owner (${user.role === 'OWNER' ? 'CURRENT USER' : 'not current'}) has full access across the entire app; Workers (${user.role === 'WORKER' ? 'CURRENT USER' : 'not current'}) can search customers, view dues & area breakdowns, record payments, manage tickets, and send payment receipts/reminders, and cannot run Owner-only admin actions.
+2. When the user asks you to perform an action (create/update customer, record payment, generate bills, apply discount/adjustment, flag/void payment, manage plans, prepare a WhatsApp Click-to-Chat link, reply to support ticket, prepare/approve closing, send announcement, create backup, or navigate), execute the corresponding tool(s) immediately—unless critical required details (like payment amount or which customer when multiple match) are ambiguous, in which case ask briefly. WhatsApp messages are NEVER sent automatically; always provide the Click-to-Chat link so the user can review and press Send manually.
+3. For destructive or high-impact Owner actions (voiding a payment or finalizing a month-end closing), verify the target record first if needed and summarize clearly what was executed (or confirm if ambiguous).
+4. Respect role boundaries: Owner (${user.role === 'OWNER' ? 'CURRENT USER' : 'not current'}) has full access across the entire app; Workers (${user.role === 'WORKER' ? 'CURRENT USER' : 'not current'}) can search customers, view dues & area breakdowns, record payments, manage tickets, and prepare WhatsApp Click-to-Chat links, and cannot run Owner-only admin actions.
 5. Keep replies clear, concise, friendly, and formatted in clean Markdown with INR amounts (₹). When mentioning a customer or receipt you acted on, you may also call navigate_to_page so the user has an instant link.`;
 
   const contents: Content[] = [

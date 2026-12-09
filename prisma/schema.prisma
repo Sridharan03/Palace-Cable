@@ -637,3 +637,36 @@ model CalendarHolidayCache {
 
   @@unique([year, region])
 }
+
+model GoogleSheetSyncJob {
+  id          Int       @id @default(autoincrement())
+  dedupeKey   String    @unique
+  eventType   String    // CUSTOMER_UPSERT | PAYMENT_UPSERT | REVERSAL_UPSERT | ADJUSTMENT | MONTHLY_SUMMARY | FULL_SYNC
+  entityType  String    // Customer | Payment | PaymentReversal | MonthlyClosing | System
+  entityId    String
+  reason      String
+  status      String    @default("PENDING") // PENDING | PROCESSING | COMPLETED | FAILED
+  attempts    Int       @default(0)
+  maxAttempts Int       @default(6)
+  nextRetryAt DateTime  @default(now())
+  lastError   String?
+  completedAt DateTime?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  @@index([status, nextRetryAt])
+  @@index([createdAt])
+}
+
+model GoogleSheetSyncState {
+  id               Int       @id @default(1)
+  lastSyncStatus   String    @default("IDLE") // IDLE | SYNCING | SUCCESS | PARTIAL | ERROR | UNCONFIGURED
+  lastAttemptAt    DateTime?
+  lastSuccessAt    DateTime?
+  lastFullSyncAt   DateTime?
+  lastReconciledAt DateTime?
+  lastError        String?
+  lastSummaryJson  String?
+  updatedAt        DateTime  @updatedAt
+}
+

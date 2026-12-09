@@ -355,7 +355,7 @@ export const IndianCalendarPage: React.FC<{ onNavigate?: (path: string) => void 
                             className="text-[10px] leading-tight font-medium px-1 py-0.5 rounded bg-amber-100 text-amber-800 truncate"
                             title={closingOrReminder.title}
                           >
-                            {closingOrReminder.category === 'MONTH_CLOSING' ? 'Month Closing' : 'WA Reminder'}
+                            {closingOrReminder.category === 'MONTH_CLOSING' ? 'Month Closing' : 'Due Reminder'}
                           </div>
                         )}
                         {hasObservance && d.holidays.length > 2 && (

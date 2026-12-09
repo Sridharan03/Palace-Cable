@@ -1,329 +1,118 @@
-import { Router, type Request, type Response } from 'express';
-import { timingSafeEqual } from 'crypto';
+import { Router } from 'express';
 import { z } from 'zod';
 import { getPrisma } from '../db.ts';
-import { requireAuth, requireRole, type AuthedRequest } from '../auth.ts';
-import { writeAuditLog } from '../audit.ts';
-import { getISTParts } from '../../shared/date.ts';
-import {
-  ALLOWED_WHATSAPP_TEMPLATES,
-  WhatsAppConfigError,
-  getRollingCycleDueReminders,
-  getWhatsAppEnvStatus,
-  getWhatsAppSchedulerStatus,
-  processWhatsAppWebhook,
-  runScheduledWhatsAppTasks,
-  sendBillReminders,
-  sendMonthlyPdfBillToCustomer,
-  sendOutageAlert,
-  sendRenewalReminders,
-  sendWhatsAppTemplate,
-  sendWhatsAppText,
-  testWhatsAppConnection,
-  verifyMetaWebhookSignature,
-} from '../services/whatsappService.ts';
+import { requireAuth, type AuthedRequest } from '../auth.ts';
+import { formatDateDDMMYYYY, getISTParts } from '../../shared/date.ts';
+import { formatIndianWhatsAppNumber } from '../../shared/whatsapp.ts';
+import { getRollingCycleDueReminders } from '../services/whatsappService.ts';
 
 const router = Router();
 
-// Meta Webhook Verification (GET)
-router.get('/webhook', (req: Request, res: Response) => {
-  const mode = String(req.query['hub.mode'] || '');
-  const token = String(req.query['hub.verify_token'] || '');
-  const challenge = String(req.query['hub.challenge'] || '');
-  const expectedToken = process.env.WHATSAPP_VERIFY_TOKEN?.trim() || '';
-
-  if (mode === 'subscribe' && expectedToken.length > 0 && challenge.length > 0) {
-    const a = Buffer.from(token);
-    const b = Buffer.from(expectedToken);
-    if (a.length === b.length && timingSafeEqual(a, b)) {
-      return res.status(200).send(challenge);
-    }
-  }
-
-  return res.status(403).json({ error: 'Webhook verification failed' });
-});
-
-// Meta Webhook Callback (POST) - verifies X-Hub-Signature-256 against raw request bytes
-router.post('/webhook', async (req: Request & { rawBody?: Buffer }, res: Response) => {
-  try {
-    const rawBody = req.rawBody;
-    const signature = req.headers['x-hub-signature-256'] as string | undefined;
-
-    if (!rawBody || !signature || !process.env.WHATSAPP_APP_SECRET) {
-      return res.status(401).json({ error: 'Missing webhook signature configuration' });
-    }
-
-    if (!verifyMetaWebhookSignature(rawBody, signature)) {
-      return res.status(401).json({ error: 'Invalid signature' });
-    }
-
-    const payload = JSON.parse(rawBody.toString('utf8'));
-    const summary = await processWhatsAppWebhook(payload);
-    return res.json({ success: true, ...summary });
-  } catch (err) {
-    console.error('WhatsApp webhook error:', err);
-    return res.status(500).json({ error: 'Webhook processing failed' });
-  }
-});
-
-// Owner: Read WhatsApp connection status & operational toggles (never exposes secrets)
-router.get('/config', requireAuth, requireRole('OWNER'), async (req, res) => {
-  const prisma = getPrisma();
-  const [settings, activeCount, optedInCount] = await Promise.all([
-    prisma.businessSettings.findUnique({ where: { id: 1 } }),
-    prisma.customer.count({ where: { isDeleted: false, status: 'ACTIVE' } }),
-    prisma.customer.count({ where: { isDeleted: false, status: 'ACTIVE', whatsappConsent: true } }),
-  ]);
-  const env = getWhatsAppEnvStatus();
-  const scheduler = getWhatsAppSchedulerStatus();
-
-  const proto = req.headers['x-forwarded-proto'] || req.protocol || 'https';
-  const host = req.headers['x-forwarded-host'] || req.headers.host || 'localhost:3000';
-  const webhookUrl = `${String(proto).split(',')[0]}://${host}/api/whatsapp/webhook`;
-
-  return res.json({
-    env,
-    scheduler,
-    consentStats: {
-      activeCustomers: activeCount,
-      optedInCustomers: optedInCount,
-    },
-    webhookUrl,
-    settings: {
-      whatsappEnabled: settings?.whatsappEnabled ?? false,
-      whatsappBusinessNumber: settings?.whatsappBusinessNumber || '',
-      whatsappAutoReceipt: settings?.whatsappAutoReceipt ?? true,
-      whatsappAutoBillReminder: settings?.whatsappAutoBillReminder ?? false,
-      whatsappAutoWelcome: settings?.whatsappAutoWelcome ?? false,
-      whatsappAutoComplaintAck: settings?.whatsappAutoComplaintAck ?? true,
-      whatsappDefaultLanguage: settings?.whatsappDefaultLanguage ?? 'en',
-      whatsappAutoReplyText:
-        settings?.whatsappAutoReplyText ??
-        'Thank you for contacting CableNet Support. Your message has been received. Our team will assist you shortly.',
-    },
-  });
-});
-
-// Owner: Read-only Meta Graph API check for WHATSAPP_ACCESS_TOKEN and WHATSAPP_PHONE_NUMBER_ID
-router.post('/test-connection', requireAuth, requireRole('OWNER'), async (req: AuthedRequest, res) => {
-  const result = await testWhatsAppConnection();
-
-  await writeAuditLog({
-    userId: req.authUser!.id,
-    userRole: 'OWNER',
-    actionType: 'WHATSAPP_CONNECTION_TESTED',
-    entityType: 'BusinessSettings',
-    entityId: '1',
-    newData: {
-      ok: result.ok,
-      errorCode: 'errorCode' in result ? result.errorCode : null,
-      displayPhoneNumber: 'meta' in result ? result.meta?.displayPhoneNumber : null,
-      verifiedName: 'meta' in result ? result.meta?.verifiedName : null,
-    },
-    ipAddress: req.ip,
-  });
-
-  return res.json(result);
-});
-
-// Owner: Update WhatsApp automation toggles
-router.put('/config', requireAuth, requireRole('OWNER'), async (req: AuthedRequest, res) => {
-  const schema = z.object({
-    whatsappEnabled: z.boolean(),
-    whatsappBusinessNumber: z.union([z.literal(''), z.string().trim().min(8).max(25)]).optional(),
-    whatsappAutoReceipt: z.boolean(),
-    whatsappAutoBillReminder: z.boolean(),
-    whatsappAutoWelcome: z.boolean(),
-    whatsappAutoComplaintAck: z.boolean(),
-    whatsappDefaultLanguage: z.string().trim().min(2).max(10).default('en'),
-    whatsappAutoReplyText: z.string().trim().min(5).max(500),
-  });
-  const parsed = schema.safeParse(req.body);
-  if (!parsed.success) {
-    return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid WhatsApp settings' });
-  }
-
-  const prisma = getPrisma();
-  const updated = await prisma.businessSettings.update({
-    where: { id: 1 },
-    data: parsed.data,
-  });
-
-  await writeAuditLog({
-    userId: req.authUser!.id,
-    userRole: 'OWNER',
-    actionType: 'WHATSAPP_CONFIG_UPDATED',
-    entityType: 'BusinessSettings',
-    entityId: '1',
-    newData: parsed.data,
-    ipAddress: req.ip,
-  });
-
-  return res.json({ settings: updated });
-});
-
-// Authenticated Owner or Worker: Send approved WhatsApp template
-router.post('/send', requireAuth, async (req: AuthedRequest, res) => {
-  const schema = z.object({
-    phone: z.string().trim().min(1, 'Phone number is required'),
-    templateName: z.string().trim().min(1, 'Template name is required'),
-    language: z.string().trim().optional().default('en'),
-    parameters: z.array(z.string()).optional().default([]),
-    customerId: z.number().int().positive().optional().nullable(),
-    dedupeKey: z.string().trim().optional().nullable(),
-  });
-
-  const parsed = schema.safeParse(req.body);
-  if (!parsed.success) {
-    return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid send payload' });
-  }
-
-  const { phone, templateName, language, parameters, customerId, dedupeKey } = parsed.data;
-  if (!ALLOWED_WHATSAPP_TEMPLATES.includes(templateName as (typeof ALLOWED_WHATSAPP_TEMPLATES)[number])) {
-    return res.status(400).json({ error: 'Template is not allowed' });
-  }
-
-  // Workers may only send receipts or individual reminders, not bulk/service alerts
-  if (req.authUser!.role === 'WORKER' && !['payment_receipt', 'payment_reminder', 'monthly_bill'].includes(templateName)) {
-    return res.status(403).json({ error: 'Workers can only send payment receipts or bill reminders' });
-  }
-
-  try {
-    const result =
-      templateName === 'monthly_bill' && customerId
-        ? await sendMonthlyPdfBillToCustomer({
-            customerId,
-            accountingMonth: getISTParts().yearMonth,
-            language,
-            dedupeKey: dedupeKey ?? null,
-            sentById: req.authUser!.id,
-          })
-        : await sendWhatsAppTemplate({
-            to: phone,
-            templateName,
-            language,
-            parameters,
-            customerId: customerId ?? null,
-            dedupeKey: dedupeKey ?? null,
-            sentById: req.authUser!.id,
-          });
-
-    return res.json({
-      success: !result.skipped,
-      skipped: result.skipped,
-      reason: result.reason,
-      messageId: result.messageId || null,
-      status: result.skipped ? 'skipped' : 'accepted_by_meta',
-      record: result.record,
-    });
-  } catch (err) {
-    const status = err instanceof WhatsAppConfigError ? 400 : 500;
-    return res.status(status).json({
-      error: err instanceof Error ? err.message : 'Unable to send WhatsApp message',
-    });
-  }
-});
-
-// Owner: Send monthly PDF bills or payment reminders (bulk or single customerId test)
-router.post('/bill-reminders', requireAuth, requireRole('OWNER'), async (req: AuthedRequest, res) => {
-  const schema = z.object({
-    accountingMonth: z.string().regex(/^\d{4}-\d{2}$/).optional(),
-    templateName: z.enum(['monthly_bill', 'payment_reminder']).default('monthly_bill'),
-    customerId: z.number().int().positive().optional(),
-  });
-  const parsed = schema.safeParse(req.body);
-  if (!parsed.success) {
-    return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid input' });
-  }
-
-  const month = parsed.data.accountingMonth || getISTParts().yearMonth;
-  const summary = await sendBillReminders({
-    accountingMonth: month,
-    templateName: parsed.data.templateName,
-    customerId: parsed.data.customerId,
-    sentById: req.authUser!.id,
-    onlyPositiveBalance: parsed.data.customerId ? false : parsed.data.templateName === 'payment_reminder',
-  });
-
-  return res.json({ accountingMonth: month, ...summary });
-});
-
-// Owner / Worker: Rolling 30-day cycle lists (Due today & Due in 3 days) with WhatsApp Click-to-Chat URLs
+// Owner / Worker: Rolling 30-day cycle lists (Due today & Due in 3 days) with WhatsApp Click-to-Chat links
 router.get('/rolling-due-reminders', requireAuth, async (_req, res) => {
   const data = await getRollingCycleDueReminders(new Date());
   return res.json(data);
 });
 
-// Owner: Evaluate scheduled monthly tasks immediately
-router.post('/scheduler/run', requireAuth, requireRole('OWNER'), async (_req, res) => {
-  const result = await runScheduledWhatsAppTasks(new Date());
-  return res.json({ result, scheduler: getWhatsAppSchedulerStatus() });
-});
-
-// Owner: Send internet renewal reminders
-router.post('/renewal-reminders', requireAuth, requireRole('OWNER'), async (req: AuthedRequest, res) => {
-  const daysAhead = Math.min(30, Math.max(1, Number(req.body?.daysAhead || 7)));
-  const summary = await sendRenewalReminders({ daysAhead, sentById: req.authUser!.id });
-  return res.json(summary);
-});
-
-// Owner: Send service outage alert to matching area + service subscribers
-router.post('/outage-alert', requireAuth, requireRole('OWNER'), async (req: AuthedRequest, res) => {
-  const schema = z.object({
-    service: z.enum(['CABLE', 'INTERNET', 'BOTH']),
-    area: z.string().trim().min(1),
-    expectedUpdate: z.string().trim().min(3, 'Expected update or resolution time is required'),
-  });
-  const parsed = schema.safeParse(req.body);
-  if (!parsed.success) {
-    return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid outage alert payload' });
-  }
-
-  const summary = await sendOutageAlert({
-    service: parsed.data.service,
-    area: parsed.data.area,
-    expectedUpdate: parsed.data.expectedUpdate,
-    sentById: req.authUser!.id,
-  });
-
-  return res.json(summary);
-});
-
-// Owner: Message delivery & inbox logs
-router.get('/messages', requireAuth, requireRole('OWNER'), async (req, res) => {
+// Owner / Worker: Active customer directory for WhatsApp Click-to-Chat templates & outage messages
+router.get('/click-to-chat-customers', requireAuth, async (req, res) => {
   const prisma = getPrisma();
-  const status = String(req.query.status || 'ALL');
-  const direction = String(req.query.direction || 'ALL');
+  const area = String(req.query.area || 'ALL');
+  const service = String(req.query.service || 'ALL');
   const search = String(req.query.search || '').trim();
+  const dueOnly = String(req.query.dueOnly || 'false') === 'true';
+  const currMonth = getISTParts().yearMonth;
 
-  const where: Record<string, unknown> = {};
-  if (status !== 'ALL') where.status = status;
-  if (direction !== 'ALL') where.direction = direction;
+  const where: Record<string, unknown> = { isDeleted: false, status: 'ACTIVE' };
+  if (area !== 'ALL') where.area = area;
+  if (service === 'CABLE') where.cableEnabled = true;
+  else if (service === 'INTERNET') where.internetEnabled = true;
+  else if (service === 'BOTH') {
+    where.cableEnabled = true;
+    where.internetEnabled = true;
+  }
   if (search) {
     where.OR = [
-      { phone: { contains: search } },
-      { bodyPreview: { contains: search } },
-      { templateName: { contains: search } },
+      { name: { contains: search } },
+      { customerCode: { contains: search } },
+      { mobile: { contains: search } },
+      { area: { contains: search } },
     ];
   }
 
-  const [messages, counts] = await Promise.all([
-    prisma.whatsAppMessage.findMany({
+  const [settings, customers] = await Promise.all([
+    prisma.businessSettings.findUnique({ where: { id: 1 } }),
+    prisma.customer.findMany({
       where,
-      include: { customer: { select: { id: true, customerCode: true, name: true, area: true } } },
-      orderBy: { createdAt: 'desc' },
-      take: 150,
-    }),
-    prisma.whatsAppMessage.groupBy({
-      by: ['status'],
-      _count: { id: true },
+      orderBy: [{ area: 'asc' }, { name: 'asc' }],
+      include: {
+        invoices: {
+          where: { accountingMonth: currMonth },
+          take: 1,
+        },
+        payments: {
+          where: { status: { in: ['CONFIRMED', 'FLAGGED'] } },
+          orderBy: { paymentDate: 'desc' },
+          take: 1,
+          select: {
+            receiptNumber: true,
+            amountPaise: true,
+            method: true,
+            paymentDate: true,
+          },
+        },
+      },
+      take: 300,
     }),
   ]);
 
-  return res.json({ messages, counts });
+  const rows = customers
+    .map((c) => {
+      const inv = c.invoices[0];
+      const lastPay = c.payments[0];
+      const monthlyBillPaise =
+        (c.cableEnabled ? c.cableChargePaise : 0) + (c.internetEnabled ? c.internetChargePaise : 0);
+      const remainingDuePaise = inv ? inv.remainingDuePaise : c.openingBalancePaise + monthlyBillPaise;
+      const serviceLabel =
+        c.cableEnabled && c.internetEnabled
+          ? 'Cable TV & Internet'
+          : c.internetEnabled
+          ? 'Internet Broadband'
+          : 'Cable TV';
+      const dueDateText = c.nextPaymentDueDate
+        ? formatDateDDMMYYYY(c.nextPaymentDueDate)
+        : inv?.dueDate
+        ? formatDateDDMMYYYY(inv.dueDate)
+        : null;
+
+      return {
+        id: c.id,
+        customerCode: c.customerCode,
+        name: c.name,
+        mobile: c.mobile,
+        formattedPhone: formatIndianWhatsAppNumber(c.mobile),
+        area: c.area,
+        cableEnabled: c.cableEnabled,
+        internetEnabled: c.internetEnabled,
+        serviceLabel,
+        monthlyBillPaise,
+        remainingDuePaise,
+        dueDateText,
+        lastPaymentAmountPaise: lastPay?.amountPaise ?? null,
+        lastPaymentMethod: lastPay?.method ?? null,
+        lastPaymentDateText: lastPay ? formatDateDDMMYYYY(lastPay.paymentDate) : null,
+        receiptNumber: lastPay?.receiptNumber ?? null,
+      };
+    })
+    .filter((row) => (!dueOnly ? true : row.remainingDuePaise > 0));
+
+  return res.json({
+    businessName: settings?.businessName || 'CableNet Manager',
+    customers: rows,
+  });
 });
 
-// Customer support tickets (Owner & Worker can view/create; Owner replies via WhatsApp)
+// Customer support tickets (Owner & Worker can view, create, update, and reply manually via Click-to-Chat)
 router.get('/tickets', requireAuth, async (req, res) => {
   const prisma = getPrisma();
   const status = String(req.query.status || 'ALL');
@@ -375,47 +164,6 @@ router.post('/tickets', requireAuth, async (req: AuthedRequest, res) => {
   });
 
   return res.status(201).json({ ticket });
-});
-
-router.post('/tickets/:id/reply', requireAuth, requireRole('OWNER'), async (req: AuthedRequest, res) => {
-  const id = Number(req.params.id);
-  const schema = z.object({
-    message: z.string().trim().min(2, 'Reply message is required'),
-    markStatus: z.enum(['OPEN', 'IN_PROGRESS', 'RESOLVED', 'CLOSED']).optional(),
-  });
-  const parsed = schema.safeParse(req.body);
-  if (!parsed.success) {
-    return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid reply' });
-  }
-
-  const prisma = getPrisma();
-  const ticket = await prisma.supportTicket.findUnique({ where: { id } });
-  if (!ticket) return res.status(404).json({ error: 'Support ticket not found' });
-
-  try {
-    const sent = await sendWhatsAppText({
-      to: ticket.phone,
-      message: `${parsed.data.message} (${ticket.ticketNumber})`,
-      customerId: ticket.customerId,
-      sentById: req.authUser!.id,
-    });
-
-    const nextStatus = parsed.data.markStatus || ticket.status;
-    const updated = await prisma.supportTicket.update({
-      where: { id },
-      data: {
-        status: nextStatus,
-        resolutionNote: parsed.data.message,
-        resolvedById: nextStatus === 'RESOLVED' || nextStatus === 'CLOSED' ? req.authUser!.id : ticket.resolvedById,
-        resolvedAt: nextStatus === 'RESOLVED' || nextStatus === 'CLOSED' ? new Date() : ticket.resolvedAt,
-      },
-    });
-
-    return res.json({ ticket: updated, messageId: sent.messageId });
-  } catch (err) {
-    const status = err instanceof WhatsAppConfigError ? 400 : 500;
-    return res.status(status).json({ error: err instanceof Error ? err.message : 'Unable to send WhatsApp reply' });
-  }
 });
 
 router.patch('/tickets/:id', requireAuth, async (req: AuthedRequest, res) => {

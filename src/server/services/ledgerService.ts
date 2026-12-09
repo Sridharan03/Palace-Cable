@@ -6,6 +6,20 @@ import { addISTCalendarDays, formatMonthLabel, getISTParts, shiftYearMonth } fro
 
 type Tx = Prisma.TransactionClient;
 
+async function scheduleGoogleSheetsSync(payload: {
+  eventType: 'CUSTOMER_UPSERT' | 'PAYMENT_UPSERT' | 'REVERSAL_UPSERT' | 'ADJUSTMENT' | 'MONTHLY_SUMMARY' | 'FULL_SYNC';
+  entityType: 'Customer' | 'Payment' | 'PaymentReversal' | 'MonthlyClosing' | 'System';
+  entityId: string | number;
+  reason: string;
+}) {
+  try {
+    const { enqueueGoogleSheetsSync } = await import('./googleSheetsService.ts');
+    await enqueueGoogleSheetsSync(payload);
+  } catch (err) {
+    console.error('[GoogleSheets] Sync trigger error:', err instanceof Error ? err.message : err);
+  }
+}
+
 export function computeInvoiceStatus(
   remainingDuePaise: number,
   paidAmountPaise: number,
@@ -469,6 +483,15 @@ export async function recordPaymentTx(input: RecordPaymentInput) {
     return { duplicate: false, payment: fullPayment };
   });
 
+  if (!result.duplicate && result.payment) {
+    await scheduleGoogleSheetsSync({
+      eventType: 'PAYMENT_UPSERT',
+      entityType: 'Payment',
+      entityId: result.payment.id,
+      reason: `Payment ${result.payment.receiptNumber} (${result.payment.status})`,
+    });
+  }
+
   return result;
 }
 
@@ -478,7 +501,7 @@ export async function approvePendingPaymentTx(params: {
   ipAddress?: string | null;
 }) {
   const prisma = getPrisma();
-  return prisma.$transaction(async (tx) => {
+  const result = await prisma.$transaction(async (tx) => {
     const payment = await tx.payment.findUnique({
       where: { id: params.paymentId },
       include: { customer: true },
@@ -561,6 +584,16 @@ export async function approvePendingPaymentTx(params: {
     });
     return { payment: updated };
   });
+
+  if (result.payment) {
+    await scheduleGoogleSheetsSync({
+      eventType: 'PAYMENT_UPSERT',
+      entityType: 'Payment',
+      entityId: result.payment.id,
+      reason: `Pending payment ${result.payment.receiptNumber} approved`,
+    });
+  }
+  return result;
 }
 
 export async function cancelOrRejectPendingPaymentTx(params: {
@@ -579,7 +612,7 @@ export async function cancelOrRejectPendingPaymentTx(params: {
   }
 
   const prisma = getPrisma();
-  return prisma.$transaction(async (tx) => {
+  const result = await prisma.$transaction(async (tx) => {
     const payment = await tx.payment.findUnique({
       where: { id: params.paymentId },
       include: { customer: true },
@@ -654,6 +687,15 @@ export async function cancelOrRejectPendingPaymentTx(params: {
 
     return { payment: updated };
   });
+
+  await scheduleGoogleSheetsSync({
+    eventType: 'REVERSAL_UPSERT',
+    entityType: 'Payment',
+    entityId: result.payment.id,
+    reason: `Payment ${result.payment.receiptNumber} ${result.payment.status.toLowerCase()}`,
+  });
+
+  return result;
 }
 
 export async function requestPaymentReversalTx(params: {
@@ -778,7 +820,7 @@ export async function executeOrApproveReversalTx(params: {
   ipAddress?: string | null;
 }) {
   const prisma = getPrisma();
-  return prisma.$transaction(async (tx) => {
+  const result = await prisma.$transaction(async (tx) => {
     let targetReversal = params.reversalId
       ? await tx.paymentReversal.findUnique({ where: { id: params.reversalId } })
       : null;
@@ -991,6 +1033,15 @@ export async function executeOrApproveReversalTx(params: {
 
     return { payment: updatedPayment, reversal: savedReversal };
   });
+
+  await scheduleGoogleSheetsSync({
+    eventType: 'REVERSAL_UPSERT',
+    entityType: 'Payment',
+    entityId: result.payment.id,
+    reason: `Payment ${result.payment.receiptNumber} reversed (${result.reversal.reversalTransactionId})`,
+  });
+
+  return result;
 }
 
 export async function rejectPaymentReversalTx(params: {
@@ -1076,7 +1127,7 @@ export async function applyAccountAdjustmentTx(params: {
   ipAddress?: string | null;
 }) {
   const prisma = getPrisma();
-  return prisma.$transaction(async (tx) => {
+  const result = await prisma.$transaction(async (tx) => {
     const [closing, billingPeriod] = await Promise.all([
       tx.monthlyClosing.findUnique({ where: { accountingMonth: params.accountingMonth } }),
       tx.billingPeriod.findUnique({ where: { billingPeriod: params.accountingMonth } }),
@@ -1156,6 +1207,15 @@ export async function applyAccountAdjustmentTx(params: {
 
     return { adjustment: adj, invoice: updatedInv };
   });
+
+  await scheduleGoogleSheetsSync({
+    eventType: 'ADJUSTMENT',
+    entityType: 'Customer',
+    entityId: `${params.customerId}:${params.accountingMonth}`,
+    reason: `Account adjustment (${params.adjustmentType}) recorded`,
+  });
+
+  return result;
 }
 
 export async function flagOrCorrectOrVoidPaymentTx(params: {
@@ -1170,7 +1230,7 @@ export async function flagOrCorrectOrVoidPaymentTx(params: {
   ipAddress?: string | null;
 }) {
   const prisma = getPrisma();
-  return prisma.$transaction(async (tx) => {
+  const result = await prisma.$transaction(async (tx) => {
     const payment = await tx.payment.findUnique({
       where: { id: params.paymentId },
       include: { allocations: { include: { invoice: true } }, credits: true, customer: true },
@@ -1369,6 +1429,32 @@ export async function flagOrCorrectOrVoidPaymentTx(params: {
 
     return { payment: newPayment, correctedOriginalId: payment.id };
   });
+
+  if (result && 'correctedOriginalId' in result) {
+    await scheduleGoogleSheetsSync({
+      eventType: 'REVERSAL_UPSERT',
+      entityType: 'Payment',
+      entityId: params.paymentId,
+      reason: `Payment corrected (${params.reason})`,
+    });
+    if (result.payment) {
+      await scheduleGoogleSheetsSync({
+        eventType: 'PAYMENT_UPSERT',
+        entityType: 'Payment',
+        entityId: result.payment.id,
+        reason: `Corrected replacement receipt ${result.payment.receiptNumber}`,
+      });
+    }
+  } else if (result?.payment) {
+    await scheduleGoogleSheetsSync({
+      eventType: params.action === 'VOID' ? 'REVERSAL_UPSERT' : 'PAYMENT_UPSERT',
+      entityType: 'Payment',
+      entityId: result.payment.id,
+      reason: `Payment ${params.action}`,
+    });
+  }
+
+  return result;
 }
 
 export async function getCustomerCurrentBalance(customerId: number, accountingMonth?: string) {

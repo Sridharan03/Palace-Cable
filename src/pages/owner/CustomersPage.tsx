@@ -1,10 +1,12 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { type LegacyColumnDef } from '@tanstack/react-table/legacy';
-import { Download, FileSpreadsheet, Plus, Search } from 'lucide-react';
+import { Download, FileSpreadsheet, MessageSquare, Plus, Search } from 'lucide-react';
 import { apiFetch, downloadFile } from '../../lib/api.ts';
-import { formatINR } from '../../shared/date.ts';
+import { formatDateDDMMYYYY, formatINR } from '../../shared/date.ts';
+import { formatIndianWhatsAppNumber, type WhatsAppCustomerContext } from '../../shared/whatsapp.ts';
 import { DataTable } from '../../components/ui/DataTable.tsx';
 import { StatusText } from '../../components/ui/StatusText.tsx';
+import { WhatsAppComposerModal } from '../../components/WhatsAppComposerModal.tsx';
 
 export interface CustomerListRow {
   id: number;
@@ -22,6 +24,13 @@ export interface CustomerListRow {
   monthlyBillPaise: number;
   remainingDuePaise: number;
   invoiceStatus: string;
+  nextPaymentDueDate?: string | null;
+  previousPayment?: {
+    paymentDate: string;
+    amountPaise: number;
+    method: string;
+    receiptNumber: string;
+  } | null;
 }
 
 export const CustomersPage: React.FC<{ onNavigate: (route: string) => void }> = ({ onNavigate }) => {
@@ -36,6 +45,7 @@ export const CustomersPage: React.FC<{ onNavigate: (route: string) => void }> = 
   const [totalPages, setTotalPages] = useState(1);
   const [loading, setLoading] = useState(true);
   const [exporting, setExporting] = useState(false);
+  const [waCustomer, setWaCustomer] = useState<WhatsAppCustomerContext | null>(null);
 
   useEffect(() => {
     apiFetch<{ areas: string[] }>('/api/customers/areas').then((r) => setAreas(r.areas)).catch(() => {});
@@ -133,17 +143,56 @@ export const CustomersPage: React.FC<{ onNavigate: (route: string) => void }> = 
       {
         id: 'actions',
         header: '',
-        cell: ({ row }) => (
-          <div className="flex items-center justify-end gap-2" onClick={(e) => e.stopPropagation()}>
-            <button
-              type="button"
-              onClick={() => onNavigate(`/owner/customers/${row.original.id}/edit`)}
-              className="px-2.5 py-1 text-xs font-medium text-slate-700 border border-slate-300 rounded-md hover:bg-slate-50 cursor-pointer"
-            >
-              Edit
-            </button>
-          </div>
-        ),
+        cell: ({ row }) => {
+          const c = row.original;
+          const hasValidPhone = Boolean(formatIndianWhatsAppNumber(c.mobile));
+          const serviceLabel =
+            c.cableEnabled && c.internetEnabled
+              ? 'Cable TV & Internet'
+              : c.internetEnabled
+              ? 'Internet Broadband'
+              : 'Cable TV';
+          return (
+            <div className="flex items-center justify-end gap-2" onClick={(e) => e.stopPropagation()}>
+              <button
+                type="button"
+                title={hasValidPhone ? 'Open WhatsApp Click-to-Chat' : 'Customer has no valid 10-digit mobile'}
+                onClick={() =>
+                  setWaCustomer({
+                    id: c.id,
+                    customerCode: c.customerCode,
+                    name: c.name,
+                    mobile: c.mobile,
+                    area: c.area,
+                    remainingDuePaise: c.remainingDuePaise,
+                    monthlyBillPaise: c.monthlyBillPaise,
+                    dueDateText: c.nextPaymentDueDate ? formatDateDDMMYYYY(c.nextPaymentDueDate) : null,
+                    lastPaymentAmountPaise: c.previousPayment?.amountPaise ?? null,
+                    lastPaymentMethod: c.previousPayment?.method ?? null,
+                    lastPaymentDateText: c.previousPayment ? formatDateDDMMYYYY(c.previousPayment.paymentDate) : null,
+                    receiptNumber: c.previousPayment?.receiptNumber ?? null,
+                    serviceLabel,
+                  })
+                }
+                className={`inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-md border cursor-pointer ${
+                  hasValidPhone
+                    ? 'text-emerald-800 bg-emerald-50 border-emerald-300 hover:bg-emerald-100'
+                    : 'text-slate-500 bg-slate-50 border-slate-200 hover:bg-slate-100'
+                }`}
+              >
+                <MessageSquare className="w-3.5 h-3.5" />
+                WhatsApp
+              </button>
+              <button
+                type="button"
+                onClick={() => onNavigate(`/owner/customers/${c.id}/edit`)}
+                className="px-2.5 py-1 text-xs font-medium text-slate-700 border border-slate-300 rounded-md hover:bg-slate-50 cursor-pointer"
+              >
+                Edit
+              </button>
+            </div>
+          );
+        },
       },
     ],
     [onNavigate]
@@ -276,6 +325,12 @@ export const CustomersPage: React.FC<{ onNavigate: (route: string) => void }> = 
           </div>
         </div>
       )}
+
+      <WhatsAppComposerModal
+        open={Boolean(waCustomer)}
+        customer={waCustomer}
+        onClose={() => setWaCustomer(null)}
+      />
     </div>
   );
 };

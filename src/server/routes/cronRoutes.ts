@@ -5,7 +5,6 @@ import { requireAuth, requireRole, type AuthedRequest } from '../auth.ts';
 import { getISTParts, shiftYearMonth } from '../../shared/date.ts';
 import { autoCloseMonth, getMonthlyCycleOverview } from '../services/monthlyClosingService.ts';
 import { catchUpMonthlyCycle, startNewBillingPeriod } from '../services/monthlyResetService.ts';
-import { runScheduledWhatsAppTasks } from '../services/whatsappService.ts';
 
 const router = Router();
 
@@ -59,7 +58,6 @@ router.post('/monthly-close', requireOwnerOrCronSecret, async (req: AuthedReques
 router.post('/monthly-start', requireOwnerOrCronSecret, async (req: AuthedRequest, res) => {
   const schema = z.object({
     billingPeriod: z.string().regex(/^\d{4}-\d{2}$/).optional(),
-    triggerWhatsApp: z.boolean().optional().default(false),
   });
   const parsed = schema.safeParse(req.body || {});
   if (!parsed.success) {
@@ -75,12 +73,7 @@ router.post('/monthly-start', requireOwnerOrCronSecret, async (req: AuthedReques
       closePreviousIfOpen: true,
     });
 
-    let whatsappResult: unknown = null;
-    if (parsed.data.triggerWhatsApp) {
-      whatsappResult = await runScheduledWhatsAppTasks();
-    }
-
-    return res.json({ result, whatsappResult });
+    return res.json({ result });
   } catch (err) {
     return res.status(400).json({ error: err instanceof Error ? err.message : 'Monthly start failed' });
   }

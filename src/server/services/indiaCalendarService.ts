@@ -407,7 +407,7 @@ export async function getMonthlyIndianCalendar(
       date: `${yearMonth}-${String(billingDay).padStart(2, '0')}`,
       title: 'Monthly Billing Starts',
       category: 'BILLING_START',
-      detail: 'New billing period opens, prior unpaid dues carry forward, monthly counters start at ₹0, and WhatsApp PDF bills send to opted-in subscribers.',
+      detail: 'New billing period opens, prior unpaid dues carry forward, monthly counters start at ₹0, and PDF bills / WhatsApp Click-to-Chat reminders are ready.',
     },
     {
       date: `${yearMonth}-${String(dueDay).padStart(2, '0')}`,
@@ -422,7 +422,7 @@ export async function getMonthlyIndianCalendar(
       date: `${yearMonth}-${String(d).padStart(2, '0')}`,
       title: d === reminderStartDay ? 'Final 5-Day Reminders Start' : 'Final Payment Reminder Window',
       category: 'REMINDER_WINDOW',
-      detail: 'Automated WhatsApp due reminders sent to unpaid opted-in active customers.',
+      detail: 'Send payment reminders manually using WhatsApp Click-to-Chat to unpaid active customers.',
     });
   }
 
