@@ -1,6 +1,5 @@
 import React, { useEffect, useState } from 'react';
 import {
-  AlertTriangle,
   CheckCircle2,
   CloudUpload,
   Database,
@@ -620,7 +619,7 @@ export const BackupRestorePage: React.FC = () => {
     setMsg('');
     try {
       await apiFetch('/api/admin/backups', { method: 'POST', body: JSON.stringify({}) });
-      setMsg('Safe SQLite online backup created.');
+      setMsg('Safe PostgreSQL JSON snapshot backup created.');
       await load();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Backup failed');
@@ -676,7 +675,7 @@ export const BackupRestorePage: React.FC = () => {
               <span>Google Sheets Automatic Backup &amp; Sync</span>
             </h1>
             <p className="text-xs text-slate-500 mt-0.5">
-              Server-side sync after committed SQLite transactions with persistent retry queue and safe recovery
+              Server-side sync after committed PostgreSQL transactions with persistent retry queue and safe recovery
             </p>
           </div>
 
@@ -726,14 +725,14 @@ export const BackupRestorePage: React.FC = () => {
           </div>
         </div>
 
-        {/* Render Free / SQLite Ephemeral Warning */}
-        <div className="rounded-xl bg-amber-50 border border-amber-200 p-4 flex items-start gap-3">
-          <AlertTriangle className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" />
-          <div className="text-xs text-amber-900 space-y-1">
-            <p className="font-semibold">Hosting Durability Notice (Render Free &amp; SQLite)</p>
+        {/* PostgreSQL Primary + Google Sheets Backup Notice */}
+        <div className="rounded-xl bg-blue-50 border border-blue-200 p-4 flex items-start gap-3">
+          <Database className="w-5 h-5 text-blue-700 shrink-0 mt-0.5" />
+          <div className="text-xs text-blue-900 space-y-1">
+            <p className="font-semibold">Database Architecture (PostgreSQL on Neon + Google Sheets Backup)</p>
             <p className="leading-relaxed">
               {sheetsStatus?.renderWarning ||
-                'Render Free uses an ephemeral filesystem: SQLite files on local disk can be lost on server restarts or redeploys. Google Sheets keeps an external ledger backup, while a persistent database or Render Persistent Disk is recommended for primary durability.'}
+                'PostgreSQL (Neon) is the persistent primary database for all transactions, while Google Sheets maintains an automatic secondary ledger backup.'}
             </p>
           </div>
         </div>
@@ -839,7 +838,7 @@ export const BackupRestorePage: React.FC = () => {
                 <span>Owner-Controlled Safe Recovery from Google Sheets</span>
               </h2>
               <p className="text-xs text-slate-500 mt-0.5">
-                Inspects Google Sheets backup first, creates a pre-restore SQLite snapshot, and restores only missing records without overwriting existing database rows.
+                Inspects Google Sheets backup first, creates a pre-restore database snapshot, and restores only missing records without overwriting existing database rows.
               </p>
             </div>
             <button
@@ -1010,23 +1009,23 @@ export const BackupRestorePage: React.FC = () => {
         )}
       </section>
 
-      {/* Section 2: Local SQLite (.db) Snapshots */}
+      {/* Section 2: PostgreSQL JSON Snapshot Backups */}
       <section className="space-y-4 pt-4 border-t border-slate-200">
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div>
-            <h2 className="text-lg font-bold text-slate-900">SQLite Backup &amp; Restore (.db)</h2>
+            <h2 className="text-lg font-bold text-slate-900">PostgreSQL Snapshot Backup &amp; Restore (.json)</h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              Uses SQLite online backup API with SHA-256 verification and pre-restore safety snapshots
+              Exports all PostgreSQL tables with SHA-256 verification and automatic pre-restore safety snapshots
             </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
             <label className="inline-flex items-center gap-2 px-3 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer">
               <Upload className="w-4 h-4" />
-              <span>Upload &amp; Restore .db</span>
+              <span>Upload &amp; Restore .json</span>
               <input
                 type="file"
-                accept=".db,.sqlite"
+                accept=".json"
                 className="hidden"
                 onChange={(e) => {
                   const f = e.target.files?.[0];
@@ -1068,7 +1067,7 @@ export const BackupRestorePage: React.FC = () => {
                 <tr>
                   <td colSpan={6} className="px-4 py-10 text-center text-slate-500">
                     <Database className="w-7 h-7 text-slate-300 mx-auto mb-2" />
-                    No backups created yet. Click "Create Backup Now" to snapshot your SQLite database.
+                    No backups created yet. Click "Create Backup Now" to snapshot your PostgreSQL database.
                   </td>
                 </tr>
               ) : (

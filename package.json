@@ -8,14 +8,17 @@
   },
   "scripts": {
     "dev": "tsx server.ts",
-    "build": "prisma generate && vite build",
-    "postinstall": "prisma generate",
+    "build": "prisma generate && prisma generate --schema=prisma/schema.sqlite.prisma && vite build",
+    "postinstall": "prisma generate && prisma generate --schema=prisma/schema.sqlite.prisma",
     "start": "node server.ts",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
     "db:migrate": "prisma migrate dev",
-    "db:seed": "tsx prisma/seed.ts"
+    "db:migrate:deploy": "prisma migrate deploy",
+    "db:seed": "tsx prisma/seed.ts",
+    "db:migrate:sqlite-to-pg": "tsx scripts/migrate-sqlite-to-postgres.ts",
+    "db:verify:migration": "tsx scripts/migrate-sqlite-to-postgres.ts --verify-only"
   },
   "prisma": {
     "seed": "tsx prisma/seed.ts"

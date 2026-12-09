@@ -145,7 +145,7 @@ export const WhatsAppPage: React.FC = () => {
         apiFetch<{ businessName: string; customers: ClickToChatCustomerRow[] }>(
           `/api/whatsapp/click-to-chat-customers?${qs.toString()}`
         ),
-        apiFetch<RollingDueRemindersResponse>('/api/whatsapp/rolling-due-reminders'),
+        apiFetch<RollingDueRemindersResponse>(`/api/whatsapp/rolling-due-reminders?service=${encodeURIComponent(serviceFilter)}`),
         apiFetch<{ tickets: SupportTicketRow[] }>(`/api/whatsapp/tickets?status=${ticketFilter}`),
       ]);
 
@@ -523,7 +523,25 @@ export const WhatsAppPage: React.FC = () => {
                   manually inside WhatsApp.
                 </p>
               </div>
-              <div className="text-right text-[11px] text-slate-500">
+              <div className="text-right text-[11px] text-slate-500 space-y-1.5">
+                <div className="inline-flex items-center gap-1 bg-slate-100 p-1 rounded-lg border border-slate-200">
+                  {[
+                    { id: 'ALL', label: 'All' },
+                    { id: 'CABLE', label: 'Cable TV' },
+                    { id: 'INTERNET', label: 'Internet' },
+                  ].map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => setServiceFilter(opt.id)}
+                      className={`px-2 py-1 text-[11px] font-semibold rounded cursor-pointer ${
+                        serviceFilter === opt.id ? 'bg-slate-900 text-white' : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
                 <div>
                   Rolling cycle customers:{' '}
                   <span className="font-mono font-semibold text-slate-800">
@@ -581,7 +599,7 @@ export const WhatsAppPage: React.FC = () => {
                               <span className="font-mono text-[11px] text-slate-500">{item.customerCode}</span>
                             </div>
                             <p className="text-[11px] text-slate-500 font-mono">
-                              {item.mobile} · {item.area}
+                              {item.mobile} · {item.area} · {item.serviceLabel}
                             </p>
                             <p className="text-[11px] text-slate-600">
                               Due: <span className="font-mono font-semibold">{item.nextPaymentDueFormatted}</span>

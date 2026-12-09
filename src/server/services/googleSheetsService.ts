@@ -4,7 +4,7 @@ import { getPrisma } from '../db.ts';
 import { createNotification, writeAuditLog } from '../audit.ts';
 import { addISTCalendarDays, formatDateDDMMYYYY, formatDateTimeIST, getISTParts } from '../../shared/date.ts';
 import { computeInvoiceStatus, ensureMonthlyInvoiceForCustomer } from './ledgerService.ts';
-import { createSQLiteBackup } from './backupService.ts';
+import { createDatabaseBackup } from './backupService.ts';
 
 export const GOOGLE_SHEET_TABS = [
   'Customer Master',
@@ -841,7 +841,7 @@ export interface EnqueueSyncInput {
 }
 
 /**
- * Persists a sync job into SQLite so failed Google API calls automatically retry with backoff.
+ * Persists a sync job into PostgreSQL so failed Google API calls automatically retry with backoff.
  * Never throws so primary database operations (especially payments) are never blocked.
  */
 export async function enqueueGoogleSheetsSync(input: EnqueueSyncInput): Promise<void> {
@@ -1253,7 +1253,7 @@ export async function getGoogleSheetsStatusSummary() {
       recentJobs,
     },
     renderWarning:
-      'Render Free uses an ephemeral filesystem: SQLite files on local disk can be lost on server restarts or redeploys. Google Sheets keeps an external ledger backup, while a persistent database or Render Persistent Disk is recommended for primary durability.',
+      'PostgreSQL (Neon) serves as the primary persistent database across Render restarts and redeploys. Google Sheets remains a separate automatic ledger backup.',
   };
 }
 
@@ -1273,10 +1273,10 @@ export async function reconcileGoogleSheetsOnStartup(): Promise<void> {
   try {
     // First process any queued jobs persisted before restart
     await processPendingSyncQueue(30);
-    // Run startup reconciliation across all tabs without modifying SQLite
+    // Run startup reconciliation across all tabs without modifying PostgreSQL
     await runFullGoogleSheetsSync({
       triggeredByName: 'STARTUP_RECONCILE',
-      reason: 'Startup reconciliation from primary SQLite database to Google Sheets',
+      reason: 'Startup reconciliation from primary PostgreSQL database to Google Sheets',
       isReconciliation: true,
     });
   } catch (err) {
@@ -1524,11 +1524,11 @@ export async function applyGoogleSheetsRecovery(params: {
     throw new Error('Google Sheets backup contains no valid customer or payment rows to restore.');
   }
 
-  // Always take a pre-recovery SQLite snapshot first if DB file exists
+  // Always take a pre-recovery database snapshot first
   try {
-    await createSQLiteBackup(params.actorId, 'Pre-recovery safety backup before Google Sheets recovery');
+    await createDatabaseBackup(params.actorId, 'Pre-recovery safety backup before Google Sheets recovery');
   } catch (err) {
-    console.warn('[GoogleSheets Recovery] Pre-recovery SQLite snapshot skipped:', sanitizeErrorMessage(err));
+    console.warn('[GoogleSheets Recovery] Pre-recovery snapshot skipped:', sanitizeErrorMessage(err));
   }
 
   const prisma = getPrisma();
@@ -1666,7 +1666,7 @@ export async function applyGoogleSheetsRecovery(params: {
       },
       tx as unknown as ReturnType<typeof getPrisma>
     );
-  });
+  }, { maxWait: 10000, timeout: 60000 });
 
   return {
     restoredCustomers,

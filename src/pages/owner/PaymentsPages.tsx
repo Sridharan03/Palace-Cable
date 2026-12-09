@@ -4,16 +4,21 @@ import {
   CheckCircle2,
   Flag,
   History,
+  Layers,
   Printer,
   RotateCcw,
   Search,
   ShieldAlert,
+  Tv,
+  Wifi,
   X,
   XCircle,
 } from 'lucide-react';
 import { apiFetch } from '../../lib/api.ts';
 import { formatDateTimeIST, formatINR, getISTParts } from '../../shared/date.ts';
 import { StatusText } from '../../components/ui/StatusText.tsx';
+
+type ServiceFilter = 'ALL' | 'CABLE' | 'INTERNET';
 
 interface ReversalRecord {
   id: number;
@@ -58,7 +63,18 @@ interface PaymentRow {
   reversalReason?: string | null;
   reversedAt?: string | null;
   reversalTransactionId?: string | null;
-  customer: { id: number; customerCode: string; name: string; mobile: string; area: string };
+  customer: {
+    id: number;
+    customerCode: string;
+    name: string;
+    mobile: string;
+    area: string;
+    cableEnabled?: boolean;
+    internetEnabled?: boolean;
+    setTopBoxNo?: string | null;
+    internetPlanName?: string | null;
+    internetUsername?: string | null;
+  };
   collectedBy: { id: number; fullName: string };
   cancelledBy?: { id: number; fullName: string } | null;
   approvedBy?: { id: number; fullName: string } | null;
@@ -97,6 +113,7 @@ export const PaymentsRegisterPage: React.FC<{
   const [search, setSearch] = useState('');
   const [method, setMethod] = useState('ALL');
   const [status, setStatus] = useState('ALL');
+  const [service, setService] = useState<ServiceFilter>('ALL');
   const [page, setPage] = useState(1);
 
   const [payments, setPayments] = useState<PaymentRow[]>([]);
@@ -106,6 +123,8 @@ export const PaymentsRegisterPage: React.FC<{
     cashTotalPaise: 0,
     upiTotalPaise: 0,
     totalCollectedPaise: 0,
+    cableCollectedPaise: 0,
+    internetCollectedPaise: 0,
     validCount: 0,
     pendingApprovalCount: 0,
     reversalRequestedCount: 0,
@@ -137,6 +156,7 @@ export const PaymentsRegisterPage: React.FC<{
       search,
       method,
       status,
+      service,
       page: String(page),
       pageSize: '30',
     });
@@ -160,7 +180,7 @@ export const PaymentsRegisterPage: React.FC<{
 
   useEffect(() => {
     load();
-  }, [mode, date, month, search, method, status, page]);
+  }, [mode, date, month, search, method, status, service, page]);
 
   const openActionModal = (p: PaymentRow, type: ModalMode, rev?: ReversalRecord | null) => {
     setActionTarget(p);
@@ -274,11 +294,51 @@ export const PaymentsRegisterPage: React.FC<{
         </div>
       </div>
 
+      {/* Service Section Switcher */}
+      <div className="bg-white border border-slate-200 rounded-xl p-2 flex flex-wrap items-center gap-1.5">
+        {[
+          { id: 'ALL' as const, label: 'All Services', Icon: Layers },
+          { id: 'CABLE' as const, label: 'Cable TV Only', Icon: Tv },
+          { id: 'INTERNET' as const, label: 'Internet Broadband Only', Icon: Wifi },
+        ].map((tab) => {
+          const Icon = tab.Icon;
+          const active = service === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => {
+                setService(tab.id);
+                setPage(1);
+              }}
+              className={`inline-flex items-center gap-2 px-3.5 py-2 text-xs font-semibold rounded-lg cursor-pointer transition-colors ${
+                active
+                  ? tab.id === 'INTERNET'
+                    ? 'bg-blue-700 text-white'
+                    : 'bg-slate-900 text-white'
+                  : 'text-slate-600 hover:bg-slate-100'
+              }`}
+            >
+              <Icon className="w-3.5 h-3.5" />
+              {tab.label}
+            </button>
+          );
+        })}
+      </div>
+
       {/* Summary Strip */}
-      <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-4">
         <div className="bg-white border border-slate-200 rounded-xl p-4">
           <p className="text-xs text-slate-500">Confirmed Collected</p>
           <p className="mt-1 text-lg font-bold font-mono text-slate-900 tabular-nums">{formatINR(summary.totalCollectedPaise)}</p>
+        </div>
+        <div className="bg-white border border-slate-200 rounded-xl p-4">
+          <p className="text-xs text-slate-500">Cable TV Total</p>
+          <p className="mt-1 text-lg font-bold font-mono text-slate-900 tabular-nums">{formatINR(summary.cableCollectedPaise ?? 0)}</p>
+        </div>
+        <div className="bg-white border border-slate-200 rounded-xl p-4">
+          <p className="text-xs text-slate-500">Internet Total</p>
+          <p className="mt-1 text-lg font-bold font-mono text-blue-700 tabular-nums">{formatINR(summary.internetCollectedPaise ?? 0)}</p>
         </div>
         <div className="bg-white border border-slate-200 rounded-xl p-4">
           <p className="text-xs text-slate-500">Cash Total</p>
@@ -434,7 +494,16 @@ export const PaymentsRegisterPage: React.FC<{
                       </td>
                       <td className="px-4 py-2.5">
                         <div className="font-medium text-slate-900">{p.customer.name}</div>
-                        <div className="text-xs font-mono text-slate-500">{p.customer.customerCode} · {p.customer.area}</div>
+                        <div className="text-xs font-mono text-slate-500">
+                          {p.customer.customerCode} · {p.customer.area}
+                          {p.customer.cableEnabled && p.customer.internetEnabled
+                            ? ' · Cable + Internet'
+                            : p.customer.internetEnabled
+                            ? ' · Internet'
+                            : p.customer.cableEnabled
+                            ? ' · Cable TV'
+                            : ''}
+                        </div>
                       </td>
                       <td className="px-4 py-2.5 text-xs">
                         <span className="font-semibold text-slate-800">{p.method}</span>

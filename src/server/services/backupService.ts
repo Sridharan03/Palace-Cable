@@ -1,11 +1,41 @@
-import Database from 'better-sqlite3';
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
-import { getPrisma, resetPrismaClient, resolveDatabaseFilePath } from '../db.ts';
+import { getPrisma, isPostgresConfigured } from '../db.ts';
 import { createNotification, writeAuditLog } from '../audit.ts';
 
 const BACKUP_DIR = path.resolve(process.cwd(), 'data', 'backups');
+const SNAPSHOT_FORMAT = 'cablenet-pg-snapshot-v1';
+
+const SERIAL_TABLES = [
+  'Role',
+  'User',
+  'Customer',
+  'ServicePlan',
+  'CustomerSubscription',
+  'Invoice',
+  'InvoiceLine',
+  'CollectionSession',
+  'Payment',
+  'PaymentReversal',
+  'PaymentAllocation',
+  'CustomerCredit',
+  'AccountAdjustment',
+  'CorrectionRequest',
+  'MonthlyClosing',
+  'MonthlyClosingCustomerSnapshot',
+  'MonthlyClosingTransactionSnapshot',
+  'AuditLog',
+  'Notification',
+  'BackupRecord',
+  'WhatsAppMessage',
+  'WhatsAppConsentLog',
+  'SupportTicket',
+  'WhatsAppWebhookEvent',
+  'BillingPeriod',
+  'CalendarHolidayCache',
+  'GoogleSheetSyncJob',
+] as const;
 
 export function ensureBackupDir(): string {
   if (!fs.existsSync(BACKUP_DIR)) {
@@ -24,23 +54,132 @@ export function resolveConfinedBackupPath(filename: string): string {
   return resolved;
 }
 
-export async function createSQLiteBackup(actorId: number | null, notes?: string) {
-  const dir = ensureBackupDir();
-  const dbPath = resolveDatabaseFilePath();
-  if (!fs.existsSync(dbPath)) {
-    throw new Error('SQLite database file not found');
-  }
+async function exportAllTablesSnapshot() {
+  const prisma = getPrisma();
+  const [
+    roles,
+    users,
+    sessions,
+    passwordResetTokens,
+    businessSettings,
+    servicePlans,
+    customers,
+    customerSubscriptions,
+    invoices,
+    invoiceLines,
+    collectionSessions,
+    payments,
+    paymentReversals,
+    paymentAllocations,
+    customerCredits,
+    accountAdjustments,
+    correctionRequests,
+    monthlyClosings,
+    monthlyClosingCustomerSnapshots,
+    monthlyClosingTransactionSnapshots,
+    auditLogs,
+    notifications,
+    backupRecords,
+    whatsAppMessages,
+    whatsAppConsentLogs,
+    supportTickets,
+    whatsAppWebhookEvents,
+    billingPeriods,
+    calendarHolidayCache,
+    googleSheetSyncJobs,
+    googleSheetSyncState,
+  ] = await Promise.all([
+    prisma.role.findMany({ orderBy: { id: 'asc' } }),
+    prisma.user.findMany({ orderBy: { id: 'asc' } }),
+    prisma.session.findMany({ orderBy: { createdAt: 'asc' } }),
+    prisma.passwordResetToken.findMany({ orderBy: { createdAt: 'asc' } }),
+    prisma.businessSettings.findMany({ orderBy: { id: 'asc' } }),
+    prisma.servicePlan.findMany({ orderBy: { id: 'asc' } }),
+    prisma.customer.findMany({ orderBy: { id: 'asc' } }),
+    prisma.customerSubscription.findMany({ orderBy: { id: 'asc' } }),
+    prisma.invoice.findMany({ orderBy: { id: 'asc' } }),
+    prisma.invoiceLine.findMany({ orderBy: { id: 'asc' } }),
+    prisma.collectionSession.findMany({ orderBy: { id: 'asc' } }),
+    prisma.payment.findMany({ orderBy: { id: 'asc' } }),
+    prisma.paymentReversal.findMany({ orderBy: { id: 'asc' } }),
+    prisma.paymentAllocation.findMany({ orderBy: { id: 'asc' } }),
+    prisma.customerCredit.findMany({ orderBy: { id: 'asc' } }),
+    prisma.accountAdjustment.findMany({ orderBy: { id: 'asc' } }),
+    prisma.correctionRequest.findMany({ orderBy: { id: 'asc' } }),
+    prisma.monthlyClosing.findMany({ orderBy: { id: 'asc' } }),
+    prisma.monthlyClosingCustomerSnapshot.findMany({ orderBy: { id: 'asc' } }),
+    prisma.monthlyClosingTransactionSnapshot.findMany({ orderBy: { id: 'asc' } }),
+    prisma.auditLog.findMany({ orderBy: { id: 'asc' } }),
+    prisma.notification.findMany({ orderBy: { id: 'asc' } }),
+    prisma.backupRecord.findMany({ orderBy: { id: 'asc' } }),
+    prisma.whatsAppMessage.findMany({ orderBy: { id: 'asc' } }),
+    prisma.whatsAppConsentLog.findMany({ orderBy: { id: 'asc' } }),
+    prisma.supportTicket.findMany({ orderBy: { id: 'asc' } }),
+    prisma.whatsAppWebhookEvent.findMany({ orderBy: { id: 'asc' } }),
+    prisma.billingPeriod.findMany({ orderBy: { id: 'asc' } }),
+    prisma.calendarHolidayCache.findMany({ orderBy: { id: 'asc' } }),
+    prisma.googleSheetSyncJob.findMany({ orderBy: { id: 'asc' } }),
+    prisma.googleSheetSyncState.findMany({ orderBy: { id: 'asc' } }),
+  ]);
 
+  const tables = {
+    Role: roles,
+    User: users,
+    Session: sessions,
+    PasswordResetToken: passwordResetTokens,
+    BusinessSettings: businessSettings,
+    ServicePlan: servicePlans,
+    Customer: customers,
+    CustomerSubscription: customerSubscriptions,
+    Invoice: invoices,
+    InvoiceLine: invoiceLines,
+    CollectionSession: collectionSessions,
+    Payment: payments,
+    PaymentReversal: paymentReversals,
+    PaymentAllocation: paymentAllocations,
+    CustomerCredit: customerCredits,
+    AccountAdjustment: accountAdjustments,
+    CorrectionRequest: correctionRequests,
+    MonthlyClosing: monthlyClosings,
+    MonthlyClosingCustomerSnapshot: monthlyClosingCustomerSnapshots,
+    MonthlyClosingTransactionSnapshot: monthlyClosingTransactionSnapshots,
+    AuditLog: auditLogs,
+    Notification: notifications,
+    BackupRecord: backupRecords,
+    WhatsAppMessage: whatsAppMessages,
+    WhatsAppConsentLog: whatsAppConsentLogs,
+    SupportTicket: supportTickets,
+    WhatsAppWebhookEvent: whatsAppWebhookEvents,
+    BillingPeriod: billingPeriods,
+    CalendarHolidayCache: calendarHolidayCache,
+    GoogleSheetSyncJob: googleSheetSyncJobs,
+    GoogleSheetSyncState: googleSheetSyncState,
+  };
+
+  const counts = Object.fromEntries(Object.entries(tables).map(([k, v]) => [k, v.length]));
+  const serializedTables = JSON.stringify(tables);
+  const dataChecksum = crypto.createHash('sha256').update(serializedTables).digest('hex');
+
+  return {
+    format: SNAPSHOT_FORMAT,
+    version: 1,
+    database: 'postgresql',
+    exportedAt: new Date().toISOString(),
+    dataChecksum,
+    counts,
+    tables,
+  };
+}
+
+export async function createDatabaseBackup(actorId: number | null, notes?: string) {
+  const dir = ensureBackupDir();
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-  const filename = `cablenet-backup-${stamp}.db`;
+  const filename = `cablenet-pg-backup-${stamp}.json`;
   const destPath = path.resolve(dir, filename);
 
-  const db = new Database(dbPath, { readonly: true });
-  try {
-    await db.backup(destPath);
-  } finally {
-    db.close();
-  }
+  const snapshot = await exportAllTablesSnapshot();
+  const payload = JSON.stringify(snapshot, null, 2);
+  fs.writeFileSync(destPath, payload, 'utf8');
 
   const fileBuf = fs.readFileSync(destPath);
   const checksum = crypto.createHash('sha256').update(fileBuf).digest('hex');
@@ -54,7 +193,7 @@ export async function createSQLiteBackup(actorId: number | null, notes?: string)
       checksum,
       status: 'COMPLETED',
       createdById: actorId,
-      notes: notes || 'Safe SQLite online backup',
+      notes: notes || 'PostgreSQL JSON snapshot backup',
     },
   });
 
@@ -64,13 +203,13 @@ export async function createSQLiteBackup(actorId: number | null, notes?: string)
     actionType: 'BACKUP_CREATED',
     entityType: 'BackupRecord',
     entityId: record.id,
-    newData: { filename, sizeBytes, checksum },
+    newData: { filename, sizeBytes, checksum, counts: snapshot.counts },
   });
 
   await createNotification({
     targetRole: 'OWNER',
     title: 'Database Backup Completed',
-    message: `Backup ${filename} (${(sizeBytes / 1024).toFixed(1)} KB) created safely.`,
+    message: `PostgreSQL snapshot ${filename} (${(sizeBytes / 1024).toFixed(1)} KB) created safely.`,
     category: 'BACKUP',
     linkPath: '/owner/backup',
   });
@@ -78,67 +217,203 @@ export async function createSQLiteBackup(actorId: number | null, notes?: string)
   return record;
 }
 
-export function validateSQLiteFile(filePath: string): void {
+// Legacy export name kept for backward compatibility
+export const createSQLiteBackup = createDatabaseBackup;
+
+type SnapshotPayload = Awaited<ReturnType<typeof exportAllTablesSnapshot>>;
+
+const DATE_FIELDS: Record<string, string[]> = {
+  Role: ['createdAt', 'updatedAt'],
+  User: ['lockedUntil', 'lastLoginAt', 'createdAt', 'updatedAt'],
+  Session: ['expiresAt', 'createdAt'],
+  PasswordResetToken: ['expiresAt', 'usedAt', 'createdAt'],
+  BusinessSettings: ['updatedAt'],
+  ServicePlan: ['createdAt', 'updatedAt'],
+  Customer: ['registrationDate', 'installationDate', 'renewalDate', 'lastPaymentDate', 'nextPaymentDueDate', 'whatsappConsentAt', 'whatsappConsentRevokedAt', 'createdAt', 'updatedAt'],
+  CustomerSubscription: ['startDate', 'endDate', 'createdAt', 'updatedAt'],
+  Invoice: ['billingDate', 'dueDate', 'createdAt', 'updatedAt'],
+  InvoiceLine: ['createdAt'],
+  CollectionSession: ['submittedAt', 'verifiedAt', 'createdAt', 'updatedAt'],
+  Payment: ['paymentDate', 'cancelledAt', 'approvedAt', 'reversedAt', 'createdAt', 'updatedAt'],
+  PaymentReversal: ['reviewedAt', 'createdAt', 'updatedAt'],
+  PaymentAllocation: ['createdAt'],
+  CustomerCredit: ['createdAt', 'updatedAt'],
+  AccountAdjustment: ['createdAt', 'updatedAt'],
+  CorrectionRequest: ['reviewedAt', 'createdAt', 'updatedAt'],
+  MonthlyClosing: ['approvedAt', 'finalizedAt', 'createdAt', 'updatedAt'],
+  MonthlyClosingCustomerSnapshot: ['createdAt'],
+  MonthlyClosingTransactionSnapshot: ['paymentDate', 'createdAt'],
+  AuditLog: ['createdAt'],
+  Notification: ['createdAt'],
+  BackupRecord: ['createdAt'],
+  WhatsAppMessage: ['sentAt', 'deliveredAt', 'readAt', 'createdAt', 'updatedAt'],
+  WhatsAppConsentLog: ['createdAt'],
+  SupportTicket: ['lastInboundAt', 'resolvedAt', 'createdAt', 'updatedAt'],
+  WhatsAppWebhookEvent: ['processedAt'],
+  BillingPeriod: ['startedAt', 'closedAt', 'cutoffAt', 'reportGeneratedAt', 'remindersTriggeredAt', 'createdAt', 'updatedAt'],
+  CalendarHolidayCache: ['fetchedAt'],
+  GoogleSheetSyncJob: ['nextRetryAt', 'completedAt', 'createdAt', 'updatedAt'],
+  GoogleSheetSyncState: ['lastAttemptAt', 'lastSuccessAt', 'lastFullSyncAt', 'lastReconciledAt', 'updatedAt'],
+};
+
+function reviveRows<T extends Record<string, unknown>>(tableName: string, rows: unknown): T[] {
+  if (!Array.isArray(rows)) return [];
+  const fields = DATE_FIELDS[tableName] || [];
+  return rows.map((row) => {
+    const copy = { ...(row as Record<string, unknown>) };
+    for (const f of fields) {
+      if (copy[f] !== null && copy[f] !== undefined && typeof copy[f] === 'string') {
+        copy[f] = new Date(copy[f] as string);
+      }
+    }
+    return copy as T;
+  });
+}
+
+export function validateBackupSnapshotFile(filePath: string): SnapshotPayload {
+  const headBuf = Buffer.alloc(16);
   const fd = fs.openSync(filePath, 'r');
   try {
-    const header = Buffer.alloc(16);
-    fs.readSync(fd, header, 0, 16, 0);
-    if (header.toString('utf8', 0, 15) !== 'SQLite format 3') {
-      throw new Error('Invalid SQLite database file header.');
-    }
+    fs.readSync(fd, headBuf, 0, 16, 0);
   } finally {
     fs.closeSync(fd);
   }
-
-  const testDb = new Database(filePath, { readonly: true });
-  try {
-    const integrity = testDb.pragma('integrity_check') as Array<{ integrity_check: string }>;
-    if (!integrity[0] || integrity[0].integrity_check !== 'ok') {
-      throw new Error('SQLite integrity check failed.');
-    }
-    const tables = testDb
-      .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('User', 'Customer', 'Payment')")
-      .all() as Array<{ name: string }>;
-    if (tables.length < 3) {
-      throw new Error('Uploaded database does not contain required CableNet Manager tables.');
-    }
-  } finally {
-    testDb.close();
+  if (headBuf.toString('utf8', 0, 15) === 'SQLite format 3') {
+    throw new Error(
+      'SQLite .db files cannot be restored directly into PostgreSQL from the web UI. Use scripts/migrate-sqlite-to-postgres.ts for SQLite-to-PostgreSQL migration, or upload a .json PostgreSQL snapshot.'
+    );
   }
+
+  let parsed: SnapshotPayload;
+  try {
+    parsed = JSON.parse(fs.readFileSync(filePath, 'utf8')) as SnapshotPayload;
+  } catch {
+    throw new Error('Invalid backup file format. Expected a valid .json PostgreSQL snapshot.');
+  }
+
+  if (!parsed || parsed.format !== SNAPSHOT_FORMAT || !parsed.tables || !Array.isArray(parsed.tables.User) || !Array.isArray(parsed.tables.Customer)) {
+    throw new Error('Uploaded JSON file is not a valid CableNet Manager PostgreSQL snapshot.');
+  }
+
+  if (parsed.dataChecksum) {
+    const computed = crypto.createHash('sha256').update(JSON.stringify(parsed.tables)).digest('hex');
+    if (computed !== parsed.dataChecksum) {
+      throw new Error('Snapshot integrity checksum verification failed. File may be corrupted or modified.');
+    }
+  }
+
+  return parsed;
 }
 
 export async function restoreFromBackupFile(sourcePath: string, actorId: number, originalName: string) {
-  validateSQLiteFile(sourcePath);
+  const snapshot = validateBackupSnapshotFile(sourcePath);
 
-  // First create a safety pre-restore backup
-  await createSQLiteBackup(actorId, `Pre-restore safety snapshot before restoring ${originalName}`);
+  // Create a pre-restore safety backup before modifying PostgreSQL
+  await createDatabaseBackup(actorId, `Pre-restore safety snapshot before restoring ${originalName}`);
 
-  const liveDbPath = resolveDatabaseFilePath();
   const prisma = getPrisma();
-  await prisma.$disconnect();
+  const t = snapshot.tables;
 
-  // Use SQLite online backup API to overwrite live DB safely
-  const srcDb = new Database(sourcePath, { readonly: true });
-  try {
-    await srcDb.backup(liveDbPath);
-  } finally {
-    srcDb.close();
-  }
+  await prisma.$transaction(
+    async (tx) => {
+      // Delete in reverse foreign-key dependency order
+      await tx.googleSheetSyncState.deleteMany();
+      await tx.googleSheetSyncJob.deleteMany();
+      await tx.calendarHolidayCache.deleteMany();
+      await tx.billingPeriod.deleteMany();
+      await tx.whatsAppWebhookEvent.deleteMany();
+      await tx.supportTicket.deleteMany();
+      await tx.whatsAppConsentLog.deleteMany();
+      await tx.whatsAppMessage.deleteMany();
+      await tx.backupRecord.deleteMany();
+      await tx.notification.deleteMany();
+      await tx.auditLog.deleteMany();
+      await tx.monthlyClosingTransactionSnapshot.deleteMany();
+      await tx.monthlyClosingCustomerSnapshot.deleteMany();
+      await tx.monthlyClosing.deleteMany();
+      await tx.correctionRequest.deleteMany();
+      await tx.accountAdjustment.deleteMany();
+      await tx.customerCredit.deleteMany();
+      await tx.paymentAllocation.deleteMany();
+      await tx.paymentReversal.deleteMany();
+      await tx.payment.deleteMany();
+      await tx.collectionSession.deleteMany();
+      await tx.invoiceLine.deleteMany();
+      await tx.invoice.deleteMany();
+      await tx.customerSubscription.deleteMany();
+      await tx.customer.deleteMany();
+      await tx.servicePlan.deleteMany();
+      await tx.businessSettings.deleteMany();
+      await tx.passwordResetToken.deleteMany();
+      await tx.session.deleteMany();
+      await tx.user.deleteMany();
+      await tx.role.deleteMany();
 
-  await resetPrismaClient();
+      // Insert in strict foreign-key dependency order, preserving explicit PKs
+      const insertOrder: Array<[string, (data: never[]) => Promise<unknown>]> = [
+        ['Role', (d) => tx.role.createMany({ data: d })],
+        ['User', (d) => tx.user.createMany({ data: d })],
+        ['Session', (d) => tx.session.createMany({ data: d })],
+        ['PasswordResetToken', (d) => tx.passwordResetToken.createMany({ data: d })],
+        ['BusinessSettings', (d) => tx.businessSettings.createMany({ data: d })],
+        ['ServicePlan', (d) => tx.servicePlan.createMany({ data: d })],
+        ['Customer', (d) => tx.customer.createMany({ data: d })],
+        ['CustomerSubscription', (d) => tx.customerSubscription.createMany({ data: d })],
+        ['Invoice', (d) => tx.invoice.createMany({ data: d })],
+        ['InvoiceLine', (d) => tx.invoiceLine.createMany({ data: d })],
+        ['CollectionSession', (d) => tx.collectionSession.createMany({ data: d })],
+        ['Payment', (d) => tx.payment.createMany({ data: d })],
+        ['PaymentReversal', (d) => tx.paymentReversal.createMany({ data: d })],
+        ['PaymentAllocation', (d) => tx.paymentAllocation.createMany({ data: d })],
+        ['CustomerCredit', (d) => tx.customerCredit.createMany({ data: d })],
+        ['AccountAdjustment', (d) => tx.accountAdjustment.createMany({ data: d })],
+        ['CorrectionRequest', (d) => tx.correctionRequest.createMany({ data: d })],
+        ['MonthlyClosing', (d) => tx.monthlyClosing.createMany({ data: d })],
+        ['MonthlyClosingCustomerSnapshot', (d) => tx.monthlyClosingCustomerSnapshot.createMany({ data: d })],
+        ['MonthlyClosingTransactionSnapshot', (d) => tx.monthlyClosingTransactionSnapshot.createMany({ data: d })],
+        ['AuditLog', (d) => tx.auditLog.createMany({ data: d })],
+        ['Notification', (d) => tx.notification.createMany({ data: d })],
+        ['BackupRecord', (d) => tx.backupRecord.createMany({ data: d })],
+        ['WhatsAppMessage', (d) => tx.whatsAppMessage.createMany({ data: d })],
+        ['WhatsAppConsentLog', (d) => tx.whatsAppConsentLog.createMany({ data: d })],
+        ['SupportTicket', (d) => tx.supportTicket.createMany({ data: d })],
+        ['WhatsAppWebhookEvent', (d) => tx.whatsAppWebhookEvent.createMany({ data: d })],
+        ['BillingPeriod', (d) => tx.billingPeriod.createMany({ data: d })],
+        ['CalendarHolidayCache', (d) => tx.calendarHolidayCache.createMany({ data: d })],
+        ['GoogleSheetSyncJob', (d) => tx.googleSheetSyncJob.createMany({ data: d })],
+        ['GoogleSheetSyncState', (d) => tx.googleSheetSyncState.createMany({ data: d })],
+      ];
 
-  const newPrisma = getPrisma();
+      for (const [tableName, fn] of insertOrder) {
+        const rows = reviveRows(tableName, (t as Record<string, unknown>)[tableName]);
+        if (rows.length > 0) {
+          await fn(rows as never[]);
+        }
+      }
+
+      // Reset PostgreSQL SERIAL sequences after restoring explicit primary keys
+      if (isPostgresConfigured()) {
+        for (const tbl of SERIAL_TABLES) {
+          await tx.$executeRawUnsafe(
+            `SELECT setval(pg_get_serial_sequence('"${tbl}"', 'id'), COALESCE((SELECT MAX("id") FROM "${tbl}"), 1), (SELECT COUNT(*) > 0 FROM "${tbl}"))`
+          );
+        }
+      }
+    },
+    { maxWait: 10000, timeout: 120000 }
+  );
+
   const fileBuf = fs.readFileSync(sourcePath);
   const checksum = crypto.createHash('sha256').update(fileBuf).digest('hex');
 
-  await newPrisma.backupRecord.create({
+  await prisma.backupRecord.create({
     data: {
       filename: `restored-${Date.now()}-${path.basename(originalName)}`,
       sizeBytes: fileBuf.length,
       checksum,
       status: 'RESTORED',
       createdById: actorId,
-      notes: `Database restored from ${originalName}`,
+      notes: `PostgreSQL database restored from ${originalName}`,
     },
   });
 
@@ -148,7 +423,7 @@ export async function restoreFromBackupFile(sourcePath: string, actorId: number,
     actionType: 'BACKUP_RESTORED',
     entityType: 'Database',
     entityId: originalName,
-    reason: `Restored SQLite database from ${originalName}`,
+    reason: `Restored PostgreSQL database from ${originalName}`,
   });
 
   return { restored: true, filename: originalName };

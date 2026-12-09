@@ -22,6 +22,7 @@ import {
   UserCheck,
   UserPlus,
   Users,
+  Wifi,
   X,
 } from 'lucide-react';
 import { BrandLogo } from '../../components/BrandLogo.tsx';
@@ -40,7 +41,9 @@ export const OWNER_NAV_GROUPS = [
   {
     group: 'Customers & Services',
     items: [
-      { path: '/owner/customers', label: 'Customers', Icon: Users },
+      { path: '/owner/cable-customers', label: 'Cable TV Customers', Icon: Tv },
+      { path: '/owner/internet-customers', label: 'Internet Customers', Icon: Wifi },
+      { path: '/owner/customers', label: 'All Customers', Icon: Users },
       { path: '/owner/customers/new', label: 'Add Customer', Icon: UserPlus },
       { path: '/owner/plans', label: 'Services & Plans', Icon: Tv },
     ],
@@ -94,7 +97,12 @@ export const OwnerLayout: React.FC<{
       .catch(() => {});
   }, [currentPath]);
 
-  const activeItem = OWNER_NAV_GROUPS.flatMap((g) => g.items).find((i) => currentPath.startsWith(i.path));
+  const allNavItems = OWNER_NAV_GROUPS.flatMap((g) => g.items);
+  const activeItem =
+    allNavItems.find((i) => currentPath === i.path) ||
+    [...allNavItems]
+      .sort((a, b) => b.path.length - a.path.length)
+      .find((i) => currentPath.startsWith(i.path + '/'));
 
   const renderSidebar = () => (
     <div className="flex flex-col h-full bg-slate-900 text-slate-200 w-64">

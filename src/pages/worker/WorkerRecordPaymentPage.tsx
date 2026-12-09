@@ -1,10 +1,12 @@
 import React, { useEffect, useState } from 'react';
-import { CheckCircle2, Clock, IndianRupee, Search } from 'lucide-react';
+import { CheckCircle2, Clock, IndianRupee, Layers, Search, Tv, Wifi } from 'lucide-react';
 import { apiFetch } from '../../lib/api.ts';
 import { formatDateDDMMYYYY, formatINR, getISTParts } from '../../shared/date.ts';
 import { useOnlineStatus } from '../../hooks/useOnlineStatus.ts';
 import { enqueueOfflineCollection } from '../../lib/offlineQueue.ts';
 import { ReceiptView } from '../../components/ReceiptView.tsx';
+
+type ServiceFilter = 'ALL' | 'CABLE' | 'INTERNET';
 
 interface SelectedCustomer {
   id: number;
@@ -12,6 +14,12 @@ interface SelectedCustomer {
   name: string;
   mobile: string;
   area: string;
+  cableEnabled?: boolean;
+  cableChargePaise?: number;
+  internetEnabled?: boolean;
+  internetChargePaise?: number;
+  setTopBoxNo?: string | null;
+  internetPlanName?: string | null;
   monthlyBillPaise: number;
   remainingDuePaise: number;
   totalPayablePaise: number;
@@ -32,6 +40,7 @@ export const WorkerRecordPaymentPage: React.FC<{
   const isOnline = useOnlineStatus();
   const ist = getISTParts();
 
+  const [service, setService] = useState<ServiceFilter>('ALL');
   const [query, setQuery] = useState('');
   const [results, setResults] = useState<SelectedCustomer[]>([]);
   const [selected, setSelected] = useState<SelectedCustomer | null>(null);
@@ -59,6 +68,12 @@ export const WorkerRecordPaymentPage: React.FC<{
           name: string;
           mobile: string;
           area: string;
+          cableEnabled?: boolean;
+          cableChargePaise?: number;
+          internetEnabled?: boolean;
+          internetChargePaise?: number;
+          setTopBoxNo?: string | null;
+          internetPlanName?: string | null;
           lastPaymentDate?: string | null;
           nextPaymentDueDate?: string | null;
           payments?: Array<{ paymentDate: string; amountPaise: number; method: string; status: string }>;
@@ -72,6 +87,12 @@ export const WorkerRecordPaymentPage: React.FC<{
           name: res.customer.name,
           mobile: res.customer.mobile,
           area: res.customer.area,
+          cableEnabled: res.customer.cableEnabled,
+          cableChargePaise: res.customer.cableChargePaise,
+          internetEnabled: res.customer.internetEnabled,
+          internetChargePaise: res.customer.internetChargePaise,
+          setTopBoxNo: res.customer.setTopBoxNo,
+          internetPlanName: res.customer.internetPlanName,
           monthlyBillPaise: res.currentLedger.currentBillPaise,
           remainingDuePaise: res.currentLedger.remainingDuePaise,
           totalPayablePaise: res.currentLedger.totalPayablePaise,
@@ -94,16 +115,17 @@ export const WorkerRecordPaymentPage: React.FC<{
 
   useEffect(() => {
     if (!selected && query.trim().length >= 1) {
-      const q = new URLSearchParams({ search: query, pageSize: '12' });
+      const q = new URLSearchParams({ search: query, service, pageSize: '12' });
       apiFetch<{ customers: SelectedCustomer[] }>(`/api/customers?${q.toString()}`)
         .then((r) => setResults(r.customers))
         .catch(() => {});
     } else if (!query.trim()) {
-      apiFetch<{ customers: SelectedCustomer[] }>(`/api/customers?pageSize=10`)
+      const q = new URLSearchParams({ service, pageSize: '10' });
+      apiFetch<{ customers: SelectedCustomer[] }>(`/api/customers?${q.toString()}`)
         .then((r) => setResults(r.customers))
         .catch(() => {});
     }
-  }, [query, selected]);
+  }, [query, selected, service]);
 
   const selectCustomer = (c: SelectedCustomer) => {
     setSelected(c);
@@ -266,6 +288,34 @@ export const WorkerRecordPaymentPage: React.FC<{
 
       {!selected ? (
         <div className="bg-white border border-slate-200 rounded-2xl p-4 space-y-3">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {[
+              { id: 'ALL' as const, label: 'All Services', Icon: Layers },
+              { id: 'CABLE' as const, label: 'Cable TV', Icon: Tv },
+              { id: 'INTERNET' as const, label: 'Internet', Icon: Wifi },
+            ].map((tab) => {
+              const Icon = tab.Icon;
+              const active = service === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setService(tab.id)}
+                  className={`min-h-[36px] inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-xl cursor-pointer ${
+                    active
+                      ? tab.id === 'INTERNET'
+                        ? 'bg-blue-700 text-white'
+                        : 'bg-slate-900 text-white'
+                      : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                  }`}
+                >
+                  <Icon className="w-3.5 h-3.5" />
+                  {tab.label}
+                </button>
+              );
+            })}
+          </div>
+
           <div className="relative">
             <Search className="w-5 h-5 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
             <input
@@ -277,27 +327,46 @@ export const WorkerRecordPaymentPage: React.FC<{
             />
           </div>
           <div className="divide-y divide-slate-100 max-h-96 overflow-y-auto">
-            {results.map((c) => (
-              <button
-                key={c.id}
-                type="button"
-                onClick={() => selectCustomer(c)}
-                className="w-full text-left py-3 px-2 flex items-center justify-between gap-3 hover:bg-slate-50 cursor-pointer"
-              >
-                <div>
-                  <p className="font-semibold text-sm text-slate-900">{c.name}</p>
-                  <p className="text-xs text-slate-500 font-mono">{c.customerCode} · {c.mobile} · {c.area}</p>
-                  {c.previousPayment && (
-                    <p className="text-[11px] text-slate-500">
-                      Previous: <span className="font-mono">{formatDateDDMMYYYY(c.previousPayment.paymentDate)} ({formatINR(c.previousPayment.amountPaise)})</span>
-                    </p>
-                  )}
-                </div>
-                <span className={`font-mono text-sm font-bold ${c.remainingDuePaise > 0 ? 'text-red-700' : 'text-emerald-700'}`}>
-                  Due {formatINR(c.remainingDuePaise)}
-                </span>
-              </button>
-            ))}
+            {results.length === 0 ? (
+              <p className="py-6 text-center text-xs text-slate-500">
+                {service === 'INTERNET' ? 'No Internet customers found.' : 'No matching customers found.'}
+              </p>
+            ) : (
+              results.map((c) => {
+                const svc =
+                  c.cableEnabled && c.internetEnabled
+                    ? 'Cable + Internet'
+                    : c.internetEnabled
+                    ? 'Internet'
+                    : c.cableEnabled
+                    ? 'Cable TV'
+                    : '';
+                return (
+                  <button
+                    key={c.id}
+                    type="button"
+                    onClick={() => selectCustomer(c)}
+                    className="w-full text-left py-3 px-2 flex items-center justify-between gap-3 hover:bg-slate-50 cursor-pointer"
+                  >
+                    <div>
+                      <div className="flex items-center gap-2">
+                        <p className="font-semibold text-sm text-slate-900">{c.name}</p>
+                        {svc && <span className="text-[11px] font-semibold text-blue-700">{svc}</span>}
+                      </div>
+                      <p className="text-xs text-slate-500 font-mono">{c.customerCode} · {c.mobile} · {c.area}</p>
+                      {c.previousPayment && (
+                        <p className="text-[11px] text-slate-500">
+                          Previous: <span className="font-mono">{formatDateDDMMYYYY(c.previousPayment.paymentDate)} ({formatINR(c.previousPayment.amountPaise)})</span>
+                        </p>
+                      )}
+                    </div>
+                    <span className={`font-mono text-sm font-bold ${c.remainingDuePaise > 0 ? 'text-red-700' : 'text-emerald-700'}`}>
+                      Due {formatINR(c.remainingDuePaise)}
+                    </span>
+                  </button>
+                );
+              })
+            )}
           </div>
         </div>
       ) : (
@@ -305,7 +374,16 @@ export const WorkerRecordPaymentPage: React.FC<{
           <div className="flex items-start justify-between gap-3 pb-3 border-b border-slate-100">
             <div>
               <p className="text-base font-bold text-slate-900">{selected.name}</p>
-              <p className="text-xs font-mono text-slate-500">{selected.customerCode} · {selected.mobile} · {selected.area}</p>
+              <p className="text-xs font-mono text-slate-500">
+                {selected.customerCode} · {selected.mobile} · {selected.area}
+                {selected.cableEnabled && selected.internetEnabled
+                  ? ` · Cable ${formatINR(selected.cableChargePaise || 0)} + Net ${formatINR(selected.internetChargePaise || 0)}`
+                  : selected.internetEnabled
+                  ? ` · Internet ${formatINR(selected.internetChargePaise || selected.monthlyBillPaise)}`
+                  : selected.cableEnabled
+                  ? ` · Cable TV ${formatINR(selected.cableChargePaise || selected.monthlyBillPaise)}`
+                  : ''}
+              </p>
             </div>
             <button
               type="button"

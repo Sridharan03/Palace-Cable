@@ -1,8 +1,10 @@
 import React, { useEffect, useState } from 'react';
-import { FileText, IndianRupee, Plus, RefreshCw, Search, X } from 'lucide-react';
+import { FileText, IndianRupee, Layers, Plus, RefreshCw, Search, Tv, Wifi, X } from 'lucide-react';
 import { apiFetch } from '../../lib/api.ts';
 import { formatINR, getISTParts } from '../../shared/date.ts';
 import { StatusText } from '../../components/ui/StatusText.tsx';
+
+type ServiceFilter = 'ALL' | 'CABLE' | 'INTERNET';
 
 interface MonthlyLedgerRow {
   customerId: number;
@@ -10,6 +12,11 @@ interface MonthlyLedgerRow {
   customerName: string;
   mobile: string;
   area: string;
+  cableEnabled?: boolean;
+  internetEnabled?: boolean;
+  setTopBoxNo?: string | null;
+  internetPlanName?: string | null;
+  internetUsername?: string | null;
   openingBalancePaise: number;
   cableChargePaise: number;
   internetChargePaise: number;
@@ -27,10 +34,21 @@ export const MonthlyAccountsPage: React.FC<{
   onOpenStatement: (customerId: number, month: string) => void;
 }> = ({ onOpenStatement }) => {
   const [month, setMonth] = useState(getISTParts().yearMonth);
+  const [service, setService] = useState<ServiceFilter>('ALL');
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState('ALL');
   const [rows, setRows] = useState<MonthlyLedgerRow[]>([]);
-  const [totals, setTotals] = useState({ openingPaise: 0, billedPaise: 0, payablePaise: 0, paidPaise: 0, remainingPaise: 0, creditPaise: 0 });
+  const [counts, setCounts] = useState({ all: 0, cable: 0, internet: 0 });
+  const [totals, setTotals] = useState({
+    openingPaise: 0,
+    billedPaise: 0,
+    cableTotalPaise: 0,
+    internetTotalPaise: 0,
+    payablePaise: 0,
+    paidPaise: 0,
+    remainingPaise: 0,
+    creditPaise: 0,
+  });
   const [loading, setLoading] = useState(true);
   const [generating, setGenerating] = useState(false);
 
@@ -42,18 +60,23 @@ export const MonthlyAccountsPage: React.FC<{
 
   const load = () => {
     setLoading(true);
-    const q = new URLSearchParams({ month, search, status: statusFilter });
-    apiFetch<{ rows: MonthlyLedgerRow[]; totals: typeof totals }>(`/api/ledger/monthly?${q.toString()}`)
+    const q = new URLSearchParams({ month, search, status: statusFilter, service });
+    apiFetch<{
+      rows: MonthlyLedgerRow[];
+      totals: typeof totals;
+      counts?: { all: number; cable: number; internet: number };
+    }>(`/api/ledger/monthly?${q.toString()}`)
       .then((res) => {
         setRows(res.rows);
         setTotals(res.totals);
+        if (res.counts) setCounts(res.counts);
       })
       .finally(() => setLoading(false));
   };
 
   useEffect(() => {
     load();
-  }, [month, search, statusFilter]);
+  }, [month, search, statusFilter, service]);
 
   const handleGenerateBills = async () => {
     setGenerating(true);
@@ -118,10 +141,41 @@ export const MonthlyAccountsPage: React.FC<{
         </div>
       </div>
 
+      {/* Service Section Tabs */}
+      <div className="bg-white border border-slate-200 rounded-xl p-2 flex flex-wrap items-center gap-1.5">
+        {[
+          { id: 'ALL' as const, label: `All Services (${counts.all})`, Icon: Layers },
+          { id: 'CABLE' as const, label: `Cable TV (${counts.cable})`, Icon: Tv },
+          { id: 'INTERNET' as const, label: `Internet Broadband (${counts.internet})`, Icon: Wifi },
+        ].map((tab) => {
+          const Icon = tab.Icon;
+          const active = service === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => setService(tab.id)}
+              className={`inline-flex items-center gap-2 px-3.5 py-2 text-xs font-semibold rounded-lg transition-colors cursor-pointer ${
+                active
+                  ? tab.id === 'INTERNET'
+                    ? 'bg-blue-700 text-white'
+                    : 'bg-slate-900 text-white'
+                  : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+              }`}
+            >
+              <Icon className="w-3.5 h-3.5" />
+              {tab.label}
+            </button>
+          );
+        })}
+      </div>
+
       {/* Totals strip */}
-      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+      <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-3">
         {[
           { label: 'Opening', val: totals.openingPaise },
+          { label: 'Cable Billed', val: totals.cableTotalPaise },
+          { label: 'Internet Billed', val: totals.internetTotalPaise, cls: 'text-blue-700' },
           { label: 'Monthly Billed', val: totals.billedPaise },
           { label: 'Total Payable', val: totals.payablePaise },
           { label: 'Total Paid', val: totals.paidPaise, cls: 'text-emerald-700' },
@@ -187,7 +241,16 @@ export const MonthlyAccountsPage: React.FC<{
                   <tr key={r.customerId} className="hover:bg-slate-50">
                     <td className="px-3 py-2.5">
                       <div className="font-medium text-slate-900">{r.customerName}</div>
-                      <div className="font-mono text-[11px] text-slate-500">{r.customerCode} · {r.area}</div>
+                      <div className="font-mono text-[11px] text-slate-500">
+                        {r.customerCode} · {r.area}
+                        {r.cableEnabled && r.internetEnabled
+                          ? ' · Cable + Internet'
+                          : r.internetEnabled
+                          ? ' · Internet'
+                          : r.cableEnabled
+                          ? ' · Cable TV'
+                          : ''}
+                      </div>
                     </td>
                     <td className="px-3 py-2.5 text-right font-mono tabular-nums">{formatINR(r.openingBalancePaise)}</td>
                     <td className="px-3 py-2.5 text-right font-mono tabular-nums">{formatINR(r.cableChargePaise)}</td>
@@ -271,6 +334,7 @@ export const OutstandingPaymentsPage: React.FC<{
   onPaymentRecorded: (paymentId: number) => void;
 }> = ({ onOpenStatement, onPaymentRecorded }) => {
   const [month] = useState(getISTParts().yearMonth);
+  const [service, setService] = useState<ServiceFilter>('ALL');
   const [filter, setFilter] = useState('ALL_OUTSTANDING');
   const [area, setArea] = useState('ALL');
   const [search, setSearch] = useState('');
@@ -282,6 +346,13 @@ export const OutstandingPaymentsPage: React.FC<{
     customerName: string;
     mobile: string;
     area: string;
+    cableEnabled?: boolean;
+    internetEnabled?: boolean;
+    cableChargePaise?: number;
+    internetChargePaise?: number;
+    setTopBoxNo?: string | null;
+    internetPlanName?: string | null;
+    internetUsername?: string | null;
     monthlyAmountPaise: number;
     previousDuePaise: number;
     totalPayablePaise: number;
@@ -292,6 +363,13 @@ export const OutstandingPaymentsPage: React.FC<{
     status: string;
   }>>([]);
   const [totalOutstandingPaise, setTotalOutstandingPaise] = useState(0);
+  const [serviceBreakdown, setServiceBreakdown] = useState({
+    allCount: 0,
+    cableCount: 0,
+    internetCount: 0,
+    cableOutstandingPaise: 0,
+    internetOutstandingPaise: 0,
+  });
   const [loading, setLoading] = useState(true);
 
   const [payModal, setPayModal] = useState<(typeof records)[0] | null>(null);
@@ -307,18 +385,23 @@ export const OutstandingPaymentsPage: React.FC<{
 
   const load = () => {
     setLoading(true);
-    const q = new URLSearchParams({ month, filter, area, search, sortBy });
-    apiFetch<{ records: typeof records; totalOutstandingPaise: number }>(`/api/ledger/outstanding?${q.toString()}`)
+    const q = new URLSearchParams({ month, filter, area, search, sortBy, service });
+    apiFetch<{
+      records: typeof records;
+      totalOutstandingPaise: number;
+      serviceBreakdown?: typeof serviceBreakdown;
+    }>(`/api/ledger/outstanding?${q.toString()}`)
       .then((res) => {
         setRecords(res.records);
         setTotalOutstandingPaise(res.totalOutstandingPaise);
+        if (res.serviceBreakdown) setServiceBreakdown(res.serviceBreakdown);
       })
       .finally(() => setLoading(false));
   };
 
   useEffect(() => {
     load();
-  }, [month, filter, area, search, sortBy]);
+  }, [month, filter, area, search, sortBy, service]);
 
   const handleOwnerPay = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -377,6 +460,45 @@ export const OutstandingPaymentsPage: React.FC<{
         </div>
       </div>
 
+      {/* Service Switcher & Separate Cable vs Internet Totals */}
+      <div className="bg-white border border-slate-200 rounded-xl p-3 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-1.5">
+          {[
+            { id: 'ALL' as const, label: `All (${serviceBreakdown.allCount})`, Icon: Layers },
+            { id: 'CABLE' as const, label: `Cable TV (${serviceBreakdown.cableCount})`, Icon: Tv },
+            { id: 'INTERNET' as const, label: `Internet (${serviceBreakdown.internetCount})`, Icon: Wifi },
+          ].map((tab) => {
+            const Icon = tab.Icon;
+            const active = service === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setService(tab.id)}
+                className={`inline-flex items-center gap-2 px-3 py-1.5 text-xs font-semibold rounded-lg cursor-pointer ${
+                  active
+                    ? tab.id === 'INTERNET'
+                      ? 'bg-blue-700 text-white'
+                      : 'bg-slate-900 text-white'
+                    : 'text-slate-600 hover:bg-slate-100'
+                }`}
+              >
+                <Icon className="w-3.5 h-3.5" />
+                {tab.label}
+              </button>
+            );
+          })}
+        </div>
+        <div className="flex flex-wrap items-center gap-4 text-xs font-mono">
+          <span>
+            Cable Due: <strong className="text-red-700">{formatINR(serviceBreakdown.cableOutstandingPaise)}</strong>
+          </span>
+          <span>
+            Internet Due: <strong className="text-blue-700">{formatINR(serviceBreakdown.internetOutstandingPaise)}</strong>
+          </span>
+        </div>
+      </div>
+
       <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-wrap items-center gap-3">
         <div className="relative flex-1 min-w-[200px]">
           <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
@@ -423,7 +545,16 @@ export const OutstandingPaymentsPage: React.FC<{
                 <tr key={r.customerId} className="hover:bg-slate-50">
                   <td className="px-4 py-2.5">
                     <div className="font-medium text-slate-900">{r.customerName}</div>
-                    <div className="font-mono text-[11px] text-slate-500">{r.customerCode} · {r.mobile}</div>
+                    <div className="font-mono text-[11px] text-slate-500">
+                      {r.customerCode} · {r.mobile}
+                      {r.cableEnabled && r.internetEnabled
+                        ? ' · Cable + Internet'
+                        : r.internetEnabled
+                        ? ` · Internet${r.internetPlanName ? ` (${r.internetPlanName})` : ''}`
+                        : r.cableEnabled
+                        ? ` · Cable TV${r.setTopBoxNo ? ` (Box ${r.setTopBoxNo})` : ''}`
+                        : ''}
+                    </div>
                   </td>
                   <td className="px-4 py-2.5 text-right font-mono tabular-nums">{formatINR(r.monthlyAmountPaise)}</td>
                   <td className="px-4 py-2.5 text-right font-mono tabular-nums">{formatINR(r.previousDuePaise)}</td>

@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { type LegacyColumnDef } from '@tanstack/react-table/legacy';
-import { Download, FileSpreadsheet, MessageSquare, Plus, Search } from 'lucide-react';
+import { Download, FileSpreadsheet, Layers, MessageSquare, Plus, Search, Tv, Wifi } from 'lucide-react';
 import { apiFetch, downloadFile } from '../../lib/api.ts';
 import { formatDateDDMMYYYY, formatINR } from '../../shared/date.ts';
 import { formatIndianWhatsAppNumber, type WhatsAppCustomerContext } from '../../shared/whatsapp.ts';
@@ -21,6 +21,8 @@ export interface CustomerListRow {
   internetEnabled: boolean;
   internetChargePaise: number;
   internetPlanName: string | null;
+  internetUsername?: string | null;
+  internetSpeed?: string | null;
   monthlyBillPaise: number;
   remainingDuePaise: number;
   invoiceStatus: string;
@@ -33,19 +35,28 @@ export interface CustomerListRow {
   } | null;
 }
 
-export const CustomersPage: React.FC<{ onNavigate: (route: string) => void }> = ({ onNavigate }) => {
+export const CustomersPage: React.FC<{
+  onNavigate: (route: string) => void;
+  initialService?: 'ALL' | 'CABLE' | 'INTERNET';
+}> = ({ onNavigate, initialService = 'ALL' }) => {
   const [customers, setCustomers] = useState<CustomerListRow[]>([]);
   const [areas, setAreas] = useState<string[]>([]);
   const [search, setSearch] = useState('');
-  const [service, setService] = useState('ALL');
+  const [service, setService] = useState<string>(initialService);
   const [area, setArea] = useState('ALL');
   const [status, setStatus] = useState('ALL');
   const [page, setPage] = useState(1);
   const [total, setTotal] = useState(0);
+  const [counts, setCounts] = useState({ all: 0, cable: 0, internet: 0 });
   const [totalPages, setTotalPages] = useState(1);
   const [loading, setLoading] = useState(true);
   const [exporting, setExporting] = useState(false);
   const [waCustomer, setWaCustomer] = useState<WhatsAppCustomerContext | null>(null);
+
+  useEffect(() => {
+    setService(initialService);
+    setPage(1);
+  }, [initialService]);
 
   useEffect(() => {
     apiFetch<{ areas: string[] }>('/api/customers/areas').then((r) => setAreas(r.areas)).catch(() => {});
@@ -61,26 +72,43 @@ export const CustomersPage: React.FC<{ onNavigate: (route: string) => void }> = 
       page: String(page),
       pageSize: '25',
     });
-    apiFetch<{ customers: CustomerListRow[]; total: number; totalPages: number }>(`/api/customers?${q.toString()}`)
+    apiFetch<{
+      customers: CustomerListRow[];
+      total: number;
+      totalPages: number;
+      counts?: { all: number; cable: number; internet: number };
+    }>(`/api/customers?${q.toString()}`)
       .then((res) => {
         setCustomers(res.customers);
         setTotal(res.total);
+        if (res.counts) setCounts(res.counts);
         setTotalPages(Math.max(1, res.totalPages));
       })
       .finally(() => setLoading(false));
   }, [search, service, area, status, page]);
 
+  const serviceQuerySuffix = service === 'CABLE' || service === 'INTERNET' ? `?service=${service}` : '';
+
   const handleExportMaster = async () => {
     setExporting(true);
     try {
-      await downloadFile('/api/customers/export', 'CableNet_Customer_Master.xlsx');
+      const fileName =
+        service === 'INTERNET'
+          ? 'CableNet_Internet_Customers.xlsx'
+          : service === 'CABLE'
+          ? 'CableNet_Cable_Customers.xlsx'
+          : 'CableNet_Customer_Master.xlsx';
+      await downloadFile(`/api/customers/export${serviceQuerySuffix}`, fileName);
     } finally {
       setExporting(false);
     }
   };
 
-  const columns = useMemo<LegacyColumnDef<CustomerListRow, unknown>[]>(
-    () => [
+  const columns = useMemo<LegacyColumnDef<CustomerListRow, unknown>[]>(() => {
+    const isCableOnly = service === 'CABLE';
+    const isInternetOnly = service === 'INTERNET';
+
+    return [
       {
         accessorKey: 'customerCode',
         header: 'ID',
@@ -91,15 +119,27 @@ export const CustomersPage: React.FC<{ onNavigate: (route: string) => void }> = 
       {
         accessorKey: 'name',
         header: 'Customer',
-        cell: ({ row }) => (
-          <div>
-            <div className="font-medium text-slate-900">{row.original.name}</div>
-            <div className="text-xs text-slate-500 font-mono">
-              {row.original.mobile}
-              {row.original.setTopBoxNo ? ` · Box: ${row.original.setTopBoxNo}` : ''}
+        cell: ({ row }) => {
+          const c = row.original;
+          const extra = isInternetOnly
+            ? c.internetUsername || c.internetPlanName || ''
+            : isCableOnly
+            ? c.setTopBoxNo
+              ? `Box: ${c.setTopBoxNo}`
+              : ''
+            : c.setTopBoxNo
+            ? `Box: ${c.setTopBoxNo}`
+            : c.internetUsername || '';
+          return (
+            <div>
+              <div className="font-medium text-slate-900">{c.name}</div>
+              <div className="text-xs text-slate-500 font-mono">
+                {c.mobile}
+                {extra ? ` · ${extra}` : ''}
+              </div>
             </div>
-          </div>
-        ),
+          );
+        },
       },
       {
         accessorKey: 'area',
@@ -108,9 +148,31 @@ export const CustomersPage: React.FC<{ onNavigate: (route: string) => void }> = 
       },
       {
         id: 'services',
-        header: 'Services',
+        header: isCableOnly ? 'Box No & Cable' : isInternetOnly ? 'Plan & Internet' : 'Services',
         cell: ({ row }) => {
           const c = row.original;
+          if (isCableOnly) {
+            return (
+              <div className="text-xs font-mono text-slate-700">
+                <div>{c.setTopBoxNo || '—'}</div>
+                <div className="text-slate-500">Cable {formatINR(c.cableChargePaise)}</div>
+              </div>
+            );
+          }
+          if (isInternetOnly) {
+            return (
+              <div className="text-xs text-slate-700">
+                <div className="font-medium">
+                  {c.internetPlanName || 'Broadband'}
+                  {c.internetSpeed ? ` (${c.internetSpeed})` : ''}
+                </div>
+                <div className="font-mono text-slate-500">
+                  {c.internetUsername ? `${c.internetUsername} · ` : ''}
+                  {formatINR(c.internetChargePaise)}
+                </div>
+              </div>
+            );
+          }
           const parts: string[] = [];
           if (c.cableEnabled) parts.push(`Cable ${formatINR(c.cableChargePaise)}`);
           if (c.internetEnabled) parts.push(`Net ${formatINR(c.internetChargePaise)}`);
@@ -119,12 +181,20 @@ export const CustomersPage: React.FC<{ onNavigate: (route: string) => void }> = 
       },
       {
         accessorKey: 'monthlyBillPaise',
-        header: 'Monthly Bill',
-        cell: ({ row }) => (
-          <span className="font-mono font-semibold text-slate-900 tabular-nums">
-            {formatINR(row.original.monthlyBillPaise)}
-          </span>
-        ),
+        header: isCableOnly ? 'Cable Charge' : isInternetOnly ? 'Internet Charge' : 'Monthly Bill',
+        cell: ({ row }) => {
+          const c = row.original;
+          const displayAmount = isCableOnly
+            ? c.cableChargePaise
+            : isInternetOnly
+            ? c.internetChargePaise
+            : c.monthlyBillPaise;
+          return (
+            <span className="font-mono font-semibold text-slate-900 tabular-nums">
+              {formatINR(displayAmount)}
+            </span>
+          );
+        },
       },
       {
         accessorKey: 'remainingDuePaise',
@@ -194,26 +264,39 @@ export const CustomersPage: React.FC<{ onNavigate: (route: string) => void }> = 
           );
         },
       },
-    ],
-    [onNavigate]
-  );
+    ];
+  }, [onNavigate, service]);
+
+  const pageTitle =
+    service === 'CABLE'
+      ? `Cable TV Customers (${total})`
+      : service === 'INTERNET'
+      ? `Internet Broadband Customers (${total})`
+      : `All Customers (${total})`;
+
+  const pageDesc =
+    service === 'CABLE'
+      ? 'Dedicated Cable TV subscriber list, Set-Top Box numbers, and Cable billing'
+      : service === 'INTERNET'
+      ? 'Dedicated Internet Broadband subscriber list, PPPoE usernames, speeds, and plans'
+      : 'Combined Cable TV & Internet subscribers, pricing, and statuses';
 
   return (
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h1 className="text-xl font-bold text-slate-900">Customer Master ({total})</h1>
-          <p className="text-xs text-slate-500 mt-0.5">Manage Cable TV &amp; Internet subscribers, pricing, and statuses</p>
+          <h1 className="text-xl font-bold text-slate-900">{pageTitle}</h1>
+          <p className="text-xs text-slate-500 mt-0.5">{pageDesc}</p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            onClick={() => onNavigate('/owner/customers/import')}
+            onClick={() => onNavigate(`/owner/customers/import${serviceQuerySuffix}`)}
             className="inline-flex items-center gap-2 px-3 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer"
           >
             <FileSpreadsheet className="w-4 h-4 text-emerald-700" />
-            Import Excel
+            {service === 'INTERNET' ? 'Import Internet Excel/CSV' : service === 'CABLE' ? 'Import Cable Excel/CSV' : 'Import Excel'}
           </button>
           <button
             type="button"
@@ -226,13 +309,45 @@ export const CustomersPage: React.FC<{ onNavigate: (route: string) => void }> = 
           </button>
           <button
             type="button"
-            onClick={() => onNavigate('/owner/customers/new')}
+            onClick={() => onNavigate(`/owner/customers/new${serviceQuerySuffix}`)}
             className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-blue-700 rounded-lg hover:bg-blue-800 cursor-pointer"
           >
             <Plus className="w-4 h-4" />
-            Add Customer
+            {service === 'INTERNET' ? 'Add Internet Customer' : service === 'CABLE' ? 'Add Cable Customer' : 'Add Customer'}
           </button>
         </div>
+      </div>
+
+      {/* Dedicated Service Section Tabs */}
+      <div className="bg-white border border-slate-200 rounded-xl p-2 flex flex-wrap items-center gap-1.5">
+        {[
+          { id: 'CABLE', label: `Cable TV (${counts.cable})`, Icon: Tv },
+          { id: 'INTERNET', label: `Internet Broadband (${counts.internet})`, Icon: Wifi },
+          { id: 'ALL', label: `All Services (${counts.all})`, Icon: Layers },
+        ].map((tab) => {
+          const Icon = tab.Icon;
+          const active = service === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => {
+                setService(tab.id);
+                setPage(1);
+              }}
+              className={`inline-flex items-center gap-2 px-3.5 py-2 text-xs font-semibold rounded-lg transition-colors cursor-pointer ${
+                active
+                  ? tab.id === 'INTERNET'
+                    ? 'bg-blue-700 text-white'
+                    : 'bg-slate-900 text-white'
+                  : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+              }`}
+            >
+              <Icon className="w-3.5 h-3.5" />
+              {tab.label}
+            </button>
+          );
+        })}
       </div>
 
       {/* Filters */}
@@ -243,7 +358,11 @@ export const CustomersPage: React.FC<{ onNavigate: (route: string) => void }> = 
             type="text"
             value={search}
             onChange={(e) => { setSearch(e.target.value); setPage(1); }}
-            placeholder="Search by ID, name, Box No, mobile, area..."
+            placeholder={
+              service === 'INTERNET'
+                ? 'Search by ID, name, username, plan, mobile, area...'
+                : 'Search by ID, name, Box No, mobile, area...'
+            }
             className="w-full pl-9 pr-3 py-2 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-700/20"
           />
         </div>
@@ -287,16 +406,31 @@ export const CustomersPage: React.FC<{ onNavigate: (route: string) => void }> = 
         data={customers}
         columns={columns}
         loading={loading}
-        emptyTitle="No customers match your filter"
-        emptyDescription="Try clearing search filters or import customers from your Excel spreadsheet."
+        emptyTitle={service === 'INTERNET' ? 'No Internet Broadband customers yet' : 'No customers match your filter'}
+        emptyDescription={
+          service === 'INTERNET'
+            ? 'Import your separate Internet customer CSV/Excel file or add an Internet subscriber directly.'
+            : 'Try clearing search filters or import customers from your Excel spreadsheet.'
+        }
         emptyAction={
-          <button
-            type="button"
-            onClick={() => onNavigate('/owner/customers/new')}
-            className="px-4 py-2 text-xs font-semibold text-white bg-blue-700 rounded-lg hover:bg-blue-800 cursor-pointer"
-          >
-            Add First Customer
-          </button>
+          <div className="flex flex-wrap items-center justify-center gap-2">
+            {service === 'INTERNET' && (
+              <button
+                type="button"
+                onClick={() => onNavigate('/owner/customers/import?service=INTERNET')}
+                className="px-4 py-2 text-xs font-semibold text-white bg-emerald-700 rounded-lg hover:bg-emerald-800 cursor-pointer"
+              >
+                Import Internet CSV / Excel
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => onNavigate(`/owner/customers/new${serviceQuerySuffix}`)}
+              className="px-4 py-2 text-xs font-semibold text-white bg-blue-700 rounded-lg hover:bg-blue-800 cursor-pointer"
+            >
+              {service === 'INTERNET' ? 'Add Internet Customer' : 'Add First Customer'}
+            </button>
+          </div>
         }
         onRowClick={(c) => onNavigate(`/owner/customers/${c.id}`)}
       />

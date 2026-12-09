@@ -442,7 +442,7 @@ export async function finalizeMonthEndClosing(accountingMonth: string, ownerId: 
     );
 
     return result;
-  });
+  }, { maxWait: 10000, timeout: 60000 });
 
   try {
     const { enqueueGoogleSheetsSync } = await import('./googleSheetsService.ts');

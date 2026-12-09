@@ -1,10 +1,12 @@
 import React, { useEffect, useState } from 'react';
-import { ArrowLeft, CalendarClock, IndianRupee, MapPin, MessageSquare, Phone, Search } from 'lucide-react';
+import { ArrowLeft, CalendarClock, IndianRupee, Layers, MapPin, MessageSquare, Phone, Search, Tv, Wifi } from 'lucide-react';
 import { apiFetch } from '../../lib/api.ts';
 import { formatDateDDMMYYYY, formatDateTimeIST, formatINR, getISTParts } from '../../shared/date.ts';
 import { type WhatsAppCustomerContext } from '../../shared/whatsapp.ts';
 import { StatusText } from '../../components/ui/StatusText.tsx';
 import { WhatsAppComposerModal } from '../../components/WhatsAppComposerModal.tsx';
+
+type ServiceFilter = 'ALL' | 'CABLE' | 'INTERNET';
 
 interface WorkerCustomer {
   id: number;
@@ -12,11 +14,16 @@ interface WorkerCustomer {
   name: string;
   mobile: string;
   setTopBoxNo?: string | null;
+  internetPlanName?: string | null;
+  internetUsername?: string | null;
+  internetSpeed?: string | null;
   area: string;
   address: string;
   status: string;
   cableEnabled?: boolean;
+  cableChargePaise?: number;
   internetEnabled?: boolean;
+  internetChargePaise?: number;
   monthlyBillPaise: number;
   remainingDuePaise: number;
   invoiceStatus: string;
@@ -32,9 +39,11 @@ interface WorkerCustomer {
 
 export const WorkerCustomerSearch: React.FC<{ onNavigate: (path: string) => void }> = ({ onNavigate }) => {
   const [search, setSearch] = useState('');
+  const [service, setService] = useState<ServiceFilter>('ALL');
   const [area, setArea] = useState('ALL');
   const [areas, setAreas] = useState<string[]>([]);
   const [customers, setCustomers] = useState<WorkerCustomer[]>([]);
+  const [counts, setCounts] = useState({ all: 0, cable: 0, internet: 0 });
   const [loading, setLoading] = useState(true);
   const [waCustomer, setWaCustomer] = useState<WhatsAppCustomerContext | null>(null);
 
@@ -44,22 +53,60 @@ export const WorkerCustomerSearch: React.FC<{ onNavigate: (path: string) => void
 
   useEffect(() => {
     setLoading(true);
-    const q = new URLSearchParams({ search, area, pageSize: '50' });
-    apiFetch<{ customers: WorkerCustomer[] }>(`/api/customers?${q.toString()}`)
-      .then((r) => setCustomers(r.customers))
+    const q = new URLSearchParams({ search, service, area, pageSize: '50' });
+    apiFetch<{
+      customers: WorkerCustomer[];
+      counts?: { all: number; cable: number; internet: number };
+    }>(`/api/customers?${q.toString()}`)
+      .then((r) => {
+        setCustomers(r.customers);
+        if (r.counts) setCounts(r.counts);
+      })
       .finally(() => setLoading(false));
-  }, [search, area]);
+  }, [search, service, area]);
 
   return (
     <div className="space-y-4">
       <div className="bg-white border border-slate-200 rounded-2xl p-4 space-y-3">
+        <div className="flex flex-wrap items-center gap-1.5">
+          {[
+            { id: 'ALL' as const, label: `All (${counts.all})`, Icon: Layers },
+            { id: 'CABLE' as const, label: `Cable TV (${counts.cable})`, Icon: Tv },
+            { id: 'INTERNET' as const, label: `Internet (${counts.internet})`, Icon: Wifi },
+          ].map((tab) => {
+            const Icon = tab.Icon;
+            const active = service === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setService(tab.id)}
+                className={`min-h-[38px] inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-xl cursor-pointer ${
+                  active
+                    ? tab.id === 'INTERNET'
+                      ? 'bg-blue-700 text-white'
+                      : 'bg-slate-900 text-white'
+                    : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                }`}
+              >
+                <Icon className="w-3.5 h-3.5" />
+                {tab.label}
+              </button>
+            );
+          })}
+        </div>
+
         <div className="relative">
           <Search className="w-5 h-5 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
           <input
             type="text"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            placeholder="Search customer name, Box No, ID, or mobile..."
+            placeholder={
+              service === 'INTERNET'
+                ? 'Search customer name, username, plan, ID, or mobile...'
+                : 'Search customer name, Box No, ID, or mobile...'
+            }
             className="w-full min-h-[48px] pl-11 pr-4 text-base border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-700/20"
           />
         </div>
@@ -77,7 +124,9 @@ export const WorkerCustomerSearch: React.FC<{ onNavigate: (path: string) => void
         {loading ? (
           <div className="p-6 text-center text-xs text-slate-500">Searching customers...</div>
         ) : customers.length === 0 ? (
-          <div className="p-8 text-center text-xs text-slate-500">No customers match your search.</div>
+          <div className="p-8 text-center text-xs text-slate-500">
+            {service === 'INTERNET' ? 'No Internet Broadband customers yet.' : 'No customers match your search.'}
+          </div>
         ) : (
           customers.map((c) => {
             const serviceLabel =
@@ -92,13 +141,16 @@ export const WorkerCustomerSearch: React.FC<{ onNavigate: (path: string) => void
                   onClick={() => onNavigate(`/worker/customers/${c.id}`)}
                   className="min-w-0 flex-1 cursor-pointer"
                 >
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <span className="font-semibold text-sm text-slate-900 truncate">{c.name}</span>
                     <span className="font-mono text-xs text-slate-500">{c.customerCode}</span>
+                    <span className="text-[11px] font-semibold text-blue-700">{serviceLabel}</span>
                   </div>
                   <p className="text-xs text-slate-500 mt-0.5 font-mono">
                     {c.mobile} · {c.area}
                     {c.setTopBoxNo ? ` · Box ${c.setTopBoxNo}` : ''}
+                    {c.internetUsername ? ` · User ${c.internetUsername}` : ''}
+                    {c.internetPlanName ? ` · ${c.internetPlanName}` : ''}
                   </p>
                   <p className="text-xs mt-1">
                     Bill: <span className="font-mono font-semibold">{formatINR(c.monthlyBillPaise)}</span> · Due:{' '}
@@ -189,9 +241,13 @@ export const WorkerCustomerDetail: React.FC<{
       status: string;
       cableEnabled: boolean;
       cableChargePaise: number;
+      setTopBoxNo?: string | null;
+      cableConnectionNo?: string | null;
       internetEnabled: boolean;
       internetChargePaise: number;
       internetPlanName: string | null;
+      internetSpeed?: string | null;
+      internetUsername?: string | null;
       whatsappConsent?: boolean;
       lastPaymentDate?: string | null;
       nextPaymentDueDate?: string | null;
@@ -253,6 +309,33 @@ export const WorkerCustomerDetail: React.FC<{
         <div className="flex items-start gap-2 text-slate-700">
           <MapPin className="w-4 h-4 text-slate-400 mt-0.5 shrink-0" />
           <span>{c.address} ({c.area})</span>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-slate-100 text-xs">
+          <div className={`p-3 rounded-xl border ${c.cableEnabled ? 'bg-slate-50 border-slate-200' : 'bg-slate-50/40 border-slate-100 text-slate-400'}`}>
+            <div className="flex items-center justify-between font-semibold">
+              <span>Cable TV Service</span>
+              <span className="font-mono">{c.cableEnabled ? formatINR(c.cableChargePaise) : 'Off'}</span>
+            </div>
+            {c.cableEnabled && (
+              <p className="font-mono text-slate-600 mt-1">
+                {c.setTopBoxNo ? `Box: ${c.setTopBoxNo}` : c.cableConnectionNo ? `Conn: ${c.cableConnectionNo}` : 'Active'}
+              </p>
+            )}
+          </div>
+          <div className={`p-3 rounded-xl border ${c.internetEnabled ? 'bg-blue-50/60 border-blue-200' : 'bg-slate-50/40 border-slate-100 text-slate-400'}`}>
+            <div className="flex items-center justify-between font-semibold">
+              <span>Internet Broadband</span>
+              <span className="font-mono">{c.internetEnabled ? formatINR(c.internetChargePaise) : 'Off'}</span>
+            </div>
+            {c.internetEnabled && (
+              <p className="text-slate-700 mt-1">
+                {c.internetPlanName || 'Broadband'}
+                {c.internetSpeed ? ` (${c.internetSpeed})` : ''}
+                {c.internetUsername ? ` · ${c.internetUsername}` : ''}
+              </p>
+            )}
+          </div>
         </div>
 
         <div className="border-t border-slate-100 pt-3 space-y-1.5">
@@ -382,12 +465,17 @@ export const WorkerCustomerDetail: React.FC<{
 };
 
 export const WorkerPendingCollections: React.FC<{ onNavigate: (path: string) => void }> = ({ onNavigate }) => {
+  const [service, setService] = useState<ServiceFilter>('ALL');
   const [records, setRecords] = useState<Array<{
     customerId: number;
     customerCode: string;
     customerName: string;
     mobile: string;
     area: string;
+    cableEnabled?: boolean;
+    internetEnabled?: boolean;
+    setTopBoxNo?: string | null;
+    internetPlanName?: string | null;
     remainingDuePaise: number;
     lastPaymentDate: string;
     lastPaymentAmountPaise?: number | null;
@@ -397,6 +485,13 @@ export const WorkerPendingCollections: React.FC<{ onNavigate: (path: string) => 
     dueDate: string;
     status: string;
   }>>([]);
+  const [serviceBreakdown, setServiceBreakdown] = useState({
+    allCount: 0,
+    cableCount: 0,
+    internetCount: 0,
+    cableOutstandingPaise: 0,
+    internetOutstandingPaise: 0,
+  });
   const [upcomingDue, setUpcomingDue] = useState<Array<{
     id: number;
     customerCode: string;
@@ -419,17 +514,24 @@ export const WorkerPendingCollections: React.FC<{ onNavigate: (path: string) => 
   const [waCustomer, setWaCustomer] = useState<WhatsAppCustomerContext | null>(null);
 
   useEffect(() => {
+    setLoading(true);
     const m = getISTParts().yearMonth;
     Promise.all([
-      apiFetch<{ records: typeof records }>(`/api/ledger/outstanding?month=${m}&filter=ALL_OUTSTANDING&sortBy=highest_due`),
-      apiFetch<{ upcomingCollectionDue: typeof upcomingDue }>('/api/whatsapp/rolling-due-reminders').catch(() => ({ upcomingCollectionDue: [] })),
+      apiFetch<{
+        records: typeof records;
+        serviceBreakdown?: typeof serviceBreakdown;
+      }>(`/api/ledger/outstanding?month=${m}&filter=ALL_OUTSTANDING&sortBy=highest_due&service=${service}`),
+      apiFetch<{ upcomingCollectionDue: typeof upcomingDue }>(`/api/whatsapp/rolling-due-reminders?service=${service}`).catch(() => ({
+        upcomingCollectionDue: [],
+      })),
     ])
       .then(([outRes, rollingRes]) => {
         setRecords(outRes.records || []);
+        if (outRes.serviceBreakdown) setServiceBreakdown(outRes.serviceBreakdown);
         setUpcomingDue(rollingRes?.upcomingCollectionDue || []);
       })
       .finally(() => setLoading(false));
-  }, []);
+  }, [service]);
 
   const filteredRecords = records.filter((r) => {
     if (filterMode === 'HAS_PREV') return r.lastPaymentDate && r.lastPaymentDate !== '—';
@@ -463,6 +565,45 @@ export const WorkerPendingCollections: React.FC<{ onNavigate: (path: string) => 
               {f.label}
             </button>
           ))}
+        </div>
+      </div>
+
+      {/* Cable TV vs Internet Pending Switcher */}
+      <div className="bg-white border border-slate-200 rounded-2xl p-3 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-1.5">
+          {[
+            { id: 'ALL' as const, label: `All (${serviceBreakdown.allCount})`, Icon: Layers },
+            { id: 'CABLE' as const, label: `Cable TV (${serviceBreakdown.cableCount})`, Icon: Tv },
+            { id: 'INTERNET' as const, label: `Internet (${serviceBreakdown.internetCount})`, Icon: Wifi },
+          ].map((tab) => {
+            const Icon = tab.Icon;
+            const active = service === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setService(tab.id)}
+                className={`min-h-[36px] inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-xl cursor-pointer ${
+                  active
+                    ? tab.id === 'INTERNET'
+                      ? 'bg-blue-700 text-white'
+                      : 'bg-slate-900 text-white'
+                    : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                }`}
+              >
+                <Icon className="w-3.5 h-3.5" />
+                {tab.label}
+              </button>
+            );
+          })}
+        </div>
+        <div className="flex flex-wrap items-center gap-3 text-xs font-mono">
+          <span>
+            Cable Due: <strong className="text-red-700">{formatINR(serviceBreakdown.cableOutstandingPaise)}</strong>
+          </span>
+          <span>
+            Internet Due: <strong className="text-blue-700">{formatINR(serviceBreakdown.internetOutstandingPaise)}</strong>
+          </span>
         </div>
       </div>
 
@@ -553,7 +694,16 @@ export const WorkerPendingCollections: React.FC<{ onNavigate: (path: string) => 
                   <span className="font-semibold text-sm text-slate-900 truncate">{r.customerName}</span>
                   <StatusText status={r.status} />
                 </div>
-                <p className="text-xs text-slate-500 font-mono">{r.customerCode} · {r.area} · {r.mobile}</p>
+                <p className="text-xs text-slate-500 font-mono">
+                  {r.customerCode} · {r.area} · {r.mobile}
+                  {r.cableEnabled && r.internetEnabled
+                    ? ' · Cable + Internet'
+                    : r.internetEnabled
+                    ? ' · Internet'
+                    : r.cableEnabled
+                    ? ' · Cable TV'
+                    : ''}
+                </p>
                 <p className="text-xs text-slate-600 mt-1">
                   Previous Payment:{' '}
                   <span className="font-mono font-medium">

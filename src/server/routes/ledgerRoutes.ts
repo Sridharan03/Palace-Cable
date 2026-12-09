@@ -18,6 +18,8 @@ router.get('/monthly', requireAuth, requireRole('OWNER'), async (req, res) => {
   const month = String(req.query.month || getISTParts().yearMonth);
   const search = String(req.query.search || '').trim().toLowerCase();
   const statusFilter = String(req.query.status || 'ALL');
+  const serviceRaw = String(req.query.service || 'ALL').toUpperCase();
+  const service = serviceRaw === 'CABLE' || serviceRaw === 'INTERNET' ? serviceRaw : 'ALL';
 
   const [customers, invoices, credits] = await Promise.all([
     prisma.customer.findMany({
@@ -59,6 +61,11 @@ router.get('/monthly', requireAuth, requireRole('OWNER'), async (req, res) => {
       mobile: c.mobile,
       area: c.area,
       customerStatus: c.status,
+      cableEnabled: c.cableEnabled,
+      internetEnabled: c.internetEnabled,
+      setTopBoxNo: c.setTopBoxNo,
+      internetPlanName: c.internetPlanName,
+      internetUsername: c.internetUsername,
       invoiceId: inv?.id ?? null,
       invoiceNumber: inv?.invoiceNumber ?? null,
       openingBalancePaise: opening,
@@ -81,20 +88,38 @@ router.get('/monthly', requireAuth, requireRole('OWNER'), async (req, res) => {
         r.customerName.toLowerCase().includes(search) ||
         r.customerCode.toLowerCase().includes(search) ||
         r.mobile.includes(search) ||
-        r.area.toLowerCase().includes(search)
+        r.area.toLowerCase().includes(search) ||
+        (r.setTopBoxNo || '').toLowerCase().includes(search) ||
+        (r.internetUsername || '').toLowerCase().includes(search)
     );
   }
   if (statusFilter !== 'ALL') {
     rows = rows.filter((r) => r.status === statusFilter);
   }
 
+  const counts = {
+    all: rows.length,
+    cable: rows.filter((r) => r.cableEnabled).length,
+    internet: rows.filter((r) => r.internetEnabled).length,
+  };
+
+  if (service === 'CABLE') {
+    rows = rows.filter((r) => r.cableEnabled);
+  } else if (service === 'INTERNET') {
+    rows = rows.filter((r) => r.internetEnabled);
+  }
+
   return res.json({
+    service,
     accountingMonth: month,
     monthLabel: formatMonthLabel(month),
     rows,
+    counts,
     totals: {
       openingPaise: rows.reduce((s, r) => s + r.openingBalancePaise, 0),
       billedPaise: rows.reduce((s, r) => s + r.currentBillPaise, 0),
+      cableTotalPaise: rows.reduce((s, r) => s + r.cableChargePaise, 0),
+      internetTotalPaise: rows.reduce((s, r) => s + r.internetChargePaise, 0),
       payablePaise: rows.reduce((s, r) => s + r.totalPayablePaise, 0),
       paidPaise: rows.reduce((s, r) => s + r.totalPaidPaise, 0),
       remainingPaise: rows.reduce((s, r) => s + r.remainingDuePaise, 0),
@@ -110,6 +135,8 @@ router.get('/outstanding', requireAuth, async (req, res) => {
   const area = String(req.query.area || 'ALL');
   const search = String(req.query.search || '').trim().toLowerCase();
   const sortBy = String(req.query.sortBy || 'highest_due');
+  const serviceRaw = String(req.query.service || 'ALL').toUpperCase();
+  const service = serviceRaw === 'CABLE' || serviceRaw === 'INTERNET' ? serviceRaw : 'ALL';
 
   const [invoices, lastPayments, credits] = await Promise.all([
     prisma.invoice.findMany({
@@ -150,6 +177,13 @@ router.get('/outstanding', requireAuth, async (req, res) => {
       mobile: inv.customer.mobile,
       area: inv.customer.area,
       address: inv.customer.address,
+      cableEnabled: inv.customer.cableEnabled,
+      internetEnabled: inv.customer.internetEnabled,
+      cableChargePaise: inv.cableChargePaise,
+      internetChargePaise: inv.internetChargePaise,
+      setTopBoxNo: inv.customer.setTopBoxNo,
+      internetPlanName: inv.customer.internetPlanName,
+      internetUsername: inv.customer.internetUsername,
       monthlyAmountPaise: inv.currentBillPaise,
       previousDuePaise: inv.openingBalancePaise,
       totalPayablePaise: inv.totalPayablePaise,
@@ -173,7 +207,9 @@ router.get('/outstanding', requireAuth, async (req, res) => {
         r.customerName.toLowerCase().includes(search) ||
         r.customerCode.toLowerCase().includes(search) ||
         r.mobile.includes(search) ||
-        r.area.toLowerCase().includes(search)
+        r.area.toLowerCase().includes(search) ||
+        (r.setTopBoxNo || '').toLowerCase().includes(search) ||
+        (r.internetUsername || '').toLowerCase().includes(search)
     );
   }
 
@@ -184,6 +220,34 @@ router.get('/outstanding', requireAuth, async (req, res) => {
   else if (filter === 'PAID') list = list.filter((r) => r.status === 'PAID');
   else if (filter === 'CREDIT') list = list.filter((r) => r.creditBalancePaise > 0);
 
+  const cableRows = list.filter((r) => r.cableEnabled);
+  const internetRows = list.filter((r) => r.internetEnabled);
+
+  const calcServiceOutstanding = (rows: typeof list, svc: 'CABLE' | 'INTERNET') =>
+    rows.reduce((s, r) => {
+      if (svc === 'CABLE') {
+        if (!r.internetEnabled) return s + r.remainingDuePaise;
+        const tot = r.cableChargePaise + r.internetChargePaise;
+        return s + (tot > 0 ? Math.round((r.remainingDuePaise * r.cableChargePaise) / tot) : Math.round(r.remainingDuePaise / 2));
+      } else {
+        if (!r.cableEnabled) return s + r.remainingDuePaise;
+        const tot = r.cableChargePaise + r.internetChargePaise;
+        const cShare = tot > 0 ? Math.round((r.remainingDuePaise * r.cableChargePaise) / tot) : Math.round(r.remainingDuePaise / 2);
+        return s + (r.remainingDuePaise - cShare);
+      }
+    }, 0);
+
+  const serviceBreakdown = {
+    allCount: list.length,
+    cableCount: cableRows.length,
+    internetCount: internetRows.length,
+    cableOutstandingPaise: calcServiceOutstanding(cableRows, 'CABLE'),
+    internetOutstandingPaise: calcServiceOutstanding(internetRows, 'INTERNET'),
+  };
+
+  if (service === 'CABLE') list = cableRows;
+  else if (service === 'INTERNET') list = internetRows;
+
   if (sortBy === 'highest_due') {
     list.sort((a, b) => b.remainingDuePaise - a.remainingDuePaise);
   } else {
@@ -191,9 +255,11 @@ router.get('/outstanding', requireAuth, async (req, res) => {
   }
 
   return res.json({
+    service,
     accountingMonth: month,
     monthLabel: formatMonthLabel(month),
     records: list,
+    serviceBreakdown,
     totalOutstandingPaise: list.reduce((s, r) => s + r.remainingDuePaise, 0),
   });
 });

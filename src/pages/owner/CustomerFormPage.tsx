@@ -14,9 +14,10 @@ interface ServicePlan {
 
 export const CustomerFormPage: React.FC<{
   customerId?: number;
+  initialService?: 'ALL' | 'CABLE' | 'INTERNET';
   onSaved: (id: number) => void;
   onCancel: () => void;
-}> = ({ customerId, onSaved, onCancel }) => {
+}> = ({ customerId, initialService = 'ALL', onSaved, onCancel }) => {
   const isEdit = Boolean(customerId);
   const [plans, setPlans] = useState<ServicePlan[]>([]);
   const [loading, setLoading] = useState(isEdit);
@@ -32,12 +33,12 @@ export const CustomerFormPage: React.FC<{
   const [status, setStatus] = useState<'ACTIVE' | 'INACTIVE' | 'SUSPENDED' | 'DISCONNECTED'>('ACTIVE');
   const [remarks, setRemarks] = useState('');
 
-  const [cableEnabled, setCableEnabled] = useState(true);
+  const [cableEnabled, setCableEnabled] = useState(initialService !== 'INTERNET');
   const [cableChargeRupees, setCableChargeRupees] = useState(250);
   const [cableConnectionNo, setCableConnectionNo] = useState('');
   const [setTopBoxNo, setSetTopBoxNo] = useState('');
 
-  const [internetEnabled, setInternetEnabled] = useState(false);
+  const [internetEnabled, setInternetEnabled] = useState(initialService === 'INTERNET');
   const [internetChargeRupees, setInternetChargeRupees] = useState(500);
   const [internetUsername, setInternetUsername] = useState('');
   const [internetPlanName, setInternetPlanName] = useState('');

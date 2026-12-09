@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import multer from 'multer';
 import { z } from 'zod';
-import { getPrisma } from '../db.ts';
+import { ciContains, getPrisma } from '../db.ts';
 import { requireAuth, requireRole, type AuthedRequest } from '../auth.ts';
 import { writeAuditLog } from '../audit.ts';
 import { getISTParts, rupeesToPaise } from '../../shared/date.ts';
@@ -51,17 +51,23 @@ router.get('/areas', requireAuth, async (_req, res) => {
   return res.json({ areas: rows.map((r) => r.area) });
 });
 
-router.get('/import-template', requireAuth, requireRole('OWNER'), async (_req, res) => {
-  const buf = await generateCustomerImportTemplate();
+router.get('/import-template', requireAuth, requireRole('OWNER'), async (req, res) => {
+  const svcRaw = String(req.query.service || 'ALL').toUpperCase();
+  const svc = svcRaw === 'CABLE' || svcRaw === 'INTERNET' ? svcRaw : 'ALL';
+  const buf = await generateCustomerImportTemplate(svc);
+  const suffix = svc === 'INTERNET' ? 'Internet_' : svc === 'CABLE' ? 'Cable_' : '';
   res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
-  res.setHeader('Content-Disposition', 'attachment; filename="CableNet_Customer_Import_Template.xlsx"');
+  res.setHeader('Content-Disposition', `attachment; filename="CableNet_${suffix}Import_Template.xlsx"`);
   return res.send(buf);
 });
 
-router.get('/export', requireAuth, requireRole('OWNER'), async (_req, res) => {
-  const buf = await generateCustomerMasterExport();
+router.get('/export', requireAuth, requireRole('OWNER'), async (req, res) => {
+  const svcRaw = String(req.query.service || 'ALL').toUpperCase();
+  const svc = svcRaw === 'CABLE' || svcRaw === 'INTERNET' ? svcRaw : 'ALL';
+  const buf = await generateCustomerMasterExport(svc);
+  const suffix = svc === 'INTERNET' ? 'Internet_Customers' : svc === 'CABLE' ? 'Cable_Customers' : 'Customer_Master';
   res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
-  res.setHeader('Content-Disposition', 'attachment; filename="CableNet_Customer_Master.xlsx"');
+  res.setHeader('Content-Disposition', `attachment; filename="CableNet_${suffix}.xlsx"`);
   return res.send(buf);
 });
 
@@ -89,17 +95,18 @@ router.post('/import/validate', requireAuth, requireRole('OWNER'), async (req, r
   const bodySchema = z.object({
     mapping: z.record(z.string(), z.string()),
     rows: z.array(z.record(z.string(), z.unknown())),
+    importServiceMode: z.enum(['AUTO', 'CABLE', 'INTERNET']).optional().default('AUTO'),
   });
   const parsed = bodySchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'Invalid import validation payload' });
 
-  const { mapping, rows } = parsed.data;
+  const { mapping, rows, importServiceMode } = parsed.data;
   const existing = await prisma.customer.findMany({
     where: { isDeleted: false },
     select: { customerCode: true, mobile: true },
   });
   const existingCodes = new Set(existing.map((e) => e.customerCode.toUpperCase()));
-  const existingMobiles = new Set(existing.map((e) => e.mobile.replace(/\D/g, '').slice(-10)));
+  const existingMobiles = new Set(existing.map((e) => e.mobile.replace(/\D/g, '').slice(-10)).filter((m) => m.length === 10));
   const seenCodes = new Set<string>();
   const seenMobiles = new Set<string>();
 
@@ -109,34 +116,69 @@ router.post('/import/validate', requireAuth, requireRole('OWNER'), async (req, r
     return String(row[col] ?? '').trim();
   };
 
+  const parseRupeeAmount = (raw: string): number => {
+    const cleaned = raw.replace(/[₹,\s]/g, '').trim();
+    if (!cleaned) return 0;
+    const n = Number(cleaned);
+    return Number.isFinite(n) ? n : NaN;
+  };
+
   const validatedRows = rows.map((row, idx) => {
     const customerCode = getField(row, 'customerCode').toUpperCase();
     const name = getField(row, 'name');
-    const mobileRaw = getField(row, 'mobile').replace(/\D/g, '');
-    const mobile = mobileRaw.length > 10 ? mobileRaw.slice(-10) : mobileRaw;
+    const mobileRawText = getField(row, 'mobile');
+    const mobileRaw = mobileRawText.replace(/\D/g, '');
+    const mobile =
+      mobileRaw.length === 0
+        ? 'Not Provided'
+        : mobileRaw.length > 10
+        ? mobileRaw.slice(-10)
+        : mobileRaw;
     const alternateMobile = getField(row, 'alternateMobile');
     const address = getField(row, 'address') || 'Address Not Provided';
     const area = getField(row, 'area') || 'General';
     const statusRaw = (getField(row, 'status') || 'ACTIVE').toUpperCase();
-    const status = ['ACTIVE', 'INACTIVE', 'SUSPENDED', 'DISCONNECTED'].includes(statusRaw) ? statusRaw : 'ACTIVE';
+    const status =
+      statusRaw === 'DA' || statusRaw === 'DISCONNECTED'
+        ? 'DISCONNECTED'
+        : ['ACTIVE', 'INACTIVE', 'SUSPENDED', 'DISCONNECTED'].includes(statusRaw)
+        ? statusRaw
+        : 'ACTIVE';
 
     const cableRaw = getField(row, 'cableEnabled').toUpperCase();
-    const cableChargeNum = Number(getField(row, 'cableCharge') || '0');
-    const cableEnabled = cableRaw === 'YES' || cableRaw === 'TRUE' || cableRaw === '1' || cableChargeNum > 0;
+    let cableChargeNum = parseRupeeAmount(getField(row, 'cableCharge'));
+    let cableEnabled = cableRaw === 'YES' || cableRaw === 'TRUE' || cableRaw === '1' || (Number.isFinite(cableChargeNum) && cableChargeNum > 0);
 
     const netRaw = getField(row, 'internetEnabled').toUpperCase();
-    const internetChargeNum = Number(getField(row, 'internetCharge') || '0');
-    const internetEnabled = netRaw === 'YES' || netRaw === 'TRUE' || netRaw === '1' || internetChargeNum > 0;
+    let internetChargeNum = parseRupeeAmount(getField(row, 'internetCharge'));
+    let internetEnabled = netRaw === 'YES' || netRaw === 'TRUE' || netRaw === '1' || (Number.isFinite(internetChargeNum) && internetChargeNum > 0);
 
-    const openingNum = Number(getField(row, 'openingBalance') || '0');
+    if (importServiceMode === 'INTERNET') {
+      cableEnabled = false;
+      cableChargeNum = 0;
+      internetEnabled = true;
+    } else if (importServiceMode === 'CABLE') {
+      internetEnabled = false;
+      internetChargeNum = 0;
+      cableEnabled = true;
+    }
+
+    const openingNum = parseRupeeAmount(getField(row, 'openingBalance'));
     const consentRaw = getField(row, 'whatsappConsent').toUpperCase();
     const whatsappConsent = consentRaw === 'YES' || consentRaw === 'TRUE' || consentRaw === '1' || consentRaw === 'OPTED_IN';
 
     const errors: string[] = [];
     const warnings: string[] = [];
 
+    const normalizedName = name.replace(/\s+/g, ' ').trim().toUpperCase();
+    const isSummaryRow = ['TOTAL', 'GRAND TOTAL', 'SUBTOTAL', 'SUB TOTAL', 'SUM'].includes(normalizedName);
     if (!name || name.length < 2) errors.push('Missing customer name');
-    if (!mobile || mobile.length !== 10) errors.push('Mobile must be 10 digits');
+    else if (isSummaryRow) errors.push('Summary/Total row excluded automatically');
+    if (mobile === 'Not Provided') {
+      warnings.push('No mobile number — saved as Not Provided');
+    } else if (mobile.length !== 10) {
+      errors.push('Mobile must be 10 digits or left blank');
+    }
     if (!Number.isFinite(cableChargeNum) || cableChargeNum < 0) errors.push('Invalid cable charge');
     if (!Number.isFinite(internetChargeNum) || internetChargeNum < 0) errors.push('Invalid internet charge');
     if (!Number.isFinite(openingNum) || openingNum < 0) errors.push('Invalid opening balance');
@@ -168,13 +210,13 @@ router.post('/import/validate', requireAuth, requireRole('OWNER'), async (req, r
       status,
       cableEnabled,
       cableChargeRupees: Number.isFinite(cableChargeNum) ? cableChargeNum : 0,
-      cableConnectionNo: getField(row, 'cableConnectionNo'),
-      setTopBoxNo: getField(row, 'setTopBoxNo'),
+      cableConnectionNo: importServiceMode === 'INTERNET' ? '' : getField(row, 'cableConnectionNo'),
+      setTopBoxNo: importServiceMode === 'INTERNET' ? '' : getField(row, 'setTopBoxNo'),
       internetEnabled,
       internetChargeRupees: Number.isFinite(internetChargeNum) ? internetChargeNum : 0,
-      internetUsername: getField(row, 'internetUsername'),
-      internetPlanName: getField(row, 'internetPlanName'),
-      internetSpeed: getField(row, 'internetSpeed'),
+      internetUsername: importServiceMode === 'CABLE' ? '' : getField(row, 'internetUsername'),
+      internetPlanName: importServiceMode === 'CABLE' ? '' : getField(row, 'internetPlanName'),
+      internetSpeed: importServiceMode === 'CABLE' ? '' : getField(row, 'internetSpeed'),
       openingBalanceRupees: Number.isFinite(openingNum) ? openingNum : 0,
       whatsappConsent,
       remarks: getField(row, 'remarks'),
@@ -191,6 +233,10 @@ router.post('/import/validate', requireAuth, requireRole('OWNER'), async (req, r
 router.post('/import/commit', requireAuth, requireRole('OWNER'), async (req: AuthedRequest, res) => {
   const prisma = getPrisma();
   const rows = Array.isArray(req.body?.rows) ? req.body.rows : [];
+  const importServiceModeRaw = String(req.body?.importServiceMode || 'AUTO').toUpperCase();
+  const importServiceMode =
+    importServiceModeRaw === 'CABLE' || importServiceModeRaw === 'INTERNET' ? importServiceModeRaw : 'AUTO';
+
   const settings = await prisma.businessSettings.findUnique({ where: { id: 1 } });
   const prefix = settings?.customerIdPrefix || 'CN-';
   let nextSeq = (await prisma.customer.count()) + 1;
@@ -214,7 +260,15 @@ router.post('/import/commit', requireAuth, requireRole('OWNER'), async (req: Aut
         continue;
       }
 
-      if (!r.name || !r.mobile || String(r.mobile).length < 10) {
+      const cleanName = String(r.name || '').replace(/\s+/g, ' ').trim();
+      if (['TOTAL', 'GRAND TOTAL', 'SUBTOTAL', 'SUB TOTAL', 'SUM'].includes(cleanName.toUpperCase())) {
+        skipped++;
+        continue;
+      }
+
+      const mobileVal = String(r.mobile || '').trim() || 'Not Provided';
+      const isValidMobile = mobileVal === 'Not Provided' || mobileVal.replace(/\D/g, '').length >= 10;
+      if (!cleanName || !isValidMobile) {
         invalid++;
         continue;
       }
@@ -231,26 +285,31 @@ router.post('/import/commit', requireAuth, requireRole('OWNER'), async (req: Aut
       }
       existingCodes.add(code);
 
+      const cableEnabled =
+        importServiceMode === 'INTERNET' ? false : importServiceMode === 'CABLE' ? true : Boolean(r.cableEnabled);
+      const internetEnabled =
+        importServiceMode === 'CABLE' ? false : importServiceMode === 'INTERNET' ? true : Boolean(r.internetEnabled);
+
       const consented = Boolean(r.whatsappConsent);
       const consentNow = new Date();
       const created = await tx.customer.create({
         data: {
           customerCode: code,
           name: String(r.name).trim(),
-          mobile: String(r.mobile).trim(),
+          mobile: mobileVal,
           alternateMobile: r.alternateMobile ? String(r.alternateMobile).trim() : null,
           address: String(r.address || 'Address Not Provided').trim(),
           area: String(r.area || 'General').trim(),
           status: ['ACTIVE', 'INACTIVE', 'SUSPENDED', 'DISCONNECTED'].includes(r.status) ? r.status : 'ACTIVE',
-          cableEnabled: Boolean(r.cableEnabled),
-          cableChargePaise: rupeesToPaise(r.cableChargeRupees || 0),
-          cableConnectionNo: r.cableConnectionNo || null,
-          setTopBoxNo: r.setTopBoxNo || null,
-          internetEnabled: Boolean(r.internetEnabled),
-          internetChargePaise: rupeesToPaise(r.internetChargeRupees || 0),
-          internetUsername: r.internetUsername || null,
-          internetPlanName: r.internetPlanName || null,
-          internetSpeed: r.internetSpeed || null,
+          cableEnabled,
+          cableChargePaise: cableEnabled ? rupeesToPaise(r.cableChargeRupees || 0) : 0,
+          cableConnectionNo: cableEnabled ? r.cableConnectionNo || null : null,
+          setTopBoxNo: cableEnabled ? r.setTopBoxNo || null : null,
+          internetEnabled,
+          internetChargePaise: internetEnabled ? rupeesToPaise(r.internetChargeRupees || 0) : 0,
+          internetUsername: internetEnabled ? r.internetUsername || null : null,
+          internetPlanName: internetEnabled ? r.internetPlanName || null : null,
+          internetSpeed: internetEnabled ? r.internetSpeed || null : null,
           openingBalancePaise: rupeesToPaise(r.openingBalanceRupees || 0),
           whatsappConsent: consented,
           whatsappConsentAt: consented ? consentNow : null,
@@ -317,9 +376,26 @@ router.get('/', requireAuth, async (req, res) => {
   const pageSize = Math.min(250, Math.max(10, Number(req.query.pageSize || 25)));
   const currMonth = getISTParts().yearMonth;
 
-  const where: Record<string, unknown> = { isDeleted: false };
-  if (status !== 'ALL') where.status = status;
-  if (area !== 'ALL') where.area = area;
+  const baseWhere: Record<string, unknown> = { isDeleted: false };
+  if (status !== 'ALL') baseWhere.status = status;
+  if (area !== 'ALL') baseWhere.area = area;
+
+  if (search) {
+    const qFilter = ciContains(search);
+    baseWhere.OR = [
+      { name: qFilter },
+      { customerCode: qFilter },
+      { setTopBoxNo: qFilter },
+      { cableConnectionNo: qFilter },
+      { internetUsername: qFilter },
+      { internetPlanName: qFilter },
+      { mobile: qFilter },
+      { area: qFilter },
+      { address: qFilter },
+    ];
+  }
+
+  const where: Record<string, unknown> = { ...baseWhere };
   if (service === 'CABLE') where.cableEnabled = true;
   else if (service === 'INTERNET') where.internetEnabled = true;
   else if (service === 'BOTH') {
@@ -327,20 +403,11 @@ router.get('/', requireAuth, async (req, res) => {
     where.internetEnabled = true;
   }
 
-  if (search) {
-    where.OR = [
-      { name: { contains: search } },
-      { customerCode: { contains: search } },
-      { setTopBoxNo: { contains: search } },
-      { cableConnectionNo: { contains: search } },
-      { mobile: { contains: search } },
-      { area: { contains: search } },
-      { address: { contains: search } },
-    ];
-  }
-
-  const [total, customers] = await Promise.all([
+  const [total, allCount, cableCount, internetCount, customers] = await Promise.all([
     prisma.customer.count({ where }),
+    prisma.customer.count({ where: baseWhere }),
+    prisma.customer.count({ where: { ...baseWhere, cableEnabled: true } }),
+    prisma.customer.count({ where: { ...baseWhere, internetEnabled: true } }),
     prisma.customer.findMany({
       where,
       orderBy: { customerCode: 'asc' },
@@ -411,6 +478,11 @@ router.get('/', requireAuth, async (req, res) => {
   return res.json({
     customers: enriched,
     total,
+    counts: {
+      all: allCount,
+      cable: cableCount,
+      internet: internetCount,
+    },
     page,
     pageSize,
     totalPages: Math.ceil(total / pageSize),

@@ -1,6 +1,8 @@
 import React, { useState } from 'react';
-import { ArrowLeft, CheckCircle2, Download, FileSpreadsheet, Upload } from 'lucide-react';
+import { ArrowLeft, CheckCircle2, Download, FileSpreadsheet, Layers, Tv, Upload, Wifi } from 'lucide-react';
 import { apiFetch, downloadFile } from '../../lib/api.ts';
+
+type ImportServiceMode = 'AUTO' | 'CABLE' | 'INTERNET';
 
 interface ValidatedRow {
   rowIndex: number;
@@ -13,8 +15,12 @@ interface ValidatedRow {
   status: string;
   cableEnabled: boolean;
   cableChargeRupees: number;
+  setTopBoxNo?: string;
   internetEnabled: boolean;
   internetChargeRupees: number;
+  internetUsername?: string;
+  internetPlanName?: string;
+  internetSpeed?: string;
   openingBalanceRupees: number;
   errors: string[];
   warnings: string[];
@@ -25,7 +31,7 @@ interface ValidatedRow {
 const APP_FIELDS = [
   { key: 'customerCode', label: 'Customer ID (optional)' },
   { key: 'name', label: 'Customer Name *' },
-  { key: 'mobile', label: 'Mobile Number *' },
+  { key: 'mobile', label: 'Mobile Number (10 digits or blank)' },
   { key: 'alternateMobile', label: 'Alternate Mobile' },
   { key: 'address', label: 'Full Address' },
   { key: 'area', label: 'Area / Locality' },
@@ -36,6 +42,7 @@ const APP_FIELDS = [
   { key: 'cableConnectionNo', label: 'Cable Connection No' },
   { key: 'internetEnabled', label: 'Internet Enabled (YES/NO)' },
   { key: 'internetCharge', label: 'Internet Charge (₹)' },
+  { key: 'internetUsername', label: 'Internet Username / PPPoE' },
   { key: 'internetPlanName', label: 'Internet Plan Name' },
   { key: 'internetSpeed', label: 'Internet Speed' },
   { key: 'openingBalance', label: 'Opening Balance (₹)' },
@@ -43,7 +50,59 @@ const APP_FIELDS = [
   { key: 'remarks', label: 'Remarks' },
 ];
 
-export const ExcelImportWizard: React.FC<{ onBack: () => void; onComplete: () => void }> = ({ onBack, onComplete }) => {
+function computeAutoMapping(headers: string[], mode: ImportServiceMode): Record<string, string> {
+  const autoMap: Record<string, string> = {};
+  for (const f of APP_FIELDS) {
+    const match = headers.find((h) => {
+      const hl = h.toLowerCase().replace(/[^a-z0-9]/g, '');
+      const kl = f.key.toLowerCase();
+      if (hl.includes(kl)) return true;
+      if (f.key === 'mobile' && (hl.includes('phone') || hl.includes('contact') || hl === 'mob' || hl.includes('cell'))) return true;
+      if (f.key === 'customerCode' && (hl.includes('customerid') || hl === 'id' || hl === 'code' || hl === 'slno')) return true;
+      if (f.key === 'name' && (hl === 'name' || hl.includes('customername') || hl.includes('subscriber'))) return true;
+      if (f.key === 'area' && (hl.includes('locality') || hl.includes('zone') || hl.includes('ward'))) return true;
+      if (f.key === 'setTopBoxNo' && (hl.includes('box') || hl.includes('stb') || hl.includes('settop'))) return true;
+      if (
+        f.key === 'internetUsername' &&
+        (hl.includes('username') || hl.includes('userid') || hl.includes('pppoe') || hl.includes('login') || hl.includes('mac'))
+      ) {
+        return true;
+      }
+      if (f.key === 'internetPlanName' && (hl.includes('plan') || hl.includes('package') || hl.includes('tariff'))) {
+        return true;
+      }
+      if (f.key === 'internetSpeed' && (hl.includes('speed') || hl.includes('mbps') || hl.includes('bandwidth'))) {
+        return true;
+      }
+      if (
+        mode === 'INTERNET' &&
+        f.key === 'internetCharge' &&
+        (hl === 'amount' || hl === 'amt' || hl.includes('charge') || hl.includes('fee') || hl.includes('monthly') || hl.includes('bill') || hl.includes('rate'))
+      ) {
+        return true;
+      }
+      if (
+        mode === 'CABLE' &&
+        f.key === 'cableCharge' &&
+        (hl === 'amount' || hl === 'amt' || hl.includes('charge') || hl.includes('fee') || hl.includes('monthly') || hl.includes('bill') || hl.includes('rate'))
+      ) {
+        return true;
+      }
+      return false;
+    });
+    if (match) autoMap[f.key] = match;
+  }
+  return autoMap;
+}
+
+export const ExcelImportWizard: React.FC<{
+  initialService?: 'ALL' | 'CABLE' | 'INTERNET';
+  onBack: () => void;
+  onComplete: (importedMode?: ImportServiceMode) => void;
+}> = ({ initialService = 'ALL', onBack, onComplete }) => {
+  const defaultMode: ImportServiceMode =
+    initialService === 'CABLE' ? 'CABLE' : initialService === 'INTERNET' ? 'INTERNET' : 'AUTO';
+  const [importServiceMode, setImportServiceMode] = useState<ImportServiceMode>(defaultMode);
   const [step, setStep] = useState<1 | 2 | 3 | 4>(1);
   const [filename, setFilename] = useState('');
   const [headers, setHeaders] = useState<string[]>([]);
@@ -53,6 +112,13 @@ export const ExcelImportWizard: React.FC<{ onBack: () => void; onComplete: () =>
   const [summary, setSummary] = useState<{ totalRows: number; imported: number; skipped: number; duplicates: number; invalid: number } | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+
+  const handleModeChange = (nextMode: ImportServiceMode) => {
+    setImportServiceMode(nextMode);
+    if (headers.length > 0) {
+      setMapping(computeAutoMapping(headers, nextMode));
+    }
+  };
 
   const handleFileUpload = async (file: File) => {
     setError('');
@@ -67,23 +133,7 @@ export const ExcelImportWizard: React.FC<{ onBack: () => void; onComplete: () =>
       setFilename(res.filename);
       setHeaders(res.headers);
       setRawRows(res.rows);
-
-      // Smart auto-mapping by header similarity
-      const autoMap: Record<string, string> = {};
-      for (const f of APP_FIELDS) {
-        const match = res.headers.find((h) => {
-          const hl = h.toLowerCase().replace(/[^a-z0-9]/g, '');
-          const kl = f.key.toLowerCase();
-          if (hl.includes(kl)) return true;
-          if (f.key === 'mobile' && (hl.includes('phone') || hl.includes('contact'))) return true;
-          if (f.key === 'customerCode' && (hl.includes('customerid') || hl === 'id' || hl === 'code')) return true;
-          if (f.key === 'name' && (hl === 'name' || hl.includes('customername'))) return true;
-          if (f.key === 'setTopBoxNo' && (hl.includes('box') || hl.includes('stb') || hl.includes('settop'))) return true;
-          return false;
-        });
-        if (match) autoMap[f.key] = match;
-      }
-      setMapping(autoMap);
+      setMapping(computeAutoMapping(res.headers, importServiceMode));
       setStep(2);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to parse spreadsheet');
@@ -94,15 +144,15 @@ export const ExcelImportWizard: React.FC<{ onBack: () => void; onComplete: () =>
 
   const handleValidate = async () => {
     setError('');
-    if (!mapping.name || !mapping.mobile) {
-      setError('Please map both Customer Name and Mobile Number columns before continuing.');
+    if (!mapping.name) {
+      setError('Please map the Customer Name column before continuing.');
       return;
     }
     setLoading(true);
     try {
       const res = await apiFetch<{ rows: ValidatedRow[] }>('/api/customers/import/validate', {
         method: 'POST',
-        body: JSON.stringify({ mapping, rows: rawRows }),
+        body: JSON.stringify({ mapping, rows: rawRows, importServiceMode }),
       });
       setValidatedRows(res.rows);
       setStep(3);
@@ -120,7 +170,11 @@ export const ExcelImportWizard: React.FC<{ onBack: () => void; onComplete: () =>
         const next = { ...r, [field]: value };
         const errs: string[] = [];
         if (!next.name || next.name.trim().length < 2) errs.push('Missing customer name');
-        if (!next.mobile || next.mobile.replace(/\D/g, '').length !== 10) errs.push('Mobile must be 10 digits');
+        const mobTrim = (next.mobile || '').trim();
+        const mobDigits = mobTrim.replace(/\D/g, '');
+        if (mobTrim && mobTrim.toLowerCase() !== 'not provided' && mobDigits.length !== 10) {
+          errs.push('Mobile must be 10 digits or Not Provided');
+        }
         if (next.cableChargeRupees < 0 || next.internetChargeRupees < 0) errs.push('Negative charges invalid');
         const nextSkip =
           field === 'skip'
@@ -139,7 +193,7 @@ export const ExcelImportWizard: React.FC<{ onBack: () => void; onComplete: () =>
     try {
       const res = await apiFetch<{ summary: typeof summary }>('/api/customers/import/commit', {
         method: 'POST',
-        body: JSON.stringify({ rows: validatedRows }),
+        body: JSON.stringify({ rows: validatedRows, importServiceMode }),
       });
       setSummary(res.summary);
       setStep(4);
@@ -153,6 +207,14 @@ export const ExcelImportWizard: React.FC<{ onBack: () => void; onComplete: () =>
   const readyCount = validatedRows.filter((r) => !r.skip && r.errors.length === 0).length;
   const errorCount = validatedRows.filter((r) => r.errors.length > 0).length;
 
+  const templateServiceQuery = importServiceMode === 'AUTO' ? 'ALL' : importServiceMode;
+  const templateFileName =
+    importServiceMode === 'INTERNET'
+      ? 'CableNet_Internet_Import_Template.xlsx'
+      : importServiceMode === 'CABLE'
+      ? 'CableNet_Cable_Import_Template.xlsx'
+      : 'CableNet_Customer_Import_Template.xlsx';
+
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
@@ -165,28 +227,90 @@ export const ExcelImportWizard: React.FC<{ onBack: () => void; onComplete: () =>
             <ArrowLeft className="w-4 h-4 text-slate-700" />
           </button>
           <div>
-            <h1 className="text-xl font-bold text-slate-900">Excel Customer Import Wizard</h1>
+            <h1 className="text-xl font-bold text-slate-900">
+              {importServiceMode === 'INTERNET'
+                ? 'Import Internet Broadband Customers'
+                : importServiceMode === 'CABLE'
+                ? 'Import Cable TV Customers'
+                : 'Excel / CSV Customer Import Wizard'}
+            </h1>
             <p className="text-xs text-slate-500">Step {step} of 4 · Safely import XLSX or CSV customer spreadsheets</p>
           </div>
         </div>
         <button
           type="button"
-          onClick={() => downloadFile('/api/customers/import-template', 'CableNet_Customer_Import_Template.xlsx')}
+          onClick={() => downloadFile(`/api/customers/import-template?service=${templateServiceQuery}`, templateFileName)}
           className="inline-flex items-center gap-2 px-3 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer"
         >
           <Download className="w-4 h-4" />
-          Download Excel Template
+          Download {importServiceMode === 'INTERNET' ? 'Internet' : importServiceMode === 'CABLE' ? 'Cable' : 'Combined'} Template
         </button>
       </div>
+
+      {/* Dataset Type Selector */}
+      {step <= 2 && (
+        <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-2.5">
+          <p className="text-xs font-semibold text-slate-700 uppercase tracking-wider">1. Which customer dataset are you uploading?</p>
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+            {[
+              {
+                id: 'CABLE' as const,
+                title: 'Cable TV Customers Only',
+                desc: 'All rows imported strictly as Cable TV subscribers',
+                Icon: Tv,
+              },
+              {
+                id: 'INTERNET' as const,
+                title: 'Internet Broadband Only',
+                desc: 'All rows imported strictly as Internet subscribers',
+                Icon: Wifi,
+              },
+              {
+                id: 'AUTO' as const,
+                title: 'Combined (Cable & Internet)',
+                desc: 'Auto-detects Cable and/or Internet columns per row',
+                Icon: Layers,
+              },
+            ].map((opt) => {
+              const Icon = opt.Icon;
+              const active = importServiceMode === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => handleModeChange(opt.id)}
+                  className={`p-3 rounded-xl border text-left transition-colors cursor-pointer flex items-start gap-2.5 ${
+                    active
+                      ? opt.id === 'INTERNET'
+                        ? 'bg-blue-50 border-blue-600 text-blue-950'
+                        : 'bg-slate-900 text-white border-slate-900'
+                      : 'bg-slate-50 border-slate-200 text-slate-800 hover:bg-slate-100'
+                  }`}
+                >
+                  <Icon className="w-4 h-4 mt-0.5 shrink-0" />
+                  <div>
+                    <p className="text-xs font-bold">{opt.title}</p>
+                    <p className={`text-[11px] mt-0.5 ${active && opt.id !== 'INTERNET' ? 'text-slate-300' : 'text-slate-500'}`}>
+                      {opt.desc}
+                    </p>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       {error && <div className="rounded-lg bg-red-50 border border-red-200 px-4 py-3 text-sm text-red-700">{error}</div>}
 
       {step === 1 && (
         <div className="bg-white border border-slate-200 rounded-xl p-10 text-center">
           <FileSpreadsheet className="w-10 h-10 text-emerald-700 mx-auto mb-3" />
-          <h2 className="text-base font-semibold text-slate-900">Upload Customer Spreadsheet</h2>
+          <h2 className="text-base font-semibold text-slate-900">
+            Upload {importServiceMode === 'INTERNET' ? 'Internet Broadband' : importServiceMode === 'CABLE' ? 'Cable TV' : 'Customer'} Spreadsheet
+          </h2>
           <p className="text-xs text-slate-500 mt-1 max-w-md mx-auto">
-            Upload your existing Excel (.xlsx) or CSV (.csv) spreadsheet containing your ~200 customer records. Existing customers are never overwritten silently.
+            Upload your Excel (.xlsx) or CSV (.csv) spreadsheet. Existing Cable TV and Internet customers are never overwritten silently.
           </p>
           <label className="mt-6 inline-flex items-center gap-2 px-5 py-2.5 bg-blue-700 hover:bg-blue-800 text-white text-sm font-semibold rounded-lg cursor-pointer">
             <Upload className="w-4 h-4" />
@@ -207,7 +331,12 @@ export const ExcelImportWizard: React.FC<{ onBack: () => void; onComplete: () =>
       {step === 2 && (
         <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-5">
           <div>
-            <h2 className="text-base font-semibold text-slate-900">Map Columns ({filename})</h2>
+            <h2 className="text-base font-semibold text-slate-900">
+              Map Columns ({filename}) —{' '}
+              <span className="text-blue-700">
+                {importServiceMode === 'INTERNET' ? 'Internet Broadband Mode' : importServiceMode === 'CABLE' ? 'Cable TV Mode' : 'Combined Mode'}
+              </span>
+            </h2>
             <p className="text-xs text-slate-500">{rawRows.length} rows detected · Match spreadsheet headers to CableNet fields</p>
           </div>
 
@@ -278,6 +407,7 @@ export const ExcelImportWizard: React.FC<{ onBack: () => void; onComplete: () =>
                   <th className="px-3 py-2 font-semibold">Name</th>
                   <th className="px-3 py-2 font-semibold">Mobile</th>
                   <th className="px-3 py-2 font-semibold">Area</th>
+                  <th className="px-3 py-2 font-semibold">Service</th>
                   <th className="px-3 py-2 font-semibold">Cable ₹</th>
                   <th className="px-3 py-2 font-semibold">Net ₹</th>
                   <th className="px-3 py-2 font-semibold">Validation</th>
@@ -312,6 +442,15 @@ export const ExcelImportWizard: React.FC<{ onBack: () => void; onComplete: () =>
                       />
                     </td>
                     <td className="px-3 py-2">{r.area}</td>
+                    <td className="px-3 py-2 font-mono">
+                      {r.cableEnabled && r.internetEnabled
+                        ? 'Both'
+                        : r.internetEnabled
+                        ? 'Internet'
+                        : r.cableEnabled
+                        ? 'Cable TV'
+                        : '—'}
+                    </td>
                     <td className="px-3 py-2 font-mono">{r.cableChargeRupees}</td>
                     <td className="px-3 py-2 font-mono">{r.internetChargeRupees}</td>
                     <td className="px-3 py-2">
@@ -359,10 +498,14 @@ export const ExcelImportWizard: React.FC<{ onBack: () => void; onComplete: () =>
           </div>
           <button
             type="button"
-            onClick={onComplete}
+            onClick={() => onComplete(importServiceMode)}
             className="mt-4 px-5 py-2.5 bg-blue-700 text-white text-sm font-semibold rounded-lg hover:bg-blue-800 cursor-pointer"
           >
-            Go to Customer Master →
+            {importServiceMode === 'INTERNET'
+              ? 'Go to Internet Customers →'
+              : importServiceMode === 'CABLE'
+              ? 'Go to Cable TV Customers →'
+              : 'Go to Customer Master →'}
           </button>
         </div>
       )}

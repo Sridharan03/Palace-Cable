@@ -50,26 +50,35 @@ export interface RollingDueCustomerItem {
   dueBucket: 'OVERDUE' | 'DUE_TODAY' | 'DUE_SOON' | 'DUE_IN_3_DAYS';
   monthlyChargePaise: number;
   remainingDuePaise: number;
+  cableEnabled: boolean;
+  internetEnabled: boolean;
   serviceLabel: string;
   messageText: string;
   clickToChatUrl: string | null;
 }
 
-export async function getRollingCycleDueReminders(now: Date = new Date()) {
+export async function getRollingCycleDueReminders(
+  now: Date = new Date(),
+  service: 'ALL' | 'CABLE' | 'INTERNET' = 'ALL'
+) {
   const prisma = getPrisma();
   const ist = getISTParts(now);
   const todayIstDate = ist.isoDate;
   const threeDaysIstDate = addISTDaysToIsoDate(todayIstDate, 3);
   const currentMonth = ist.yearMonth;
 
+  const customerWhere: Prisma.CustomerWhereInput = {
+    isDeleted: false,
+    status: 'ACTIVE',
+    nextPaymentDueDate: { not: null },
+  };
+  if (service === 'CABLE') customerWhere.cableEnabled = true;
+  else if (service === 'INTERNET') customerWhere.internetEnabled = true;
+
   const [settings, activeWithCycle] = await Promise.all([
     prisma.businessSettings.findUnique({ where: { id: 1 } }),
     prisma.customer.findMany({
-      where: {
-        isDeleted: false,
-        status: 'ACTIVE',
-        nextPaymentDueDate: { not: null },
-      },
+      where: customerWhere,
       include: {
         invoices: {
           where: { accountingMonth: currentMonth },
@@ -156,6 +165,8 @@ export async function getRollingCycleDueReminders(now: Date = new Date()) {
       dueBucket,
       monthlyChargePaise,
       remainingDuePaise,
+      cableEnabled: c.cableEnabled,
+      internetEnabled: c.internetEnabled,
       serviceLabel,
       messageText,
       clickToChatUrl,

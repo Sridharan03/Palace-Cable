@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { CalendarCheck, CalendarClock, CloudUpload, History, IndianRupee, MessageSquare, Search } from 'lucide-react';
+import { CalendarCheck, CalendarClock, CheckCircle2, Clock, CloudUpload, History, IndianRupee, Layers, MessageSquare, Search, Send, SplitSquareVertical, Tv, Wifi } from 'lucide-react';
 import { apiFetch } from '../../lib/api.ts';
 import { formatDateTimeIST, formatINR } from '../../shared/date.ts';
 import { type WhatsAppCustomerContext } from '../../shared/whatsapp.ts';
@@ -13,10 +13,55 @@ import { useOnlineStatus } from '../../hooks/useOnlineStatus.ts';
 import { StatusText } from '../../components/ui/StatusText.tsx';
 import { WhatsAppComposerModal } from '../../components/WhatsAppComposerModal.tsx';
 
+type ViewMode = 'SEPARATED' | 'CABLE' | 'INTERNET' | 'ALL';
+
+interface WorkerCollectionRow {
+  id: number;
+  receiptNumber: string;
+  amountPaise: number;
+  method: string;
+  paymentDate: string;
+  customer: {
+    id: number;
+    customerCode: string;
+    name: string;
+    area: string;
+    cableEnabled?: boolean;
+    internetEnabled?: boolean;
+  };
+}
+
+interface ServiceBreakdownStats {
+  totalCustomers: number;
+  activeCustomers: number;
+  inactiveCustomers: number;
+  totalPlanAmountPaise: number;
+  activeAmountPaise: number;
+  inactiveAmountPaise: number;
+  outstandingPaise: number;
+  todayTotalPaise: number;
+  todayCashPaise: number;
+  todayUpiPaise: number;
+  todayTransactionsCount: number;
+  monthTotalPaise: number;
+  pendingCount: number;
+  recentCollections?: WorkerCollectionRow[];
+}
+
 interface WorkerDashboardData {
+  service?: 'ALL' | 'CABLE' | 'INTERNET';
   accountingMonthLabel: string;
   todayFormatted: string;
+  serviceBreakdown?: {
+    cable: ServiceBreakdownStats;
+    internet: ServiceBreakdownStats;
+  };
   kpis: {
+    totalCustomers?: number;
+    activeCustomers?: number;
+    totalPlanAmountPaise?: number;
+    activeAmountPaise?: number;
+    totalOutstandingPaise?: number;
     todayTotalPaise: number;
     todayCashPaise: number;
     todayUpiPaise: number;
@@ -25,14 +70,23 @@ interface WorkerDashboardData {
     monthTotalPaise: number;
   };
   sessionStatus: string;
-  recentCollections: Array<{
-    id: number;
-    receiptNumber: string;
-    amountPaise: number;
-    method: string;
-    paymentDate: string;
-    customer: { id: number; customerCode: string; name: string; area: string };
-  }>;
+  todaySession?: {
+    id: number | null;
+    sessionDate: string;
+    status: string;
+    cashTotalPaise: number;
+    upiTotalPaise: number;
+    transactionCount: number;
+    pendingApprovalCount: number;
+    pendingApprovalAmountPaise: number;
+    totalEnteredCount: number;
+    totalEnteredPaise: number;
+    submittedAt: string | null;
+    verifiedAt: string | null;
+    verifiedBy: { id: number; fullName: string } | null;
+    notes: string | null;
+  };
+  recentCollections: WorkerCollectionRow[];
 }
 
 interface RollingDueCustomerItem {
@@ -48,6 +102,7 @@ interface RollingDueCustomerItem {
   nextPaymentDueFormatted: string;
   dueBucket: 'OVERDUE' | 'DUE_TODAY' | 'DUE_SOON' | 'DUE_IN_3_DAYS';
   remainingDuePaise: number;
+  serviceLabel?: string;
   messageText: string;
   clickToChatUrl: string | null;
 }
@@ -60,6 +115,7 @@ interface RollingDueResponse {
 
 export const WorkerDashboard: React.FC<{ onNavigate: (path: string) => void }> = ({ onNavigate }) => {
   const isOnline = useOnlineStatus();
+  const [viewMode, setViewMode] = useState<ViewMode>('SEPARATED');
   const [data, setData] = useState<WorkerDashboardData | null>(null);
   const [rollingDue, setRollingDue] = useState<RollingDueResponse | null>(null);
   const [queue, setQueue] = useState<QueuedCollection[]>(getOfflineQueue());
@@ -67,13 +123,18 @@ export const WorkerDashboard: React.FC<{ onNavigate: (path: string) => void }> =
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [waCustomer, setWaCustomer] = useState<WhatsAppCustomerContext | null>(null);
+  const [handoverNote, setHandoverNote] = useState('');
+  const [submittingDay, setSubmittingDay] = useState(false);
+  const [submitNotice, setSubmitNotice] = useState('');
+
+  const apiService = viewMode === 'SEPARATED' ? 'ALL' : viewMode;
 
   const load = () => {
     setLoading(true);
     setError('');
     Promise.all([
-      apiFetch<WorkerDashboardData>('/api/dashboard/worker'),
-      apiFetch<RollingDueResponse>('/api/whatsapp/rolling-due-reminders').catch(() => null),
+      apiFetch<WorkerDashboardData>(`/api/dashboard/worker?service=${apiService}`),
+      apiFetch<RollingDueResponse>(`/api/whatsapp/rolling-due-reminders?service=${apiService}`).catch(() => null),
     ])
       .then(([res, rollingRes]) => {
         if (!res || typeof res !== 'object' || !res.kpis) {
@@ -90,7 +151,7 @@ export const WorkerDashboard: React.FC<{ onNavigate: (path: string) => void }> =
 
   useEffect(() => {
     load();
-  }, []);
+  }, [apiService]);
 
   const syncQueue = async () => {
     if (!isOnline || queue.length === 0) return;
@@ -119,6 +180,28 @@ export const WorkerDashboard: React.FC<{ onNavigate: (path: string) => void }> =
     load();
   };
 
+  const submitTodayCollection = async () => {
+    setSubmittingDay(true);
+    setError('');
+    setSubmitNotice('');
+    try {
+      await apiFetch('/api/payments/sessions/submit-today', {
+        method: 'POST',
+        body: JSON.stringify({
+          date: data?.todaySession?.sessionDate,
+          notes: handoverNote.trim() || undefined,
+        }),
+      });
+      setSubmitNotice("Today's collection submitted to Owner for acceptance.");
+      setHandoverNote('');
+      load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to submit today's collection");
+    } finally {
+      setSubmittingDay(false);
+    }
+  };
+
   if (loading && !data) {
     return <div className="bg-white border border-slate-200 rounded-2xl p-8 text-sm text-slate-500">Loading worker dashboard...</div>;
   }
@@ -139,6 +222,93 @@ export const WorkerDashboard: React.FC<{ onNavigate: (path: string) => void }> =
   }
 
   const recentCollections = data?.recentCollections ?? [];
+  const cableStats = data?.serviceBreakdown?.cable;
+  const internetStats = data?.serviceBreakdown?.internet;
+
+  const renderWorkerServiceCard = (kind: 'CABLE' | 'INTERNET', stats: ServiceBreakdownStats) => {
+    const isCable = kind === 'CABLE';
+    return (
+      <div
+        className={`bg-white border rounded-2xl overflow-hidden ${
+          isCable ? 'border-slate-300' : 'border-blue-200'
+        }`}
+      >
+        <div
+          className={`px-4 py-3 flex items-center justify-between text-white ${
+            isCable ? 'bg-slate-900' : 'bg-blue-800'
+          }`}
+        >
+          <div className="flex items-center gap-2">
+            {isCable ? <Tv className="w-4 h-4" /> : <Wifi className="w-4 h-4" />}
+            <div>
+              <h2 className="text-sm font-bold">
+                {isCable ? 'Cable TV Section' : 'Internet Broadband Section'}
+              </h2>
+              <p className="text-[11px] opacity-80">
+                {stats.totalCustomers} total · {stats.activeCustomers} active · {stats.inactiveCustomers} inactive
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setViewMode(isCable ? 'CABLE' : 'INTERNET')}
+            className="px-2.5 py-1 text-[11px] font-semibold rounded-lg bg-white/15 hover:bg-white/25 cursor-pointer"
+          >
+            Focus →
+          </button>
+        </div>
+
+        <div className="p-4 grid grid-cols-2 sm:grid-cols-3 gap-3">
+          <div className="rounded-xl bg-slate-50 border border-slate-200 p-3">
+            <p className="text-[11px] text-slate-500">
+              {isCable ? 'Total Box Amount' : 'Total Plan Amount'}
+            </p>
+            <p className="mt-0.5 text-base font-bold font-mono text-slate-900 tabular-nums">
+              {formatINR(stats.totalPlanAmountPaise)}
+            </p>
+          </div>
+          <div className="rounded-xl bg-slate-50 border border-slate-200 p-3">
+            <p className="text-[11px] text-slate-500">
+              {isCable ? 'Active Box Amount' : 'Active Plan Amount'}
+            </p>
+            <p className="mt-0.5 text-base font-bold font-mono text-slate-900 tabular-nums">
+              {formatINR(stats.activeAmountPaise)}
+            </p>
+          </div>
+          <div className="rounded-xl bg-red-50/50 border border-red-200 p-3">
+            <p className="text-[11px] text-red-800">Pending Due ({stats.pendingCount})</p>
+            <p className="mt-0.5 text-base font-bold font-mono text-red-700 tabular-nums">
+              {formatINR(stats.outstandingPaise)}
+            </p>
+          </div>
+
+          <div className="rounded-xl bg-emerald-50/50 border border-emerald-200 p-3">
+            <p className="text-[11px] text-emerald-800">Today&apos;s Collection</p>
+            <p className="mt-0.5 text-base font-bold font-mono text-emerald-700 tabular-nums">
+              {formatINR(stats.todayTotalPaise)}
+            </p>
+            <p className="text-[10px] font-mono text-slate-500 mt-0.5">
+              Cash {formatINR(stats.todayCashPaise)} · UPI {formatINR(stats.todayUpiPaise)}
+            </p>
+          </div>
+
+          <div className="rounded-xl bg-white border border-slate-200 p-3">
+            <p className="text-[11px] text-slate-500">This Month Collected</p>
+            <p className="mt-0.5 text-base font-bold font-mono text-slate-900 tabular-nums">
+              {formatINR(stats.monthTotalPaise)}
+            </p>
+          </div>
+
+          <div className="rounded-xl bg-white border border-slate-200 p-3">
+            <p className="text-[11px] text-slate-500">Today&apos;s Txns</p>
+            <p className="mt-0.5 text-base font-bold font-mono text-slate-900 tabular-nums">
+              {stats.todayTransactionsCount}
+            </p>
+          </div>
+        </div>
+      </div>
+    );
+  };
 
   return (
     <div className="space-y-5">
@@ -152,12 +322,51 @@ export const WorkerDashboard: React.FC<{ onNavigate: (path: string) => void }> =
       )}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
-          <h1 className="text-xl font-bold text-slate-900">Field Collection Home</h1>
+          <h1 className="text-xl font-bold text-slate-900">
+            Field Collection Home{' '}
+            {viewMode === 'CABLE'
+              ? '— Cable TV'
+              : viewMode === 'INTERNET'
+              ? '— Internet'
+              : viewMode === 'SEPARATED'
+              ? '— Cable & Internet Separated'
+              : ''}
+          </h1>
           <p className="text-xs text-slate-500">
             {data?.accountingMonthLabel} · Today {data?.todayFormatted} (IST)
           </p>
         </div>
         {data && <StatusText status={data.sessionStatus} />}
+      </div>
+
+      {/* Cable TV vs Internet Section Tabs */}
+      <div className="bg-white border border-slate-200 rounded-2xl p-2 flex flex-wrap items-center gap-1.5">
+        {[
+          { id: 'SEPARATED' as const, label: 'Cable & Internet Separated', Icon: SplitSquareVertical },
+          { id: 'CABLE' as const, label: `Cable TV (${cableStats?.totalCustomers ?? 0})`, Icon: Tv },
+          { id: 'INTERNET' as const, label: `Internet (${internetStats?.totalCustomers ?? 0})`, Icon: Wifi },
+          { id: 'ALL' as const, label: 'Combined Totals', Icon: Layers },
+        ].map((tab) => {
+          const Icon = tab.Icon;
+          const active = viewMode === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => setViewMode(tab.id)}
+              className={`min-h-[40px] inline-flex items-center gap-2 px-3.5 py-2 text-xs font-semibold rounded-xl cursor-pointer transition-colors ${
+                active
+                  ? tab.id === 'INTERNET'
+                    ? 'bg-blue-700 text-white'
+                    : 'bg-slate-900 text-white'
+                  : 'text-slate-600 hover:bg-slate-100'
+              }`}
+            >
+              <Icon className="w-3.5 h-3.5" />
+              {tab.label}
+            </button>
+          );
+        })}
       </div>
 
       {/* Offline Pending Sync Queue Banner */}
@@ -183,46 +392,158 @@ export const WorkerDashboard: React.FC<{ onNavigate: (path: string) => void }> =
         </div>
       )}
 
-      {/* 6 Worker Dashboard Cards */}
-      {data?.kpis && (
-        <div className="grid grid-cols-2 lg:grid-cols-3 gap-3 sm:gap-4">
-          <div className="bg-white border border-slate-200 rounded-2xl p-4">
-            <p className="text-xs text-slate-500">Today&apos;s Collection</p>
-            <p className="mt-1 text-2xl font-bold font-mono text-emerald-700 tabular-nums">
-              {formatINR(data.kpis.todayTotalPaise ?? 0)}
-            </p>
-          </div>
-          <div className="bg-white border border-slate-200 rounded-2xl p-4">
-            <p className="text-xs text-slate-500">Cash Collected</p>
-            <p className="mt-1 text-2xl font-bold font-mono text-slate-900 tabular-nums">
-              {formatINR(data.kpis.todayCashPaise ?? 0)}
-            </p>
-          </div>
-          <div className="bg-white border border-slate-200 rounded-2xl p-4">
-            <p className="text-xs text-slate-500">UPI Collected</p>
-            <p className="mt-1 text-2xl font-bold font-mono text-blue-700 tabular-nums">
-              {formatINR(data.kpis.todayUpiPaise ?? 0)}
-            </p>
-          </div>
-          <div className="bg-white border border-slate-200 rounded-2xl p-4">
-            <p className="text-xs text-slate-500">Today&apos;s Transactions</p>
-            <p className="mt-1 text-2xl font-bold font-mono text-slate-900 tabular-nums">
-              {data.kpis.todayTransactionsCount ?? 0}
-            </p>
-          </div>
-          <div className="bg-white border border-slate-200 rounded-2xl p-4">
-            <p className="text-xs text-slate-500">Pending Customers</p>
-            <p className="mt-1 text-2xl font-bold font-mono text-amber-700 tabular-nums">
-              {data.kpis.remainingAssignedCustomers ?? 0}
-            </p>
-          </div>
-          <div className="bg-white border border-slate-200 rounded-2xl p-4">
-            <p className="text-xs text-slate-500">Monthly Total</p>
-            <p className="mt-1 text-2xl font-bold font-mono text-slate-900 tabular-nums">
-              {formatINR(data.kpis.monthTotalPaise ?? 0)}
-            </p>
+      {/* Submit Today's Collection to Owner Card */}
+      {submitNotice && (
+        <div className="bg-emerald-50 border border-emerald-200 rounded-2xl px-4 py-3 text-xs font-medium text-emerald-800">
+          {submitNotice}
+        </div>
+      )}
+      {data?.todaySession && (
+        <div
+          className={`rounded-2xl border p-4 space-y-3 ${
+            data.todaySession.status === 'VERIFIED'
+              ? 'bg-emerald-50/60 border-emerald-300'
+              : data.todaySession.status === 'SUBMITTED'
+              ? 'bg-blue-50/60 border-blue-300'
+              : 'bg-white border-slate-300'
+          }`}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="space-y-0.5">
+              <div className="flex flex-wrap items-center gap-2">
+                {data.todaySession.status === 'VERIFIED' ? (
+                  <CheckCircle2 className="w-4 h-4 text-emerald-700" />
+                ) : data.todaySession.status === 'SUBMITTED' ? (
+                  <Clock className="w-4 h-4 text-blue-700" />
+                ) : (
+                  <Send className="w-4 h-4 text-slate-700" />
+                )}
+                <h2 className="text-sm font-bold text-slate-900">
+                  Today&apos;s Collection Submission ({data.todayFormatted})
+                </h2>
+                <StatusText status={data.todaySession.status} />
+              </div>
+              <p className="text-xs text-slate-600 font-mono">
+                Cash {formatINR(data.todaySession.cashTotalPaise)} · UPI {formatINR(data.todaySession.upiTotalPaise)} · Total{' '}
+                <strong>{formatINR(data.todaySession.totalEnteredPaise)}</strong> ({data.todaySession.totalEnteredCount} entries)
+                {data.todaySession.pendingApprovalCount > 0 && (
+                  <span className="text-amber-800 font-semibold">
+                    {' '}
+                    · {data.todaySession.pendingApprovalCount} awaiting approval
+                  </span>
+                )}
+              </p>
+              {data.todaySession.status === 'SUBMITTED' && data.todaySession.submittedAt && (
+                <p className="text-xs text-blue-800">
+                  Submitted to Owner at {formatDateTimeIST(data.todaySession.submittedAt)} — waiting for Owner acceptance.
+                </p>
+              )}
+              {data.todaySession.status === 'VERIFIED' && (
+                <p className="text-xs text-emerald-800">
+                  Accepted &amp; Verified by {data.todaySession.verifiedBy?.fullName || 'Owner'}
+                  {data.todaySession.verifiedAt ? ` on ${formatDateTimeIST(data.todaySession.verifiedAt)}` : ''}.
+                </p>
+              )}
+              {data.todaySession.notes && (
+                <p className="text-xs text-slate-600">Note: {data.todaySession.notes}</p>
+              )}
+            </div>
+
+            {data.todaySession.totalEnteredCount > 0 && data.todaySession.status !== 'VERIFIED' && (
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  type="text"
+                  value={handoverNote}
+                  onChange={(e) => setHandoverNote(e.target.value)}
+                  placeholder="Optional cash handover note..."
+                  className="min-h-[40px] px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-xl w-52"
+                />
+                <button
+                  type="button"
+                  disabled={submittingDay}
+                  onClick={submitTodayCollection}
+                  className={`min-h-[40px] inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white rounded-xl cursor-pointer disabled:opacity-50 ${
+                    data.todaySession.status === 'SUBMITTED'
+                      ? 'bg-blue-700 hover:bg-blue-800'
+                      : 'bg-slate-900 hover:bg-slate-800'
+                  }`}
+                >
+                  <Send className="w-3.5 h-3.5" />
+                  {submittingDay
+                    ? 'Submitting...'
+                    : data.todaySession.status === 'SUBMITTED'
+                    ? 'Re-submit Today Collection'
+                    : "Submit Today's Collection"}
+                </button>
+              </div>
+            )}
           </div>
         </div>
+      )}
+
+      {/* DEFAULT SEPARATED VIEW: Full Cable TV Card + Full Internet Broadband Card */}
+      {viewMode === 'SEPARATED' && cableStats && internetStats ? (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          {renderWorkerServiceCard('CABLE', cableStats)}
+          {renderWorkerServiceCard('INTERNET', internetStats)}
+        </div>
+      ) : (
+        data?.kpis && (
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
+            <div className="bg-white border border-slate-200 rounded-2xl p-4">
+              <p className="text-xs text-slate-500">
+                {viewMode === 'CABLE' ? 'Total Box Amount' : viewMode === 'INTERNET' ? 'Total Plan Amount' : 'Total Plan Amount'}
+              </p>
+              <p className="mt-1 text-xl font-bold font-mono text-slate-900 tabular-nums">
+                {formatINR(data.kpis.totalPlanAmountPaise ?? 0)}
+              </p>
+            </div>
+            <div className="bg-white border border-slate-200 rounded-2xl p-4">
+              <p className="text-xs text-slate-500">
+                {viewMode === 'CABLE' ? 'Active Box Amount' : viewMode === 'INTERNET' ? 'Active Plan Amount' : 'Active Monthly Billing'}
+              </p>
+              <p className="mt-1 text-xl font-bold font-mono text-slate-900 tabular-nums">
+                {formatINR(data.kpis.activeAmountPaise ?? 0)}
+              </p>
+            </div>
+            <div className="bg-white border border-slate-200 rounded-2xl p-4">
+              <p className="text-xs text-slate-500">Pending Due ({data.kpis.remainingAssignedCustomers})</p>
+              <p className="mt-1 text-xl font-bold font-mono text-red-700 tabular-nums">
+                {formatINR(data.kpis.totalOutstandingPaise ?? 0)}
+              </p>
+            </div>
+            <div className="bg-white border border-slate-200 rounded-2xl p-4">
+              <p className="text-xs text-slate-500">Today&apos;s Collection</p>
+              <p className="mt-1 text-xl font-bold font-mono text-emerald-700 tabular-nums">
+                {formatINR(data.kpis.todayTotalPaise ?? 0)}
+              </p>
+            </div>
+            <div className="bg-white border border-slate-200 rounded-2xl p-4">
+              <p className="text-xs text-slate-500">Cash Collected</p>
+              <p className="mt-1 text-xl font-bold font-mono text-slate-900 tabular-nums">
+                {formatINR(data.kpis.todayCashPaise ?? 0)}
+              </p>
+            </div>
+            <div className="bg-white border border-slate-200 rounded-2xl p-4">
+              <p className="text-xs text-slate-500">UPI Collected</p>
+              <p className="mt-1 text-xl font-bold font-mono text-blue-700 tabular-nums">
+                {formatINR(data.kpis.todayUpiPaise ?? 0)}
+              </p>
+            </div>
+            <div className="bg-white border border-slate-200 rounded-2xl p-4">
+              <p className="text-xs text-slate-500">Today&apos;s Transactions</p>
+              <p className="mt-1 text-xl font-bold font-mono text-slate-900 tabular-nums">
+                {data.kpis.todayTransactionsCount ?? 0}
+              </p>
+            </div>
+            <div className="bg-white border border-slate-200 rounded-2xl p-4">
+              <p className="text-xs text-slate-500">Monthly Total</p>
+              <p className="mt-1 text-xl font-bold font-mono text-slate-900 tabular-nums">
+                {formatINR(data.kpis.monthTotalPaise ?? 0)}
+              </p>
+            </div>
+          </div>
+        )
       )}
 
       {/* 4 Main Quick Actions (>= 48px touch targets) */}
@@ -319,6 +640,7 @@ export const WorkerDashboard: React.FC<{ onNavigate: (path: string) => void }> =
                   </div>
                   <p className="text-xs text-slate-500 font-mono">
                     {item.mobile} · {item.area}
+                    {item.serviceLabel ? ` · ${item.serviceLabel}` : ''}
                   </p>
                   <p className="text-xs text-slate-600">
                     Previous Payment: <span className="font-mono font-medium">{item.lastPaymentFormatted}</span>
@@ -350,6 +672,7 @@ export const WorkerDashboard: React.FC<{ onNavigate: (path: string) => void }> =
                         lastPaymentAmountPaise: item.lastPaymentAmountPaise,
                         lastPaymentMethod: item.lastPaymentMethod,
                         lastPaymentDateText: item.lastPaymentFormatted !== '—' ? item.lastPaymentFormatted : null,
+                        serviceLabel: item.serviceLabel || null,
                       })
                     }
                     className="min-h-[44px] inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-emerald-800 bg-emerald-50 border border-emerald-300 rounded-xl hover:bg-emerald-100 cursor-pointer"
@@ -371,45 +694,103 @@ export const WorkerDashboard: React.FC<{ onNavigate: (path: string) => void }> =
         </div>
       </div>
 
-      {/* Recent Collection Activity */}
-      <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden">
-        <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between">
-          <h2 className="text-sm font-semibold text-slate-900">Recent Collections Today</h2>
-          <button
-            type="button"
-            onClick={() => onNavigate('/worker/pending')}
-            className="text-xs font-semibold text-blue-700 hover:underline cursor-pointer"
-          >
-            Pending Route →
-          </button>
-        </div>
-
-        <div className="divide-y divide-slate-100">
-          {recentCollections.length === 0 ? (
-            <p className="px-5 py-8 text-center text-xs text-slate-500">
-              No collections recorded today yet. Tap &quot;Record Payment&quot; when visiting a customer.
-            </p>
-          ) : (
-            recentCollections.map((c) => (
-              <div
-                key={c.id}
-                onClick={() => onNavigate(`/worker/receipt/${c.id}`)}
-                className="px-5 py-3.5 min-h-[60px] flex items-center justify-between gap-4 hover:bg-slate-50 cursor-pointer"
-              >
-                <div className="min-w-0">
-                  <p className="text-sm font-semibold text-slate-900 truncate">{c.customer.name}</p>
-                  <p className="text-xs text-slate-500 font-mono truncate">
-                    {c.receiptNumber} · {c.method} · {formatDateTimeIST(c.paymentDate)}
-                  </p>
-                </div>
-                <span className="font-mono text-base font-bold text-emerald-700 tabular-nums shrink-0">
-                  {formatINR(c.amountPaise)}
-                </span>
+      {/* Recent Collection Activity: Separated in SEPARATED view */}
+      {viewMode === 'SEPARATED' && cableStats && internetStats ? (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          {[
+            { title: 'Cable TV Recent Collections Today', rows: cableStats.recentCollections ?? [] },
+            { title: 'Internet Recent Collections Today', rows: internetStats.recentCollections ?? [] },
+          ].map((sec) => (
+            <div key={sec.title} className="bg-white border border-slate-200 rounded-2xl overflow-hidden">
+              <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between">
+                <h2 className="text-sm font-semibold text-slate-900">{sec.title}</h2>
+                <button
+                  type="button"
+                  onClick={() => onNavigate('/worker/pending')}
+                  className="text-xs font-semibold text-blue-700 hover:underline cursor-pointer"
+                >
+                  Pending Route →
+                </button>
               </div>
-            ))
-          )}
+              <div className="divide-y divide-slate-100">
+                {sec.rows.length === 0 ? (
+                  <p className="px-5 py-6 text-center text-xs text-slate-500">
+                    No collections recorded today in this section.
+                  </p>
+                ) : (
+                  sec.rows.map((c) => (
+                    <div
+                      key={c.id}
+                      onClick={() => onNavigate(`/worker/receipt/${c.id}`)}
+                      className="px-5 py-3 min-h-[56px] flex items-center justify-between gap-4 hover:bg-slate-50 cursor-pointer"
+                    >
+                      <div className="min-w-0">
+                        <p className="text-sm font-semibold text-slate-900 truncate">{c.customer.name}</p>
+                        <p className="text-xs text-slate-500 font-mono truncate">
+                          {c.receiptNumber} · {c.method} · {formatDateTimeIST(c.paymentDate)}
+                        </p>
+                      </div>
+                      <span className="font-mono text-sm font-bold text-emerald-700 tabular-nums shrink-0">
+                        {formatINR(c.amountPaise)}
+                      </span>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+          ))}
         </div>
-      </div>
+      ) : (
+        <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden">
+          <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between">
+            <h2 className="text-sm font-semibold text-slate-900">Recent Collections Today</h2>
+            <button
+              type="button"
+              onClick={() => onNavigate('/worker/pending')}
+              className="text-xs font-semibold text-blue-700 hover:underline cursor-pointer"
+            >
+              Pending Route →
+            </button>
+          </div>
+
+          <div className="divide-y divide-slate-100">
+            {recentCollections.length === 0 ? (
+              <p className="px-5 py-8 text-center text-xs text-slate-500">
+                No collections recorded today yet. Tap &quot;Record Payment&quot; when visiting a customer.
+              </p>
+            ) : (
+              recentCollections.map((c) => {
+                const svc =
+                  c.customer.cableEnabled && c.customer.internetEnabled
+                    ? 'Cable + Internet'
+                    : c.customer.internetEnabled
+                    ? 'Internet'
+                    : c.customer.cableEnabled
+                    ? 'Cable TV'
+                    : '';
+                return (
+                  <div
+                    key={c.id}
+                    onClick={() => onNavigate(`/worker/receipt/${c.id}`)}
+                    className="px-5 py-3.5 min-h-[60px] flex items-center justify-between gap-4 hover:bg-slate-50 cursor-pointer"
+                  >
+                    <div className="min-w-0">
+                      <p className="text-sm font-semibold text-slate-900 truncate">{c.customer.name}</p>
+                      <p className="text-xs text-slate-500 font-mono truncate">
+                        {c.receiptNumber} · {c.method}
+                        {svc ? ` · ${svc}` : ''} · {formatDateTimeIST(c.paymentDate)}
+                      </p>
+                    </div>
+                    <span className="font-mono text-base font-bold text-emerald-700 tabular-nums shrink-0">
+                      {formatINR(c.amountPaise)}
+                    </span>
+                  </div>
+                );
+              })
+            )}
+          </div>
+        </div>
+      )}
       <WhatsAppComposerModal
         open={Boolean(waCustomer)}
         customer={waCustomer}

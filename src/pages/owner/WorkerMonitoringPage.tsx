@@ -26,8 +26,15 @@ interface WorkerData {
     sessionDate: string;
     cashTotalPaise: number;
     upiTotalPaise: number;
+    cableTotalPaise?: number;
+    internetTotalPaise?: number;
+    pendingApprovalCount?: number;
+    pendingAmountPaise?: number;
     transactionCount: number;
     status: string;
+    submittedAt?: string | null;
+    verifiedAt?: string | null;
+    notes?: string | null;
     worker: { fullName: string };
     verifiedBy: { fullName: string } | null;
   }>;
@@ -79,6 +86,10 @@ export const WorkerMonitoringPage: React.FC = () => {
   const [revError, setRevError] = useState('');
   const [revBusy, setRevBusy] = useState(false);
 
+  const [sessionNotice, setSessionNotice] = useState('');
+  const [returnTarget, setReturnTarget] = useState<WorkerData['sessions'][0] | null>(null);
+  const [returnReason, setReturnReason] = useState('');
+
   const load = () => {
     setLoading(true);
     apiFetch<WorkerData>('/api/admin/workers')
@@ -91,7 +102,26 @@ export const WorkerMonitoringPage: React.FC = () => {
   }, []);
 
   const verifySession = async (id: number) => {
-    await apiFetch(`/api/admin/sessions/${id}/verify`, { method: 'POST', body: JSON.stringify({}) });
+    await apiFetch(`/api/admin/sessions/${id}/verify`, {
+      method: 'POST',
+      body: JSON.stringify({ approvePending: true }),
+    });
+    setSessionNotice('Worker daily collection accepted & verified.');
+    setTimeout(() => setSessionNotice(''), 4000);
+    load();
+  };
+
+  const submitReturnSession = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!returnTarget) return;
+    await apiFetch(`/api/admin/sessions/${returnTarget.id}/return`, {
+      method: 'POST',
+      body: JSON.stringify({ reason: returnReason }),
+    });
+    setReturnTarget(null);
+    setReturnReason('');
+    setSessionNotice('Returned daily collection to worker for review.');
+    setTimeout(() => setSessionNotice(''), 4000);
     load();
   };
 
@@ -144,13 +174,77 @@ export const WorkerMonitoringPage: React.FC = () => {
   if (!data) return null;
 
   const reversalRequests = data.reversalRequests || [];
+  const submittedSessions = data.sessions.filter((s) => s.status === 'SUBMITTED');
 
   return (
     <div className="space-y-6">
       <div>
         <h1 className="text-xl font-bold text-slate-900">Worker Monitoring &amp; Reconciliation</h1>
-        <p className="text-xs text-slate-500 mt-0.5">Verify daily worker cash/UPI handoffs and review reversal &amp; correction requests</p>
+        <p className="text-xs text-slate-500 mt-0.5">Accept submitted daily collections, verify cash/UPI handoffs, and review reversal &amp; correction requests</p>
       </div>
+
+      {sessionNotice && (
+        <div className="bg-emerald-50 border border-emerald-200 rounded-xl px-4 py-3 text-xs font-semibold text-emerald-800">
+          {sessionNotice}
+        </div>
+      )}
+
+      {/* Submitted Daily Collections Awaiting Owner Acceptance */}
+      {submittedSessions.length > 0 && (
+        <div className="bg-blue-50/70 border border-blue-300 rounded-xl overflow-hidden">
+          <div className="px-5 py-3.5 border-b border-blue-200 flex items-center justify-between">
+            <h2 className="text-sm font-bold text-slate-900">
+              Submitted Daily Collections Awaiting Owner Acceptance ({submittedSessions.length})
+            </h2>
+          </div>
+          <div className="divide-y divide-blue-200/60 bg-white">
+            {submittedSessions.map((s) => (
+              <div key={s.id} className="p-4 flex flex-wrap items-center justify-between gap-4">
+                <div className="space-y-1 text-xs">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-bold text-sm text-slate-900">{s.worker.fullName}</span>
+                    <span className="font-mono text-slate-600">{s.sessionDate}</span>
+                    <StatusText status={s.status} />
+                  </div>
+                  <p className="font-mono text-slate-700">
+                    Cash {formatINR(s.cashTotalPaise)} · UPI {formatINR(s.upiTotalPaise)} · Total{' '}
+                    <strong className="text-emerald-700">
+                      {formatINR(s.cashTotalPaise + s.upiTotalPaise + (s.pendingAmountPaise ?? 0))}
+                    </strong>{' '}
+                    ({s.transactionCount + (s.pendingApprovalCount ?? 0)} entries)
+                  </p>
+                  <p className="text-slate-500 font-mono">
+                    Cable {formatINR(s.cableTotalPaise ?? 0)} · Internet {formatINR(s.internetTotalPaise ?? 0)}
+                    {s.submittedAt ? ` · Submitted ${formatDateTimeIST(s.submittedAt)}` : ''}
+                  </p>
+                  {s.notes && <p className="text-slate-700">Worker note: &ldquo;{s.notes}&rdquo;</p>}
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => verifySession(s.id)}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-emerald-700 rounded-lg hover:bg-emerald-800 cursor-pointer"
+                  >
+                    <ShieldCheck className="w-3.5 h-3.5" />
+                    Accept Collection
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setReturnTarget(s);
+                      setReturnReason('');
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-amber-800 bg-amber-50 border border-amber-300 rounded-lg hover:bg-amber-100 cursor-pointer"
+                  >
+                    <XCircle className="w-3.5 h-3.5" />
+                    Return to Worker
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* Worker Performance Cards */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
@@ -328,20 +422,38 @@ export const WorkerMonitoringPage: React.FC = () => {
                   <td className="px-4 py-2.5 font-medium text-slate-900">{s.worker.fullName}</td>
                   <td className="px-4 py-2.5 text-right font-mono tabular-nums">{formatINR(s.cashTotalPaise)}</td>
                   <td className="px-4 py-2.5 text-right font-mono tabular-nums">{formatINR(s.upiTotalPaise)}</td>
-                  <td className="px-4 py-2.5 text-right font-mono font-bold tabular-nums">{formatINR(s.cashTotalPaise + s.upiTotalPaise)}</td>
+                  <td className="px-4 py-2.5 text-right font-mono font-bold tabular-nums">
+                    {formatINR(s.cashTotalPaise + s.upiTotalPaise + (s.pendingAmountPaise ?? 0))}
+                  </td>
                   <td className="px-4 py-2.5"><StatusText status={s.status} /></td>
                   <td className="px-4 py-2.5 text-right">
                     {s.status !== 'VERIFIED' ? (
-                      <button
-                        type="button"
-                        onClick={() => verifySession(s.id)}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-white bg-blue-700 rounded hover:bg-blue-800 cursor-pointer"
-                      >
-                        <ShieldCheck className="w-3.5 h-3.5" />
-                        Verify Cash
-                      </button>
+                      <div className="inline-flex items-center gap-1.5 justify-end">
+                        <button
+                          type="button"
+                          onClick={() => verifySession(s.id)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-white bg-emerald-700 rounded hover:bg-emerald-800 cursor-pointer"
+                        >
+                          <ShieldCheck className="w-3.5 h-3.5" />
+                          Accept Collection
+                        </button>
+                        {s.status === 'SUBMITTED' && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setReturnTarget(s);
+                              setReturnReason('');
+                            }}
+                            className="inline-flex items-center gap-1 px-2 py-1 text-xs font-semibold text-amber-800 border border-amber-300 rounded hover:bg-amber-50 cursor-pointer"
+                          >
+                            Return
+                          </button>
+                        )}
+                      </div>
                     ) : (
-                      <span className="text-slate-500">Verified by {s.verifiedBy?.fullName || 'Owner'}</span>
+                      <span className="text-emerald-700 font-medium">
+                        Accepted by {s.verifiedBy?.fullName || 'Owner'}
+                      </span>
                     )}
                   </td>
                 </tr>
@@ -423,6 +535,39 @@ export const WorkerMonitoringPage: React.FC = () => {
                 }`}
               >
                 {revBusy ? 'Processing...' : revModal.decision === 'APPROVE' ? 'Confirm Reversal' : 'Confirm Reject'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Return Session Modal */}
+      {returnTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
+          <form onSubmit={submitReturnSession} className="w-full max-w-md bg-white border border-slate-200 rounded-xl p-6 space-y-4 shadow-xl">
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-semibold text-slate-900">Return Daily Collection to Worker</h3>
+              <button type="button" onClick={() => setReturnTarget(null)} className="text-slate-400 cursor-pointer"><X className="w-4 h-4" /></button>
+            </div>
+            <p className="text-xs text-slate-600">
+              {returnTarget.worker.fullName} · {returnTarget.sessionDate} · {formatINR(returnTarget.cashTotalPaise + returnTarget.upiTotalPaise)}
+            </p>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">Reason for returning *</label>
+              <textarea
+                required
+                minLength={3}
+                rows={3}
+                value={returnReason}
+                onChange={(e) => setReturnReason(e.target.value)}
+                placeholder="e.g. Cash handover short by ₹200, please check receipt..."
+                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+              />
+            </div>
+            <div className="flex justify-end gap-2">
+              <button type="button" onClick={() => setReturnTarget(null)} className="px-4 py-2 text-xs border border-slate-300 rounded-lg cursor-pointer">Cancel</button>
+              <button type="submit" className="px-4 py-2 text-xs font-semibold text-white bg-amber-700 hover:bg-amber-800 rounded-lg cursor-pointer">
+                Return to Worker
               </button>
             </div>
           </form>

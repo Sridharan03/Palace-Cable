@@ -12,12 +12,126 @@ import {
 
 const router = Router();
 
+type ServiceFilter = 'ALL' | 'CABLE' | 'INTERNET';
+
+function parseServiceFilter(raw: unknown): ServiceFilter {
+  const s = String(raw || 'ALL').toUpperCase();
+  if (s === 'CABLE' || s === 'INTERNET') return s;
+  return 'ALL';
+}
+
+function matchesService(
+  cust: { cableEnabled: boolean; internetEnabled: boolean },
+  service: ServiceFilter
+): boolean {
+  if (service === 'CABLE') return Boolean(cust.cableEnabled);
+  if (service === 'INTERNET') return Boolean(cust.internetEnabled);
+  return true;
+}
+
+function splitAmountByService(
+  amountPaise: number,
+  cust: {
+    cableEnabled: boolean;
+    internetEnabled: boolean;
+    cableChargePaise: number;
+    internetChargePaise: number;
+  }
+): { cablePaise: number; internetPaise: number } {
+  if (cust.cableEnabled && !cust.internetEnabled) {
+    return { cablePaise: amountPaise, internetPaise: 0 };
+  }
+  if (!cust.cableEnabled && cust.internetEnabled) {
+    return { cablePaise: 0, internetPaise: amountPaise };
+  }
+  if (cust.cableEnabled && cust.internetEnabled) {
+    const total = (cust.cableChargePaise || 0) + (cust.internetChargePaise || 0);
+    if (total > 0) {
+      const cablePaise = Math.round((amountPaise * (cust.cableChargePaise || 0)) / total);
+      return { cablePaise, internetPaise: amountPaise - cablePaise };
+    }
+    const half = Math.round(amountPaise / 2);
+    return { cablePaise: half, internetPaise: amountPaise - half };
+  }
+  return { cablePaise: amountPaise, internetPaise: 0 };
+}
+
+function getPaymentAmountForService(
+  amountPaise: number,
+  cust: {
+    cableEnabled: boolean;
+    internetEnabled: boolean;
+    cableChargePaise: number;
+    internetChargePaise: number;
+  },
+  service: ServiceFilter
+): number {
+  if (service === 'ALL') return amountPaise;
+  const split = splitAmountByService(amountPaise, cust);
+  return service === 'CABLE' ? split.cablePaise : split.internetPaise;
+}
+
+function getInvoiceMetricsForService(
+  inv: {
+    currentBillPaise: number;
+    remainingDuePaise: number;
+    cableChargePaise: number;
+    internetChargePaise: number;
+    customer: {
+      cableEnabled: boolean;
+      internetEnabled: boolean;
+      cableChargePaise: number;
+      internetChargePaise: number;
+    };
+  },
+  service: ServiceFilter
+): { billedPaise: number; remainingPaise: number } {
+  if (service === 'ALL') {
+    return { billedPaise: inv.currentBillPaise, remainingPaise: inv.remainingDuePaise };
+  }
+  const c = inv.customer;
+  if (service === 'CABLE') {
+    if (!c.cableEnabled) return { billedPaise: 0, remainingPaise: 0 };
+    if (!c.internetEnabled) return { billedPaise: inv.currentBillPaise, remainingPaise: inv.remainingDuePaise };
+    const totalSub = inv.cableChargePaise + inv.internetChargePaise;
+    const remCable =
+      totalSub > 0
+        ? Math.round((inv.remainingDuePaise * inv.cableChargePaise) / totalSub)
+        : Math.round(inv.remainingDuePaise / 2);
+    return { billedPaise: inv.cableChargePaise, remainingPaise: remCable };
+  }
+  // INTERNET
+  if (!c.internetEnabled) return { billedPaise: 0, remainingPaise: 0 };
+  if (!c.cableEnabled) return { billedPaise: inv.currentBillPaise, remainingPaise: inv.remainingDuePaise };
+  const totalSub = inv.cableChargePaise + inv.internetChargePaise;
+  const remCable =
+    totalSub > 0
+      ? Math.round((inv.remainingDuePaise * inv.cableChargePaise) / totalSub)
+      : Math.round(inv.remainingDuePaise / 2);
+  return { billedPaise: inv.internetChargePaise, remainingPaise: inv.remainingDuePaise - remCable };
+}
+
+function getCustomerPlanAmountForService(
+  cust: {
+    cableEnabled: boolean;
+    internetEnabled: boolean;
+    cableChargePaise: number;
+    internetChargePaise: number;
+  },
+  service: ServiceFilter
+): number {
+  if (service === 'CABLE') return cust.cableEnabled ? cust.cableChargePaise : 0;
+  if (service === 'INTERNET') return cust.internetEnabled ? cust.internetChargePaise : 0;
+  return (cust.cableEnabled ? cust.cableChargePaise : 0) + (cust.internetEnabled ? cust.internetChargePaise : 0);
+}
+
 router.get('/owner', requireAuth, requireRole('OWNER'), async (req: AuthedRequest, res) => {
   try {
     const prisma = getPrisma();
     const ist = getISTParts();
     const currMonth = ist.yearMonth;
     const prevMonth = shiftYearMonth(currMonth, -1);
+    const service = parseServiceFilter(req.query.service);
 
     const range = String(req.query.range || 'month');
     const customFrom = req.query.from ? String(req.query.from) : '';
@@ -44,21 +158,37 @@ router.get('/owner', requireAuth, requireRole('OWNER'), async (req: AuthedReques
       ({ start: periodStart, end: periodEnd } = istMonthRangeToUTC(currMonth));
     }
 
+    const customerSummarySelect = {
+      id: true,
+      customerCode: true,
+      name: true,
+      mobile: true,
+      area: true,
+      cableEnabled: true,
+      internetEnabled: true,
+      cableChargePaise: true,
+      internetChargePaise: true,
+      setTopBoxNo: true,
+      internetPlanName: true,
+      internetUsername: true,
+    } as const;
+
     const [
-      customers,
-      currInvoices,
-      periodPayments,
-      todayPayments,
-      monthPayments,
+      allCustomers,
+      allCurrInvoices,
+      allPeriodPayments,
+      allTodayPayments,
+      allMonthPayments,
       pendingApprovalsCount,
-      recentRegistrations,
+      allRecentRegistrations,
       workers,
       allClosings,
+      submittedSessionsRaw,
     ] = await Promise.all([
       prisma.customer.findMany({ where: { isDeleted: false } }),
       prisma.invoice.findMany({
-        where: { accountingMonth: currMonth },
-        include: { customer: { select: { id: true, customerCode: true, name: true, mobile: true, area: true } } },
+        where: { accountingMonth: currMonth, customer: { isDeleted: false } },
+        include: { customer: { select: customerSummarySelect } },
       }),
       prisma.payment.findMany({
         where: {
@@ -66,7 +196,7 @@ router.get('/owner', requireAuth, requireRole('OWNER'), async (req: AuthedReques
           status: { in: ['CONFIRMED', 'FLAGGED'] },
         },
         include: {
-          customer: { select: { id: true, customerCode: true, name: true } },
+          customer: { select: customerSummarySelect },
           collectedBy: { select: { id: true, fullName: true } },
         },
         orderBy: { paymentDate: 'desc' },
@@ -79,38 +209,203 @@ router.get('/owner', requireAuth, requireRole('OWNER'), async (req: AuthedReques
           },
           status: { in: ['CONFIRMED', 'FLAGGED'] },
         },
+        include: { customer: { select: customerSummarySelect } },
       }),
       prisma.payment.findMany({
         where: { accountingMonth: currMonth, status: { in: ['CONFIRMED', 'FLAGGED'] } },
+        include: { customer: { select: customerSummarySelect } },
       }),
       prisma.monthlyClosing.count({ where: { status: { in: ['DRAFT', 'READY_FOR_APPROVAL', 'APPROVED'] } } }),
       prisma.customer.findMany({
         where: { isDeleted: false },
         orderBy: { registrationDate: 'desc' },
-        take: 6,
+        take: 25,
       }),
       prisma.user.findMany({
         where: { role: { name: 'WORKER' }, isActive: true },
         select: { id: true, fullName: true, username: true },
       }),
       prisma.monthlyClosing.findMany({ orderBy: { accountingMonth: 'asc' }, take: 6 }),
+      prisma.collectionSession.findMany({
+        where: { status: 'SUBMITTED' },
+        include: { worker: { select: { id: true, fullName: true, username: true } } },
+        orderBy: [{ submittedAt: 'desc' }, { sessionDate: 'desc' }],
+      }),
     ]);
 
+    const nowDate = new Date();
+    const in15Days = new Date(Date.now() + 15 * 86400000);
+
+    const buildServiceStats = (svc: 'CABLE' | 'INTERNET') => {
+      const svcCustomers = allCustomers.filter((c) => matchesService(c, svc));
+      const svcActiveCustomers = svcCustomers.filter((c) => c.status === 'ACTIVE');
+      const svcInvoices = allCurrInvoices.filter((inv) => matchesService(inv.customer, svc));
+      const svcPeriodPayments = allPeriodPayments.filter((p) => matchesService(p.customer, svc));
+      const svcTodayPayments = allTodayPayments.filter((p) => matchesService(p.customer, svc));
+      const svcMonthPayments = allMonthPayments.filter((p) => matchesService(p.customer, svc));
+
+      const totalPlanAmountPaise = svcCustomers.reduce(
+        (s, c) => s + getCustomerPlanAmountForService(c, svc),
+        0
+      );
+      const activeAmountPaise = svcActiveCustomers.reduce(
+        (s, c) => s + getCustomerPlanAmountForService(c, svc),
+        0
+      );
+      const inactiveAmountPaise = Math.max(0, totalPlanAmountPaise - activeAmountPaise);
+
+      const billedPaise = svcInvoices.reduce(
+        (s, inv) => s + getInvoiceMetricsForService(inv, svc).billedPaise,
+        0
+      );
+      const outstandingPaise = svcInvoices.reduce(
+        (s, inv) => s + getInvoiceMetricsForService(inv, svc).remainingPaise,
+        0
+      );
+      const collectedTodayPaise = svcTodayPayments.reduce(
+        (s, p) => s + getPaymentAmountForService(p.amountPaise, p.customer, svc),
+        0
+      );
+      const collectedThisMonthPaise = svcMonthPayments.reduce(
+        (s, p) => s + getPaymentAmountForService(p.amountPaise, p.customer, svc),
+        0
+      );
+      const periodCashPaise = svcPeriodPayments
+        .filter((p) => p.method === 'CASH')
+        .reduce((s, p) => s + getPaymentAmountForService(p.amountPaise, p.customer, svc), 0);
+      const periodUpiPaise = svcPeriodPayments
+        .filter((p) => p.method === 'UPI')
+        .reduce((s, p) => s + getPaymentAmountForService(p.amountPaise, p.customer, svc), 0);
+      const periodTotalPaise = periodCashPaise + periodUpiPaise;
+
+      const pendingRows = svcInvoices
+        .filter((i) => getInvoiceMetricsForService(i, svc).remainingPaise > 0)
+        .sort(
+          (a, b) =>
+            getInvoiceMetricsForService(b, svc).remainingPaise -
+            getInvoiceMetricsForService(a, svc).remainingPaise
+        );
+
+      const pendingCustomersCount = pendingRows.length;
+      const paidCustomersCount = Math.max(0, svcActiveCustomers.length - pendingCustomersCount);
+
+      return {
+        totalCustomers: svcCustomers.length,
+        activeCustomers: svcActiveCustomers.length,
+        inactiveCustomers: svcCustomers.length - svcActiveCustomers.length,
+        totalPlanAmountPaise,
+        activeAmountPaise,
+        inactiveAmountPaise,
+        billedPaise,
+        collectedThisMonthPaise,
+        collectedTodayPaise,
+        periodTotalPaise,
+        periodCashPaise,
+        periodUpiPaise,
+        outstandingPaise,
+        pendingCustomersCount,
+        paidCustomersCount,
+        recentTransactions: svcPeriodPayments.slice(0, 6).map((tx) => ({
+          ...tx,
+          serviceAmountPaise: getPaymentAmountForService(tx.amountPaise, tx.customer, svc),
+        })),
+        pendingCustomers: pendingRows.slice(0, 8).map((i) => {
+          const metrics = getInvoiceMetricsForService(i, svc);
+          return {
+            customerId: i.customer.id,
+            customerCode: i.customer.customerCode,
+            name: i.customer.name,
+            mobile: i.customer.mobile,
+            area: i.customer.area,
+            cableEnabled: i.customer.cableEnabled,
+            internetEnabled: i.customer.internetEnabled,
+            setTopBoxNo: i.customer.setTopBoxNo,
+            internetPlanName: i.customer.internetPlanName,
+            internetUsername: i.customer.internetUsername,
+            totalPayablePaise: i.totalPayablePaise,
+            paidAmountPaise: i.paidAmountPaise,
+            remainingDuePaise: metrics.remainingPaise,
+            status: i.status,
+          };
+        }),
+      };
+    };
+
+    const cableStats = buildServiceStats('CABLE');
+    const internetStats = buildServiceStats('INTERNET');
+
+    const internetUpcomingRenewalsCount = allCustomers.filter(
+      (c) =>
+        c.internetEnabled &&
+        c.status === 'ACTIVE' &&
+        c.renewalDate &&
+        c.renewalDate >= nowDate &&
+        c.renewalDate <= in15Days
+    ).length;
+
+    const serviceBreakdown = {
+      cable: cableStats,
+      internet: {
+        ...internetStats,
+        upcomingRenewalsCount: internetUpcomingRenewalsCount,
+      },
+    };
+
+    // Apply selected service filter (ALL | CABLE | INTERNET)
+    const customers = allCustomers.filter((c) => matchesService(c, service));
+    const currInvoices = allCurrInvoices.filter((inv) => matchesService(inv.customer, service));
+    const periodPayments = allPeriodPayments.filter((p) => matchesService(p.customer, service));
+    const todayPayments = allTodayPayments.filter((p) => matchesService(p.customer, service));
+    const monthPayments = allMonthPayments.filter((p) => matchesService(p.customer, service));
+
     const totalCustomers = customers.length;
-    const activeCustomers = customers.filter((c) => c.status === 'ACTIVE').length;
+    const activeCustomersList = customers.filter((c) => c.status === 'ACTIVE');
+    const activeCustomers = activeCustomersList.length;
     const inactiveCustomers = totalCustomers - activeCustomers;
-    const totalCableConnections = customers.filter((c) => c.status === 'ACTIVE' && c.cableEnabled).length;
-    const totalInternetConnections = customers.filter((c) => c.status === 'ACTIVE' && c.internetEnabled).length;
+    const totalCableConnections =
+      service === 'INTERNET' ? 0 : customers.filter((c) => c.status === 'ACTIVE' && c.cableEnabled).length;
+    const totalInternetConnections =
+      service === 'CABLE' ? 0 : customers.filter((c) => c.status === 'ACTIVE' && c.internetEnabled).length;
 
-    const monthlyBillingValuePaise = currInvoices.reduce((s, i) => s + i.currentBillPaise, 0);
-    const totalOutstandingPaise = currInvoices.reduce((s, i) => s + i.remainingDuePaise, 0);
-    const todaysCollectionsPaise = todayPayments.reduce((s, p) => s + p.amountPaise, 0);
-    const thisMonthCollectionsPaise = monthPayments.reduce((s, p) => s + p.amountPaise, 0);
+    const totalPlanAmountPaise = customers.reduce(
+      (s, c) => s + getCustomerPlanAmountForService(c, service),
+      0
+    );
+    const activeAmountPaise = activeCustomersList.reduce(
+      (s, c) => s + getCustomerPlanAmountForService(c, service),
+      0
+    );
+    const inactiveAmountPaise = Math.max(0, totalPlanAmountPaise - activeAmountPaise);
 
-    const cashCollectedPaise = periodPayments.filter((p) => p.method === 'CASH').reduce((s, p) => s + p.amountPaise, 0);
-    const upiCollectedPaise = periodPayments.filter((p) => p.method === 'UPI').reduce((s, p) => s + p.amountPaise, 0);
+    const monthlyBillingValuePaise = currInvoices.reduce(
+      (s, i) => s + getInvoiceMetricsForService(i, service).billedPaise,
+      0
+    );
+    const totalOutstandingPaise = currInvoices.reduce(
+      (s, i) => s + getInvoiceMetricsForService(i, service).remainingPaise,
+      0
+    );
+    const todaysCollectionsPaise = todayPayments.reduce(
+      (s, p) => s + getPaymentAmountForService(p.amountPaise, p.customer, service),
+      0
+    );
+    const thisMonthCollectionsPaise = monthPayments.reduce(
+      (s, p) => s + getPaymentAmountForService(p.amountPaise, p.customer, service),
+      0
+    );
 
-    // Chart 1: Daily collections (last 14 days or within period)
+    const cashCollectedPaise = periodPayments
+      .filter((p) => p.method === 'CASH')
+      .reduce((s, p) => s + getPaymentAmountForService(p.amountPaise, p.customer, service), 0);
+    const upiCollectedPaise = periodPayments
+      .filter((p) => p.method === 'UPI')
+      .reduce((s, p) => s + getPaymentAmountForService(p.amountPaise, p.customer, service), 0);
+
+    const pendingCustomersCount = currInvoices.filter(
+      (i) => getInvoiceMetricsForService(i, service).remainingPaise > 0
+    ).length;
+
+    // Chart 1: Daily collections (last 14 days)
     const dailyMap = new Map<string, { date: string; label: string; cash: number; upi: number; total: number }>();
     for (let d = 13; d >= 0; d--) {
       const dt = new Date(Date.now() - d * 86400000);
@@ -127,22 +422,25 @@ router.get('/owner', requireAuth, requireRole('OWNER'), async (req: AuthedReques
       const key = getISTParts(p.paymentDate).isoDate;
       const entry = dailyMap.get(key);
       if (entry) {
-        if (p.method === 'CASH') entry.cash += Math.round(p.amountPaise / 100);
-        else entry.upi += Math.round(p.amountPaise / 100);
-        entry.total += Math.round(p.amountPaise / 100);
+        const amtRupees = Math.round(getPaymentAmountForService(p.amountPaise, p.customer, service) / 100);
+        if (p.method === 'CASH') entry.cash += amtRupees;
+        else entry.upi += amtRupees;
+        entry.total += amtRupees;
       }
     }
 
-    // Chart 2 & 6: Monthly collections & outstanding (from closings + current month)
+    // Chart 2: Monthly collections & outstanding (from closings + current month)
     const monthlyTrend: Array<{ month: string; billed: number; collected: number; outstanding: number }> = [];
-    for (const cl of allClosings) {
-      if (cl.accountingMonth !== currMonth) {
-        monthlyTrend.push({
-          month: cl.monthLabel.split(' ')[0].slice(0, 3) + ' ' + cl.accountingMonth.slice(2, 4),
-          billed: Math.round(cl.totalMonthlyBillingPaise / 100),
-          collected: Math.round(cl.totalCollectionsPaise / 100),
-          outstanding: Math.round(cl.totalClosingOutstandingPaise / 100),
-        });
+    if (service === 'ALL') {
+      for (const cl of allClosings) {
+        if (cl.accountingMonth !== currMonth) {
+          monthlyTrend.push({
+            month: cl.monthLabel.split(' ')[0].slice(0, 3) + ' ' + cl.accountingMonth.slice(2, 4),
+            billed: Math.round(cl.totalMonthlyBillingPaise / 100),
+            collected: Math.round(cl.totalCollectionsPaise / 100),
+            outstanding: Math.round(cl.totalClosingOutstandingPaise / 100),
+          });
+        }
       }
     }
     monthlyTrend.push({
@@ -159,14 +457,36 @@ router.get('/owner', requireAuth, requireRole('OWNER'), async (req: AuthedReques
     ];
 
     // Chart 4: Cable vs Internet revenue
-    const cableRev = currInvoices.reduce((s, i) => s + i.cableChargePaise, 0);
-    const internetRev = currInvoices.reduce((s, i) => s + i.internetChargePaise, 0);
     const cableVsInternet = [
-      { name: 'Cable TV', value: Math.round(cableRev / 100) },
-      { name: 'Internet', value: Math.round(internetRev / 100) },
+      { name: 'Cable TV', value: service === 'INTERNET' ? 0 : Math.round(cableStats.billedPaise / 100) },
+      { name: 'Internet', value: service === 'CABLE' ? 0 : Math.round(internetStats.billedPaise / 100) },
     ];
 
-    // Chart 5: Customer payment status
+    // Chart 5: Cable vs Internet side-by-side comparison
+    const cableVsInternetComparison = [
+      {
+        metric: 'Total Amount',
+        cable: Math.round(cableStats.totalPlanAmountPaise / 100),
+        internet: Math.round(internetStats.totalPlanAmountPaise / 100),
+      },
+      {
+        metric: 'Active Amount',
+        cable: Math.round(cableStats.activeAmountPaise / 100),
+        internet: Math.round(internetStats.activeAmountPaise / 100),
+      },
+      {
+        metric: 'Collected',
+        cable: Math.round(cableStats.collectedThisMonthPaise / 100),
+        internet: Math.round(internetStats.collectedThisMonthPaise / 100),
+      },
+      {
+        metric: 'Outstanding',
+        cable: Math.round(cableStats.outstandingPaise / 100),
+        internet: Math.round(internetStats.outstandingPaise / 100),
+      },
+    ];
+
+    // Chart 6: Customer payment status
     const statusCounts: Record<string, number> = { PAID: 0, PARTIAL: 0, UNPAID: 0, OVERDUE: 0, CREDIT: 0 };
     for (const inv of currInvoices) {
       statusCounts[inv.status] = (statusCounts[inv.status] || 0) + 1;
@@ -175,44 +495,67 @@ router.get('/owner', requireAuth, requireRole('OWNER'), async (req: AuthedReques
       .filter(([, count]) => count > 0)
       .map(([status, count]) => ({ status, count }));
 
-    // Today's worker activity
+    // Today's worker activity with Cable vs Internet split
     const workerActivity = workers.map((w) => {
       const wToday = todayPayments.filter((p) => p.collectedById === w.id);
       const wMonth = monthPayments.filter((p) => p.collectedById === w.id);
+
+      const wTodayAll = allTodayPayments.filter((p) => p.collectedById === w.id);
+      const wMonthAll = allMonthPayments.filter((p) => p.collectedById === w.id);
+
       return {
         id: w.id,
         fullName: w.fullName,
         todayCount: wToday.length,
-        todayTotalPaise: wToday.reduce((s, p) => s + p.amountPaise, 0),
-        todayCashPaise: wToday.filter((p) => p.method === 'CASH').reduce((s, p) => s + p.amountPaise, 0),
-        todayUpiPaise: wToday.filter((p) => p.method === 'UPI').reduce((s, p) => s + p.amountPaise, 0),
-        monthTotalPaise: wMonth.reduce((s, p) => s + p.amountPaise, 0),
+        todayTotalPaise: wToday.reduce((s, p) => s + getPaymentAmountForService(p.amountPaise, p.customer, service), 0),
+        todayCashPaise: wToday
+          .filter((p) => p.method === 'CASH')
+          .reduce((s, p) => s + getPaymentAmountForService(p.amountPaise, p.customer, service), 0),
+        todayUpiPaise: wToday
+          .filter((p) => p.method === 'UPI')
+          .reduce((s, p) => s + getPaymentAmountForService(p.amountPaise, p.customer, service), 0),
+        monthTotalPaise: wMonth.reduce((s, p) => s + getPaymentAmountForService(p.amountPaise, p.customer, service), 0),
+        cableTodayCount: wTodayAll.filter((p) => p.customer.cableEnabled).length,
+        cableTodayPaise: wTodayAll.reduce((s, p) => s + getPaymentAmountForService(p.amountPaise, p.customer, 'CABLE'), 0),
+        cableMonthPaise: wMonthAll.reduce((s, p) => s + getPaymentAmountForService(p.amountPaise, p.customer, 'CABLE'), 0),
+        internetTodayCount: wTodayAll.filter((p) => p.customer.internetEnabled).length,
+        internetTodayPaise: wTodayAll.reduce((s, p) => s + getPaymentAmountForService(p.amountPaise, p.customer, 'INTERNET'), 0),
+        internetMonthPaise: wMonthAll.reduce((s, p) => s + getPaymentAmountForService(p.amountPaise, p.customer, 'INTERNET'), 0),
       };
     });
 
     // Pending customers top 8
     const pendingCustomers = currInvoices
-      .filter((i) => i.remainingDuePaise > 0)
-      .sort((a, b) => b.remainingDuePaise - a.remainingDuePaise)
+      .filter((i) => getInvoiceMetricsForService(i, service).remainingPaise > 0)
+      .sort(
+        (a, b) =>
+          getInvoiceMetricsForService(b, service).remainingPaise -
+          getInvoiceMetricsForService(a, service).remainingPaise
+      )
       .slice(0, 8)
-      .map((i) => ({
-        customerId: i.customer.id,
-        customerCode: i.customer.customerCode,
-        name: i.customer.name,
-        mobile: i.customer.mobile,
-        area: i.customer.area,
-        totalPayablePaise: i.totalPayablePaise,
-        paidAmountPaise: i.paidAmountPaise,
-        remainingDuePaise: i.remainingDuePaise,
-        status: i.status,
-      }));
+      .map((i) => {
+        const metrics = getInvoiceMetricsForService(i, service);
+        return {
+          customerId: i.customer.id,
+          customerCode: i.customer.customerCode,
+          name: i.customer.name,
+          mobile: i.customer.mobile,
+          area: i.customer.area,
+          cableEnabled: i.customer.cableEnabled,
+          internetEnabled: i.customer.internetEnabled,
+          setTopBoxNo: i.customer.setTopBoxNo,
+          internetPlanName: i.customer.internetPlanName,
+          totalPayablePaise: i.totalPayablePaise,
+          paidAmountPaise: i.paidAmountPaise,
+          remainingDuePaise: metrics.remainingPaise,
+          status: i.status,
+        };
+      });
 
     // Upcoming renewals (next 15 days)
-    const nowDate = new Date();
-    const in15Days = new Date(Date.now() + 15 * 86400000);
     const upcomingRenewals = customers
       .filter((c) => c.status === 'ACTIVE' && c.renewalDate && c.renewalDate >= nowDate && c.renewalDate <= in15Days)
-      .sort((a, b) => (a.renewalDate!.getTime() - b.renewalDate!.getTime()))
+      .sort((a, b) => a.renewalDate!.getTime() - b.renewalDate!.getTime())
       .slice(0, 6)
       .map((c) => ({
         id: c.id,
@@ -220,25 +563,75 @@ router.get('/owner', requireAuth, requireRole('OWNER'), async (req: AuthedReques
         name: c.name,
         planName: c.internetPlanName || 'Broadband',
         renewalDate: formatDateDDMMYYYY(c.renewalDate),
-        monthlyTotalPaise: (c.cableEnabled ? c.cableChargePaise : 0) + (c.internetEnabled ? c.internetChargePaise : 0),
+        monthlyTotalPaise: getCustomerPlanAmountForService(c, service),
       }));
 
+    const recentRegistrations = allRecentRegistrations
+      .filter((c) => matchesService(c, service))
+      .slice(0, 6)
+      .map((c) => ({
+        id: c.id,
+        customerCode: c.customerCode,
+        name: c.name,
+        area: c.area,
+        cableEnabled: c.cableEnabled,
+        internetEnabled: c.internetEnabled,
+        registrationDate: formatDateDDMMYYYY(c.registrationDate),
+        monthlyTotalPaise: getCustomerPlanAmountForService(c, service),
+      }));
+
+    const submittedSessions = await Promise.all(
+      submittedSessionsRaw.map(async (s) => {
+        const { start, end } = istDateRangeToUTC(s.sessionDate);
+        const dayPayments = await prisma.payment.findMany({
+          where: {
+            collectedById: s.workerId,
+            paymentDate: { gte: start, lte: end },
+            status: { in: ['CONFIRMED', 'FLAGGED', 'PENDING_APPROVAL'] },
+          },
+          select: { amountPaise: true, method: true, status: true },
+        });
+        const confirmed = dayPayments.filter((p) => p.status === 'CONFIRMED' || p.status === 'FLAGGED');
+        const pending = dayPayments.filter((p) => p.status === 'PENDING_APPROVAL');
+        return {
+          id: s.id,
+          sessionDate: s.sessionDate,
+          status: s.status,
+          submittedAt: s.submittedAt,
+          notes: s.notes,
+          worker: s.worker,
+          cashTotalPaise: confirmed.filter((p) => p.method === 'CASH').reduce((sum, p) => sum + p.amountPaise, 0),
+          upiTotalPaise: confirmed.filter((p) => p.method === 'UPI').reduce((sum, p) => sum + p.amountPaise, 0),
+          transactionCount: confirmed.length,
+          pendingApprovalCount: pending.length,
+          pendingAmountPaise: pending.reduce((sum, p) => sum + p.amountPaise, 0),
+        };
+      })
+    );
+
     return res.json({
+      service,
       accountingMonth: currMonth,
       accountingMonthLabel: formatMonthLabel(currMonth),
       todayFormatted: formatDateDDMMYYYY(new Date()),
+      serviceBreakdown,
+      submittedSessions,
       kpis: {
         totalCustomers,
         activeCustomers,
         inactiveCustomers,
         totalCableConnections,
         totalInternetConnections,
+        totalPlanAmountPaise,
+        activeAmountPaise,
+        inactiveAmountPaise,
         monthlyBillingValuePaise,
         todaysCollectionsPaise,
         thisMonthCollectionsPaise,
         totalOutstandingPaise,
         cashCollectedPaise,
         upiCollectedPaise,
+        pendingCustomersCount,
         pendingApprovalsCount,
       },
       charts: {
@@ -246,19 +639,13 @@ router.get('/owner', requireAuth, requireRole('OWNER'), async (req: AuthedReques
         monthlyTrend,
         cashVsUpi,
         cableVsInternet,
+        cableVsInternetComparison,
         paymentStatusChart,
       },
       recentTransactions: periodPayments.slice(0, 10),
       workerActivity,
       pendingCustomers,
-      recentRegistrations: recentRegistrations.map((c) => ({
-        id: c.id,
-        customerCode: c.customerCode,
-        name: c.name,
-        area: c.area,
-        registrationDate: formatDateDDMMYYYY(c.registrationDate),
-        monthlyTotalPaise: (c.cableEnabled ? c.cableChargePaise : 0) + (c.internetEnabled ? c.internetChargePaise : 0),
-      })),
+      recentRegistrations,
       upcomingRenewals,
     });
   } catch (err) {
@@ -274,15 +661,41 @@ router.get('/worker', requireAuth, async (req: AuthedRequest, res) => {
     const currMonth = ist.yearMonth;
     const { start: todayStart, end: todayEnd } = istDateRangeToUTC(ist.isoDate);
     const workerId = req.authUser!.id;
+    const service = parseServiceFilter(req.query.service);
 
-    const [todayPayments, monthPayments, pendingInvoicesCount, session] = await Promise.all([
+    const custSelect = {
+      id: true,
+      customerCode: true,
+      name: true,
+      area: true,
+      cableEnabled: true,
+      internetEnabled: true,
+      cableChargePaise: true,
+      internetChargePaise: true,
+      setTopBoxNo: true,
+      internetPlanName: true,
+      internetUsername: true,
+    } as const;
+
+    const [allCustomers, allTodayAllStatusPayments, allMonthPayments, pendingInvoices, session] = await Promise.all([
+      prisma.customer.findMany({
+        where: { isDeleted: false },
+        select: {
+          id: true,
+          status: true,
+          cableEnabled: true,
+          internetEnabled: true,
+          cableChargePaise: true,
+          internetChargePaise: true,
+        },
+      }),
       prisma.payment.findMany({
         where: {
           collectedById: workerId,
           paymentDate: { gte: todayStart, lte: todayEnd },
-          status: { in: ['CONFIRMED', 'FLAGGED'] },
+          status: { in: ['CONFIRMED', 'FLAGGED', 'PENDING_APPROVAL'] },
         },
-        include: { customer: { select: { id: true, customerCode: true, name: true, area: true } } },
+        include: { customer: { select: custSelect } },
         orderBy: { paymentDate: 'desc' },
       }),
       prisma.payment.findMany({
@@ -291,37 +704,159 @@ router.get('/worker', requireAuth, async (req: AuthedRequest, res) => {
           accountingMonth: currMonth,
           status: { in: ['CONFIRMED', 'FLAGGED'] },
         },
+        include: { customer: { select: custSelect } },
       }),
-      prisma.invoice.count({
+      prisma.invoice.findMany({
         where: {
           accountingMonth: currMonth,
           remainingDuePaise: { gt: 0 },
           customer: { isDeleted: false, status: 'ACTIVE' },
         },
+        select: {
+          currentBillPaise: true,
+          remainingDuePaise: true,
+          cableChargePaise: true,
+          internetChargePaise: true,
+          customer: {
+            select: {
+              cableEnabled: true,
+              internetEnabled: true,
+              cableChargePaise: true,
+              internetChargePaise: true,
+            },
+          },
+        },
       }),
       prisma.collectionSession.findUnique({
         where: { workerId_sessionDate: { workerId, sessionDate: ist.isoDate } },
+        include: { verifiedBy: { select: { id: true, fullName: true } } },
       }),
     ]);
 
-    const todayTotalPaise = todayPayments.reduce((s, p) => s + p.amountPaise, 0);
-    const todayCashPaise = todayPayments.filter((p) => p.method === 'CASH').reduce((s, p) => s + p.amountPaise, 0);
-    const todayUpiPaise = todayPayments.filter((p) => p.method === 'UPI').reduce((s, p) => s + p.amountPaise, 0);
-    const monthTotalPaise = monthPayments.reduce((s, p) => s + p.amountPaise, 0);
+    const allTodayPayments = allTodayAllStatusPayments.filter(
+      (p) => p.status === 'CONFIRMED' || p.status === 'FLAGGED'
+    );
+    const allTodayPendingPayments = allTodayAllStatusPayments.filter((p) => p.status === 'PENDING_APPROVAL');
+
+    const calcBreakdown = (svc: 'CABLE' | 'INTERNET') => {
+      const svcCusts = allCustomers.filter((c) => matchesService(c, svc));
+      const svcActive = svcCusts.filter((c) => c.status === 'ACTIVE');
+      const totalPlanAmountPaise = svcCusts.reduce((s, c) => s + getCustomerPlanAmountForService(c, svc), 0);
+      const activeAmountPaise = svcActive.reduce((s, c) => s + getCustomerPlanAmountForService(c, svc), 0);
+      const inactiveAmountPaise = Math.max(0, totalPlanAmountPaise - activeAmountPaise);
+
+      const tFiltered = allTodayPayments.filter((p) => matchesService(p.customer, svc));
+      const mFiltered = allMonthPayments.filter((p) => matchesService(p.customer, svc));
+      const pendingList = pendingInvoices.filter((inv) => matchesService(inv.customer, svc));
+      const outstandingPaise = pendingList.reduce(
+        (s, inv) => s + getInvoiceMetricsForService(inv, svc).remainingPaise,
+        0
+      );
+
+      return {
+        totalCustomers: svcCusts.length,
+        activeCustomers: svcActive.length,
+        inactiveCustomers: svcCusts.length - svcActive.length,
+        totalPlanAmountPaise,
+        activeAmountPaise,
+        inactiveAmountPaise,
+        outstandingPaise,
+        todayTotalPaise: tFiltered.reduce((s, p) => s + getPaymentAmountForService(p.amountPaise, p.customer, svc), 0),
+        todayCashPaise: tFiltered
+          .filter((p) => p.method === 'CASH')
+          .reduce((s, p) => s + getPaymentAmountForService(p.amountPaise, p.customer, svc), 0),
+        todayUpiPaise: tFiltered
+          .filter((p) => p.method === 'UPI')
+          .reduce((s, p) => s + getPaymentAmountForService(p.amountPaise, p.customer, svc), 0),
+        todayTransactionsCount: tFiltered.length,
+        monthTotalPaise: mFiltered.reduce((s, p) => s + getPaymentAmountForService(p.amountPaise, p.customer, svc), 0),
+        pendingCount: pendingList.length,
+        recentCollections: tFiltered.slice(0, 6),
+      };
+    };
+
+    const serviceBreakdown = {
+      cable: calcBreakdown('CABLE'),
+      internet: calcBreakdown('INTERNET'),
+    };
+
+    const svcCustomers = allCustomers.filter((c) => matchesService(c, service));
+    const svcActive = svcCustomers.filter((c) => c.status === 'ACTIVE');
+    const todayPayments = allTodayPayments.filter((p) => matchesService(p.customer, service));
+    const monthPayments = allMonthPayments.filter((p) => matchesService(p.customer, service));
+    const pendingList = pendingInvoices.filter((inv) => matchesService(inv.customer, service));
+
+    const todayTotalPaise = todayPayments.reduce(
+      (s, p) => s + getPaymentAmountForService(p.amountPaise, p.customer, service),
+      0
+    );
+    const todayCashPaise = todayPayments
+      .filter((p) => p.method === 'CASH')
+      .reduce((s, p) => s + getPaymentAmountForService(p.amountPaise, p.customer, service), 0);
+    const todayUpiPaise = todayPayments
+      .filter((p) => p.method === 'UPI')
+      .reduce((s, p) => s + getPaymentAmountForService(p.amountPaise, p.customer, service), 0);
+    const monthTotalPaise = monthPayments.reduce(
+      (s, p) => s + getPaymentAmountForService(p.amountPaise, p.customer, service),
+      0
+    );
+    const totalOutstandingPaise = pendingList.reduce(
+      (s, inv) => s + getInvoiceMetricsForService(inv, service).remainingPaise,
+      0
+    );
+    const totalPlanAmountPaise = svcCustomers.reduce(
+      (s, c) => s + getCustomerPlanAmountForService(c, service),
+      0
+    );
+    const activeAmountPaise = svcActive.reduce(
+      (s, c) => s + getCustomerPlanAmountForService(c, service),
+      0
+    );
+
+    const todayCashAllPaise = allTodayPayments
+      .filter((p) => p.method === 'CASH')
+      .reduce((s, p) => s + p.amountPaise, 0);
+    const todayUpiAllPaise = allTodayPayments
+      .filter((p) => p.method === 'UPI')
+      .reduce((s, p) => s + p.amountPaise, 0);
+    const pendingApprovalAmountPaise = allTodayPendingPayments.reduce((s, p) => s + p.amountPaise, 0);
 
     return res.json({
+      service,
       accountingMonth: currMonth,
       accountingMonthLabel: formatMonthLabel(currMonth),
       todayFormatted: formatDateDDMMYYYY(new Date()),
+      serviceBreakdown,
       kpis: {
+        totalCustomers: svcCustomers.length,
+        activeCustomers: svcActive.length,
+        totalPlanAmountPaise,
+        activeAmountPaise,
+        totalOutstandingPaise,
         todayTotalPaise,
         todayCashPaise,
         todayUpiPaise,
         todayTransactionsCount: todayPayments.length,
-        remainingAssignedCustomers: pendingInvoicesCount,
+        remainingAssignedCustomers: pendingList.length,
         monthTotalPaise,
       },
       sessionStatus: session?.status || 'OPEN',
+      todaySession: {
+        id: session?.id || null,
+        sessionDate: ist.isoDate,
+        status: session?.status || 'OPEN',
+        cashTotalPaise: todayCashAllPaise,
+        upiTotalPaise: todayUpiAllPaise,
+        transactionCount: allTodayPayments.length,
+        pendingApprovalCount: allTodayPendingPayments.length,
+        pendingApprovalAmountPaise,
+        totalEnteredCount: allTodayAllStatusPayments.length,
+        totalEnteredPaise: todayCashAllPaise + todayUpiAllPaise + pendingApprovalAmountPaise,
+        submittedAt: session?.submittedAt || null,
+        verifiedAt: session?.verifiedAt || null,
+        verifiedBy: session?.verifiedBy || null,
+        notes: session?.notes || null,
+      },
       recentCollections: todayPayments.slice(0, 12),
     });
   } catch (err) {

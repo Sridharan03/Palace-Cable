@@ -184,17 +184,20 @@ export async function generateMonthlyInvoicesForAllActive(accountingMonth: strin
   });
 
   let createdCount = 0;
-  await prisma.$transaction(async (tx) => {
-    for (const c of customers) {
-      const existing = await tx.invoice.findUnique({
-        where: { customerId_accountingMonth: { customerId: c.id, accountingMonth } },
-      });
-      if (!existing) {
-        await ensureMonthlyInvoiceForCustomer(tx, c.id, accountingMonth);
-        createdCount++;
+  await prisma.$transaction(
+    async (tx) => {
+      for (const c of customers) {
+        const existing = await tx.invoice.findUnique({
+          where: { customerId_accountingMonth: { customerId: c.id, accountingMonth } },
+        });
+        if (!existing) {
+          await ensureMonthlyInvoiceForCustomer(tx, c.id, accountingMonth);
+          createdCount++;
+        }
       }
-    }
-  });
+    },
+    { maxWait: 10000, timeout: 60000 }
+  );
   return { totalChecked: customers.length, createdCount };
 }
 
@@ -231,12 +234,20 @@ async function applyConfirmedPaymentAccountingTx(
   const istParts = getISTParts(paymentDate);
 
   // Upsert CollectionSession for worker & date
+  const existingSession = await tx.collectionSession.findUnique({
+    where: { workerId_sessionDate: { workerId: collectedById, sessionDate } },
+    select: { id: true, status: true },
+  });
+
   const session = await tx.collectionSession.upsert({
     where: { workerId_sessionDate: { workerId: collectedById, sessionDate } },
     update: {
       cashTotalPaise: method === 'CASH' ? { increment: amountPaise } : undefined,
       upiTotalPaise: method === 'UPI' ? { increment: amountPaise } : undefined,
       transactionCount: { increment: 1 },
+      ...(existingSession && existingSession.status !== 'OPEN'
+        ? { status: 'OPEN', verifiedById: null, verifiedAt: null }
+        : {}),
     },
     create: {
       workerId: collectedById,

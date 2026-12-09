@@ -7,12 +7,18 @@ import fs from 'fs';
 import dotenv from 'dotenv';
 
 dotenv.config();
-if (!process.env.DATABASE_URL) {
-  process.env.DATABASE_URL = 'file:./cablenet.db';
+if (!process.env.DIRECT_URL && process.env.DATABASE_URL) {
+  process.env.DIRECT_URL = process.env.DATABASE_URL;
 }
 
 import { verifyMutationSecurity } from './src/server/auth.ts';
-import { getPrisma, resetPrismaClient } from './src/server/db.ts';
+import {
+  assertPostgresEnvConfigured,
+  getPrisma,
+  isPostgresConfigured,
+  resetPrismaClient,
+  testDatabaseConnection,
+} from './src/server/db.ts';
 import { ensureProductionBootstrap, repairIncompleteInitialSeed, runSeed } from './prisma/seed.ts';
 import authRoutes from './src/server/routes/authRoutes.ts';
 import dashboardRoutes from './src/server/routes/dashboardRoutes.ts';
@@ -33,33 +39,66 @@ import { reconcileGoogleSheetsOnStartup, startGoogleSheetsSyncWorker } from './s
 
 async function ensureMigrationsApplied() {
   const prisma = getPrisma();
-  let schemaReady = false;
+
+  if (isPostgresConfigured()) {
+    assertPostgresEnvConfigured();
+    await testDatabaseConnection(3, 1500);
+
+    let schemaReady = false;
+    try {
+      const tables = await prisma.$queryRaw<Array<{ tablename: string }>>`
+        SELECT tablename FROM pg_tables WHERE schemaname = 'public' AND tablename = 'User'
+      `;
+      if (tables.length > 0) {
+        await prisma.businessSettings.findFirst({ select: { id: true, whatsappBusinessNumber: true } });
+        await prisma.customer.findFirst({ select: { id: true, whatsappConsentAt: true, lastPaymentDate: true, nextPaymentDueDate: true } });
+        await prisma.billingPeriod.findFirst({ select: { id: true } });
+        await prisma.calendarHolidayCache.findFirst({ select: { id: true } });
+        await prisma.paymentReversal.findFirst({ select: { id: true } });
+        await prisma.googleSheetSyncJob.findFirst({ select: { id: true } });
+        await prisma.googleSheetSyncState.findFirst({ select: { id: true } });
+        schemaReady = true;
+      }
+    } catch {
+      schemaReady = false;
+    }
+
+    if (!schemaReady) {
+      console.log('[CableNet] Initializing/migrating PostgreSQL schema via prisma migrate deploy...');
+      const prismaBin = path.resolve(process.cwd(), 'node_modules', '.bin', 'prisma');
+      execFileSync(prismaBin, ['migrate', 'deploy'], {
+        cwd: process.cwd(),
+        stdio: 'inherit',
+        env: { ...process.env },
+      });
+      await resetPrismaClient();
+    }
+    return;
+  }
+
+  // Development SQLite preview fallback (only when NODE_ENV !== 'production')
+  let sqliteReady = false;
   try {
     const tables = await prisma.$queryRawUnsafe<Array<{ name: string }>>(
       "SELECT name FROM sqlite_master WHERE type='table' AND name='User'"
     );
     if (tables.length > 0) {
-      // Also verify latest columns & tables exist
       await prisma.businessSettings.findFirst({ select: { id: true, whatsappBusinessNumber: true } });
       await prisma.customer.findFirst({ select: { id: true, whatsappConsentAt: true, lastPaymentDate: true, nextPaymentDueDate: true } });
-      await prisma.billingPeriod.findFirst({ select: { id: true } });
-      await prisma.calendarHolidayCache.findFirst({ select: { id: true } });
-      await prisma.paymentReversal.findFirst({ select: { id: true } });
       await prisma.googleSheetSyncJob.findFirst({ select: { id: true } });
-      await prisma.googleSheetSyncState.findFirst({ select: { id: true } });
-      schemaReady = true;
+      sqliteReady = true;
     }
   } catch {
-    schemaReady = false;
+    sqliteReady = false;
   }
 
-  if (!schemaReady) {
-    console.log('[CableNet] Initializing/migrating SQLite schema...');
+  if (!sqliteReady) {
+    console.log('[CableNet] Initializing isolated dev preview SQLite schema...');
     const prismaBin = path.resolve(process.cwd(), 'node_modules', '.bin', 'prisma');
-    execFileSync(prismaBin, ['migrate', 'deploy'], {
+    execFileSync(prismaBin, ['db', 'push', '--schema=prisma/schema.sqlite.prisma', '--skip-generate'], {
       cwd: process.cwd(),
       stdio: 'inherit',
-      env: { ...process.env, DATABASE_URL: process.env.DATABASE_URL || 'file:./cablenet.db' },
+      env: { ...process.env },
     });
     await resetPrismaClient();
   }
@@ -73,13 +112,13 @@ async function bootstrapDatabase() {
 
   if (userCount === 0) {
     if (isProduction && process.env.RUN_DEMO_SEED !== 'true') {
-      console.log('[CableNet] Production empty database — initializing roles and auth accounts only (demo customer seed disabled).');
+      console.log('[CableNet] Production empty PostgreSQL database — initializing roles and auth accounts only (demo customer seed disabled).');
       await ensureProductionBootstrap();
     } else {
       console.log('[CableNet] Empty database detected — running initial development seed...');
       await runSeed();
     }
-  } else if (!isProduction || process.env.RUN_DEMO_SEED === 'true') {
+  } else if (!isProduction && process.env.RUN_DEMO_SEED === 'true') {
     const repaired = await repairIncompleteInitialSeed().catch((err) => {
       console.error('[CableNet] Seed repair check failed:', err);
       return { restored: 0, totalCustomers: 0 };
@@ -91,6 +130,13 @@ async function bootstrapDatabase() {
 }
 
 async function startServer() {
+  const isProduction = process.env.NODE_ENV === 'production';
+  if (!isPostgresConfigured()) {
+    console.warn(
+      '[CableNet] PostgreSQL DATABASE_URL is not configured; using isolated SQLite fallback (data/preview-sqlite.db). Configure DATABASE_URL and DIRECT_URL for Neon PostgreSQL.'
+    );
+  }
+
   await bootstrapDatabase();
 
   const app = express();
@@ -111,8 +157,18 @@ async function startServer() {
 
   app.use('/api', (req, res, next) => verifyMutationSecurity(req, res, next));
 
-  app.get('/api/health', (_req, res) => {
-    res.json({ status: 'ok', app: 'CableNet Manager', timezone: 'Asia/Kolkata' });
+  app.get('/api/health', async (_req, res) => {
+    try {
+      await getPrisma().$queryRaw`SELECT 1`;
+      return res.json({
+        status: 'ok',
+        database: isPostgresConfigured() ? 'postgresql' : 'sqlite-dev-preview',
+        app: 'CableNet Manager',
+        timezone: 'Asia/Kolkata',
+      });
+    } catch {
+      return res.status(503).json({ status: 'degraded', database: 'unreachable', app: 'CableNet Manager', timezone: 'Asia/Kolkata' });
+    }
   });
 
   app.use('/api/auth', authRoutes);
@@ -135,7 +191,7 @@ async function startServer() {
     res.status(404).json({ error: 'API endpoint not found' });
   });
 
-  const isProd = process.env.NODE_ENV === 'production' && fs.existsSync(path.resolve(process.cwd(), 'dist', 'index.html'));
+  const isProd = isProduction && fs.existsSync(path.resolve(process.cwd(), 'dist', 'index.html'));
 
   if (!isProd) {
     if (process.env.DISABLE_HMR === undefined) {
@@ -161,7 +217,9 @@ async function startServer() {
   }
 
   httpServer.listen(PORT, '0.0.0.0', () => {
-    console.log(`CableNet Manager server running on http://0.0.0.0:${PORT}`);
+    console.log(
+      `CableNet Manager server running on http://0.0.0.0:${PORT} (${isPostgresConfigured() ? 'PostgreSQL' : 'SQLite Dev Preview'})`
+    );
     void catchUpMonthlyCycle().catch((err) => {
       console.error('[Monthly Cycle] Startup catch-up error:', err);
     });
@@ -174,6 +232,6 @@ async function startServer() {
 }
 
 startServer().catch((err) => {
-  console.error('Failed to start CableNet Manager server:', err);
+  console.error('Failed to start CableNet Manager server:', err instanceof Error ? err.message : err);
   process.exit(1);
 });

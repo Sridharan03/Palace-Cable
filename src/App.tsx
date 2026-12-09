@@ -130,19 +130,45 @@ export default function App() {
   if (user.role === 'OWNER') {
     const renderOwnerContent = () => {
       if (pathname === '/owner/customers/new') {
+        const svcParam = (searchParams.get('service') || 'ALL').toUpperCase();
+        const initialService = svcParam === 'CABLE' || svcParam === 'INTERNET' ? svcParam : 'ALL';
+        const backPath =
+          initialService === 'CABLE'
+            ? '/owner/cable-customers'
+            : initialService === 'INTERNET'
+            ? '/owner/internet-customers'
+            : '/owner/customers';
         return (
           <CustomerFormPage
+            initialService={initialService}
             onSaved={(id) => navigate(`/owner/customers/${id}`)}
-            onCancel={() => navigate('/owner/customers')}
+            onCancel={() => navigate(backPath)}
           />
         );
       }
 
       if (pathname === '/owner/customers/import') {
+        const svcParam = (searchParams.get('service') || 'ALL').toUpperCase();
+        const initialService = svcParam === 'CABLE' || svcParam === 'INTERNET' ? svcParam : 'ALL';
+        const backPath =
+          initialService === 'CABLE'
+            ? '/owner/cable-customers'
+            : initialService === 'INTERNET'
+            ? '/owner/internet-customers'
+            : '/owner/customers';
         return (
           <ExcelImportWizard
-            onBack={() => navigate('/owner/customers')}
-            onComplete={() => navigate('/owner/customers')}
+            initialService={initialService}
+            onBack={() => navigate(backPath)}
+            onComplete={(importedMode) =>
+              navigate(
+                importedMode === 'CABLE'
+                  ? '/owner/cable-customers'
+                  : importedMode === 'INTERNET'
+                  ? '/owner/internet-customers'
+                  : backPath
+              )
+            }
           />
         );
       }
@@ -167,8 +193,18 @@ export default function App() {
         }
       }
 
+      if (pathname === '/owner/cable-customers') {
+        return <CustomersPage key="cable" initialService="CABLE" onNavigate={navigate} />;
+      }
+
+      if (pathname === '/owner/internet-customers') {
+        return <CustomersPage key="internet" initialService="INTERNET" onNavigate={navigate} />;
+      }
+
       if (pathname === '/owner/customers') {
-        return <CustomersPage onNavigate={navigate} />;
+        const svcParam = (searchParams.get('service') || 'ALL').toUpperCase();
+        const initialService = svcParam === 'CABLE' || svcParam === 'INTERNET' ? svcParam : 'ALL';
+        return <CustomersPage key={`all-${initialService}`} initialService={initialService} onNavigate={navigate} />;
       }
 
       if (pathname === '/owner/plans') {

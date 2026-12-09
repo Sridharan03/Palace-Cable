@@ -6,7 +6,7 @@ import {
   type Content,
   type Part,
 } from '@google/genai';
-import { getPrisma } from '../db.ts';
+import { ciContains, getPrisma } from '../db.ts';
 import { createNotification, writeAuditLog } from '../audit.ts';
 import type { AuthenticatedUser } from '../auth.ts';
 import {
@@ -30,7 +30,7 @@ import {
   finalizeMonthEndClosing,
   prepareMonthEndClosing,
 } from './closingService.ts';
-import { createSQLiteBackup } from './backupService.ts';
+import { createDatabaseBackup } from './backupService.ts';
 import {
   buildWhatsAppClickToChatUrl,
   buildWhatsAppTemplateMessage,
@@ -89,7 +89,7 @@ const TOOL_DECLARATIONS: Array<FunctionDeclaration & { ownerOnly?: boolean }> = 
   {
     name: 'get_dashboard_summary',
     description:
-      'Get live dashboard KPIs from SQLite: total/active/inactive customers, cable/internet counts, monthly billing value, today and month collections (Cash vs UPI), outstanding balance, and pending approvals.',
+      'Get live dashboard KPIs from PostgreSQL: total/active/inactive customers, cable/internet counts, monthly billing value, today and month collections (Cash vs UPI), outstanding balance, and pending approvals.',
     parameters: {
       type: Type.OBJECT,
       properties: {},
@@ -98,7 +98,7 @@ const TOOL_DECLARATIONS: Array<FunctionDeclaration & { ownerOnly?: boolean }> = 
   {
     name: 'search_customers',
     description:
-      'Search customers in SQLite by name, customerCode (e.g. CN-0001), setTopBoxNo, phone, area (Main, SPN, AKS, NN), or status (ACTIVE, INACTIVE, DISCONNECTED, SUSPENDED).',
+      'Search customers in PostgreSQL by name, customerCode (e.g. CN-0001), setTopBoxNo, phone, area (SPN, AKS, NN), or status (ACTIVE, INACTIVE, DISCONNECTED, SUSPENDED).',
     parameters: {
       type: Type.OBJECT,
       properties: {
@@ -130,7 +130,7 @@ const TOOL_DECLARATIONS: Array<FunctionDeclaration & { ownerOnly?: boolean }> = 
       type: Type.OBJECT,
       properties: {
         accountingMonth: { type: Type.STRING, description: 'Month in YYYY-MM format (defaults to current IST month).' },
-        area: { type: Type.STRING, description: 'Area filter (Main, SPN, AKS, NN, or ALL).' },
+        area: { type: Type.STRING, description: 'Area filter (SPN, AKS, NN, or ALL).' },
         limit: { type: Type.NUMBER, description: 'Max rows to return (default 20, max 50).' },
       },
     },
@@ -181,7 +181,7 @@ const TOOL_DECLARATIONS: Array<FunctionDeclaration & { ownerOnly?: boolean }> = 
   {
     name: 'get_area_breakdown_report',
     description:
-      'Generate an area/zone-wise report from Prisma showing customer counts (active/inactive), billed totals, collected totals, outstanding dues, and collection rate per area (e.g. Main, SPN, AKS, NN).',
+      'Generate an area/zone-wise report from Prisma showing customer counts (active/inactive), billed totals, collected totals, outstanding dues, and collection rate per area (e.g. SPN, AKS, NN).',
     parameters: {
       type: Type.OBJECT,
       properties: {
@@ -229,7 +229,7 @@ const TOOL_DECLARATIONS: Array<FunctionDeclaration & { ownerOnly?: boolean }> = 
     name: 'get_closing_audit_and_backup_report',
     ownerOnly: true,
     description:
-      'Owner only: Report month-end closing history, recent audit trail events, and recent SQLite database backup records from Prisma.',
+      'Owner only: Report month-end closing history, recent audit trail events, and recent PostgreSQL snapshot backup records from Prisma.',
     parameters: {
       type: Type.OBJECT,
       properties: {
@@ -253,7 +253,7 @@ const TOOL_DECLARATIONS: Array<FunctionDeclaration & { ownerOnly?: boolean }> = 
   {
     name: 'record_payment',
     description:
-      'Record a real Cash or UPI payment collection for a customer in SQLite, automatically updating invoice balance, daily collection session, and audit log.',
+      'Record a real Cash or UPI payment collection for a customer in PostgreSQL, automatically updating invoice balance, daily collection session, and audit log.',
     parameters: {
       type: Type.OBJECT,
       properties: {
@@ -319,13 +319,13 @@ const TOOL_DECLARATIONS: Array<FunctionDeclaration & { ownerOnly?: boolean }> = 
   {
     name: 'create_customer',
     ownerOnly: true,
-    description: 'Owner only: Create a new subscriber in SQLite and generate their current-month bill.',
+    description: 'Owner only: Create a new subscriber in PostgreSQL and generate their current-month bill.',
     parameters: {
       type: Type.OBJECT,
       properties: {
         name: { type: Type.STRING, description: 'Customer full name.' },
         mobile: { type: Type.STRING, description: 'Mobile number or Not Provided.' },
-        area: { type: Type.STRING, description: 'Area/zone such as Main, SPN, AKS, NN.' },
+        area: { type: Type.STRING, description: 'Area/zone such as SPN, AKS, NN.' },
         address: { type: Type.STRING, description: 'Customer address.' },
         setTopBoxNo: { type: Type.STRING, description: 'Cable Set-Top Box number.' },
         cableEnabled: { type: Type.BOOLEAN, description: 'Whether Cable TV is active.' },
@@ -501,7 +501,7 @@ const TOOL_DECLARATIONS: Array<FunctionDeclaration & { ownerOnly?: boolean }> = 
   {
     name: 'create_database_backup',
     ownerOnly: true,
-    description: 'Owner only: Create a safe SQLite online backup snapshot on disk with SHA-256 verification.',
+    description: 'Owner only: Create a safe PostgreSQL JSON backup snapshot on disk with SHA-256 verification.',
     parameters: {
       type: Type.OBJECT,
       properties: {
@@ -601,13 +601,14 @@ async function executeAgentTool(
         if (area !== 'ALL') where.area = area;
         if (status !== 'ALL') where.status = status;
         if (q) {
+          const qFilter = ciContains(q);
           where.OR = [
-            { name: { contains: q } },
-            { customerCode: { contains: q } },
-            { setTopBoxNo: { contains: q } },
-            { cableConnectionNo: { contains: q } },
-            { mobile: { contains: q } },
-            { area: { contains: q } },
+            { name: qFilter },
+            { customerCode: qFilter },
+            { setTopBoxNo: qFilter },
+            { cableConnectionNo: qFilter },
+            { mobile: qFilter },
+            { area: qFilter },
           ];
         }
 
@@ -649,7 +650,7 @@ async function executeAgentTool(
         } else if (args.customerCode) {
           customer = await prisma.customer.findUnique({ where: { customerCode: String(args.customerCode).trim().toUpperCase() } });
         } else if (args.name) {
-          customer = await prisma.customer.findFirst({ where: { isDeleted: false, name: { contains: String(args.name).trim() } } });
+          customer = await prisma.customer.findFirst({ where: { isDeleted: false, name: ciContains(String(args.name).trim()) } });
         }
         if (!customer || customer.isDeleted) return { error: 'Customer not found' };
 
@@ -1326,8 +1327,8 @@ async function executeAgentTool(
               customerCode,
               name: String(args.name).trim(),
               mobile: String(args.mobile || 'Not Provided').trim(),
-              area: String(args.area || 'Main').trim(),
-              address: String(args.address || `${args.area || 'Main'} Zone`).trim(),
+              area: String(args.area || 'SPN').trim(),
+              address: String(args.address || `${args.area || 'SPN'} Zone`).trim(),
               setTopBoxNo: args.setTopBoxNo ? String(args.setTopBoxNo).trim() : null,
               cableEnabled,
               cableChargePaise: rupeesToPaise(cableChargeRupees),
@@ -1651,9 +1652,9 @@ async function executeAgentTool(
       }
 
       case 'create_database_backup': {
-        const record = await createSQLiteBackup(user.id, args.notes ? String(args.notes) : 'AI Assistant triggered backup');
+        const record = await createDatabaseBackup(user.id, args.notes ? String(args.notes) : 'AI Assistant triggered backup');
         suggestedRoutes.push('/owner/backup');
-        actionsTaken.push({ tool: name, label: 'Created SQLite backup', ok: true, summary: record.filename, route: '/owner/backup' });
+        actionsTaken.push({ tool: name, label: 'Created PostgreSQL snapshot backup', ok: true, summary: record.filename, route: '/owner/backup' });
         return { backup: record };
       }
 

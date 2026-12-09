@@ -7,9 +7,9 @@ import { getPrisma } from '../db.ts';
 import { requireAuth, requireRole, type AuthedRequest } from '../auth.ts';
 import { createNotification, writeAuditLog } from '../audit.ts';
 import { getISTParts, istDateRangeToUTC, rupeesToPaise } from '../../shared/date.ts';
-import { flagOrCorrectOrVoidPaymentTx } from '../services/ledgerService.ts';
+import { approvePendingPaymentTx, flagOrCorrectOrVoidPaymentTx } from '../services/ledgerService.ts';
 import {
-  createSQLiteBackup,
+  createDatabaseBackup,
   ensureBackupDir,
   resolveConfinedBackupPath,
   restoreFromBackupFile,
@@ -126,25 +126,187 @@ router.get('/workers', requireAuth, requireRole('OWNER'), async (_req, res) => {
     };
   });
 
-  return res.json({ workerStats, sessions, correctionRequests, reversalRequests });
+  const enrichedSessions = await Promise.all(
+    sessions.map(async (s) => {
+      const { start, end } = istDateRangeToUTC(s.sessionDate);
+      const dayPayments = await prisma.payment.findMany({
+        where: {
+          collectedById: s.workerId,
+          paymentDate: { gte: start, lte: end },
+          status: { in: ['CONFIRMED', 'FLAGGED', 'PENDING_APPROVAL'] },
+        },
+        select: {
+          amountPaise: true,
+          method: true,
+          status: true,
+          customer: {
+            select: {
+              cableEnabled: true,
+              internetEnabled: true,
+              cableChargePaise: true,
+              internetChargePaise: true,
+            },
+          },
+        },
+      });
+      const confirmed = dayPayments.filter((p) => p.status === 'CONFIRMED' || p.status === 'FLAGGED');
+      const pending = dayPayments.filter((p) => p.status === 'PENDING_APPROVAL');
+      const cashTotalPaise = confirmed.filter((p) => p.method === 'CASH').reduce((sum, p) => sum + p.amountPaise, 0);
+      const upiTotalPaise = confirmed.filter((p) => p.method === 'UPI').reduce((sum, p) => sum + p.amountPaise, 0);
+      const pendingAmountPaise = pending.reduce((sum, p) => sum + p.amountPaise, 0);
+      let cableTotalPaise = 0;
+      let internetTotalPaise = 0;
+      for (const p of dayPayments) {
+        const c = p.customer;
+        if (c.cableEnabled && !c.internetEnabled) cableTotalPaise += p.amountPaise;
+        else if (!c.cableEnabled && c.internetEnabled) internetTotalPaise += p.amountPaise;
+        else if (c.cableEnabled && c.internetEnabled) {
+          const tot = (c.cableChargePaise || 0) + (c.internetChargePaise || 0);
+          const part = tot > 0 ? Math.round((p.amountPaise * (c.cableChargePaise || 0)) / tot) : Math.round(p.amountPaise / 2);
+          cableTotalPaise += part;
+          internetTotalPaise += p.amountPaise - part;
+        }
+      }
+      return {
+        ...s,
+        cashTotalPaise,
+        upiTotalPaise,
+        transactionCount: confirmed.length,
+        pendingApprovalCount: pending.length,
+        pendingAmountPaise,
+        cableTotalPaise,
+        internetTotalPaise,
+      };
+    })
+  );
+
+  return res.json({ workerStats, sessions: enrichedSessions, correctionRequests, reversalRequests });
 });
 
 router.post('/sessions/:id/verify', requireAuth, requireRole('OWNER'), async (req: AuthedRequest, res) => {
   const id = Number(req.params.id);
   const prisma = getPrisma();
+  const existing = await prisma.collectionSession.findUnique({
+    where: { id },
+    include: { worker: { select: { id: true, fullName: true } } },
+  });
+  if (!existing) return res.status(404).json({ error: 'Collection session not found' });
+
+  const { start, end } = istDateRangeToUTC(existing.sessionDate);
+  if (req.body?.approvePending !== false) {
+    const pendingPayments = await prisma.payment.findMany({
+      where: {
+        collectedById: existing.workerId,
+        paymentDate: { gte: start, lte: end },
+        status: 'PENDING_APPROVAL',
+      },
+      select: { id: true },
+    });
+    for (const pp of pendingPayments) {
+      await approvePendingPaymentTx({
+        paymentId: pp.id,
+        ownerId: req.authUser!.id,
+        ipAddress: req.ip,
+      });
+    }
+  }
+
+  const confirmedPayments = await prisma.payment.findMany({
+    where: {
+      collectedById: existing.workerId,
+      paymentDate: { gte: start, lte: end },
+      status: { in: ['CONFIRMED', 'FLAGGED'] },
+    },
+    select: { amountPaise: true, method: true },
+  });
+
+  const cashTotalPaise = confirmedPayments.filter((p) => p.method === 'CASH').reduce((s, p) => s + p.amountPaise, 0);
+  const upiTotalPaise = confirmedPayments.filter((p) => p.method === 'UPI').reduce((s, p) => s + p.amountPaise, 0);
+
   const updated = await prisma.collectionSession.update({
     where: { id },
-    data: { status: 'VERIFIED', verifiedById: req.authUser!.id, verifiedAt: new Date(), notes: req.body?.notes || undefined },
+    data: {
+      status: 'VERIFIED',
+      cashTotalPaise,
+      upiTotalPaise,
+      transactionCount: confirmedPayments.length,
+      verifiedById: req.authUser!.id,
+      verifiedAt: new Date(),
+      notes: req.body?.notes ? String(req.body.notes).trim() : existing.notes,
+    },
+    include: {
+      worker: { select: { id: true, fullName: true } },
+      verifiedBy: { select: { id: true, fullName: true } },
+    },
   });
+
   await writeAuditLog({
     userId: req.authUser!.id,
     userRole: 'OWNER',
     actionType: 'SESSION_VERIFIED',
     entityType: 'CollectionSession',
     entityId: id,
-    newData: { status: 'VERIFIED' },
+    newData: {
+      status: 'VERIFIED',
+      cashTotalPaise,
+      upiTotalPaise,
+      transactionCount: confirmedPayments.length,
+    },
     ipAddress: req.ip,
   });
+
+  await createNotification({
+    userId: existing.workerId,
+    targetRole: 'WORKER',
+    title: 'Daily Collection Accepted by Owner',
+    message: `Your collection for ${existing.sessionDate} (₹${((cashTotalPaise + upiTotalPaise) / 100).toFixed(0)} · ${confirmedPayments.length} entries) was accepted & verified by ${req.authUser!.fullName}.`,
+    category: 'PAYMENT',
+    linkPath: '/worker/today',
+  });
+
+  return res.json({ session: updated });
+});
+
+router.post('/sessions/:id/return', requireAuth, requireRole('OWNER'), async (req: AuthedRequest, res) => {
+  const id = Number(req.params.id);
+  const reason = String(req.body?.notes || req.body?.reason || '').trim();
+  if (reason.length < 3) {
+    return res.status(400).json({ error: 'Please enter a short reason to return this collection to the worker.' });
+  }
+  const prisma = getPrisma();
+  const existing = await prisma.collectionSession.findUnique({ where: { id } });
+  if (!existing) return res.status(404).json({ error: 'Collection session not found' });
+
+  const updated = await prisma.collectionSession.update({
+    where: { id },
+    data: {
+      status: 'OPEN',
+      verifiedById: null,
+      verifiedAt: null,
+      notes: reason,
+    },
+  });
+
+  await writeAuditLog({
+    userId: req.authUser!.id,
+    userRole: 'OWNER',
+    actionType: 'SESSION_RETURNED',
+    entityType: 'CollectionSession',
+    entityId: id,
+    reason,
+    newData: { status: 'OPEN' },
+    ipAddress: req.ip,
+  });
+
+  await createNotification({
+    userId: existing.workerId,
+    targetRole: 'WORKER',
+    title: 'Daily Collection Returned for Review',
+    message: `Owner returned your ${existing.sessionDate} collection for review: "${reason}". Please check and re-submit.`,
+    category: 'PAYMENT',
+    linkPath: '/worker/today',
+  });
+
   return res.json({ session: updated });
 });
 
@@ -445,7 +607,7 @@ router.get('/backups', requireAuth, requireRole('OWNER'), async (_req, res) => {
 
 router.post('/backups', requireAuth, requireRole('OWNER'), async (req: AuthedRequest, res) => {
   try {
-    const record = await createSQLiteBackup(req.authUser!.id, req.body?.notes || 'Manual owner backup');
+    const record = await createDatabaseBackup(req.authUser!.id, req.body?.notes || 'Manual owner backup');
     return res.status(201).json({ backup: record });
   } catch (err) {
     return res.status(500).json({ error: err instanceof Error ? err.message : 'Backup failed' });
@@ -475,13 +637,13 @@ router.post('/backups/:filename/restore', requireAuth, requireRole('OWNER'), asy
 });
 
 router.post('/backups/upload-restore', requireAuth, requireRole('OWNER'), backupUpload.single('file'), async (req: AuthedRequest, res) => {
-  if (!req.file) return res.status(400).json({ error: 'Please upload a valid .db backup file' });
+  if (!req.file) return res.status(400).json({ error: 'Please upload a valid .json snapshot backup file' });
   try {
     const result = await restoreFromBackupFile(req.file.path, req.authUser!.id, req.file.originalname);
     fs.unlinkSync(req.file.path);
     return res.json(result);
   } catch (err) {
-    fs.unlinkSync(req.file.path);
+    if (fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path);
     return res.status(400).json({ error: err instanceof Error ? err.message : 'Restore failed' });
   }
 });

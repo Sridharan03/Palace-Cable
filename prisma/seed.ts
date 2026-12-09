@@ -1,10 +1,10 @@
-import { PrismaClient } from '@prisma/client';
+import { getPrisma } from '../src/server/db.ts';
 import bcrypt from 'bcryptjs';
 import crypto from 'crypto';
 import { formatMonthLabel, getISTParts, shiftYearMonth } from '../src/shared/date.ts';
 import { PDF_CUSTOMER_DATASET } from './customerDataset.ts';
 
-const prisma = new PrismaClient();
+const prisma = getPrisma();
 
 export async function runSeed(force = false) {
   if (force && process.env.NODE_ENV === 'production' && process.env.ALLOW_DESTRUCTIVE_SEED !== 'true') {
@@ -181,7 +181,7 @@ export async function runSeed(force = false) {
     const mobile = row.phone ? row.phone : 'Not Provided';
     const amountRupees = row.amountRupees ?? 0;
     const cableChargePaise = amountRupees * 100;
-    const cableEnabled = amountRupees > 0;
+    const cableEnabled = Boolean(row.boxNo) || amountRupees > 0;
 
     let status = 'ACTIVE';
     if (row.isDA) status = 'DISCONNECTED';
@@ -217,7 +217,7 @@ export async function runSeed(force = false) {
         renewalDate: null,
         openingBalancePaise: 0,
         whatsappConsent: false,
-        assignedWorkerId: worker.id,
+        assignedWorkerId: row.collectorTag === 'N' ? owner.id : worker.id,
       },
     });
 
@@ -295,7 +295,7 @@ export async function runSeed(force = false) {
       {
         targetRole: 'OWNER',
         title: 'Customer Dataset Ready (195 Subscribers)',
-        message: 'All 195 subscribers across Main, SPN, AKS, and NN zones are loaded with ₹52,023 monthly billing and ₹0 collected.',
+        message: 'All 195 subscribers across SPN (63), AKS (13), and NN (119) zones are loaded with ₹49,378 monthly billing and ₹0 collected.',
         category: 'SYSTEM',
         linkPath: '/owner/customers',
       },
@@ -303,7 +303,7 @@ export async function runSeed(force = false) {
         userId: worker.id,
         targetRole: 'WORKER',
         title: 'Collection Route Ready',
-        message: `Assigned customers across Main, SPN, AKS, and NN zones are ready for ${formatMonthLabel(currMonth)}.`,
+        message: `Assigned customers across SPN, AKS, and NN zones are ready for ${formatMonthLabel(currMonth)}.`,
         category: 'ANNOUNCEMENT',
         linkPath: '/worker/pending',
       },
@@ -364,7 +364,7 @@ export async function repairIncompleteInitialSeed(): Promise<{ restored: number;
     const mobile = row.phone ? row.phone : 'Not Provided';
     const amountRupees = row.amountRupees ?? 0;
     const cableChargePaise = amountRupees * 100;
-    const cableEnabled = amountRupees > 0;
+    const cableEnabled = Boolean(row.boxNo) || amountRupees > 0;
 
     let status = 'ACTIVE';
     if (row.isDA) status = 'DISCONNECTED';

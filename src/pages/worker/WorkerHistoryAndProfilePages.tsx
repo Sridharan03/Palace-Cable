@@ -5,10 +5,13 @@ import {
   Eye,
   Flag,
   KeyRound,
+  Layers,
   LogOut,
   Printer,
   RotateCcw,
   Send,
+  Tv,
+  Wifi,
   X,
 } from 'lucide-react';
 import { apiFetch } from '../../lib/api.ts';
@@ -48,12 +51,20 @@ interface WorkerPayment {
   reversalReason?: string | null;
   reversedAt?: string | null;
   reversalTransactionId?: string | null;
-  customer: { customerCode: string; name: string; area: string };
+  customer: {
+    customerCode: string;
+    name: string;
+    area: string;
+    cableEnabled?: boolean;
+    internetEnabled?: boolean;
+  };
   cancelledBy?: { fullName: string } | null;
   approvedBy?: { fullName: string } | null;
   reversedBy?: { fullName: string } | null;
   reversals?: ReversalRecord[];
 }
+
+type ServiceFilter = 'ALL' | 'CABLE' | 'INTERNET';
 
 const REASON_CATEGORIES = [
   { value: 'WRONG_CUSTOMER', label: 'Wrong Customer Selected' },
@@ -69,16 +80,38 @@ export const WorkerCollectionsListPage: React.FC<{
   onRecordReplacement?: () => void;
 }> = ({ mode, onOpenReceipt, onRecordReplacement }) => {
   const ist = getISTParts();
+  const [service, setService] = useState<ServiceFilter>('ALL');
   const [statusFilter, setStatusFilter] = useState('ALL');
   const [payments, setPayments] = useState<WorkerPayment[]>([]);
   const [summary, setSummary] = useState({
     cashTotalPaise: 0,
     upiTotalPaise: 0,
     totalCollectedPaise: 0,
+    cableCollectedPaise: 0,
+    internetCollectedPaise: 0,
     pendingApprovalCount: 0,
     reversalRequestedCount: 0,
   });
-  const [session, setSession] = useState<{ id: number; status: string } | null>(null);
+  const [session, setSession] = useState<{
+    id: number;
+    status: string;
+    submittedAt?: string | null;
+    verifiedAt?: string | null;
+    verifiedBy?: { fullName: string } | null;
+    notes?: string | null;
+  } | null>(null);
+  const [todaySummary, setTodaySummary] = useState<{
+    cashTotalPaise: number;
+    upiTotalPaise: number;
+    transactionCount: number;
+    pendingApprovalCount: number;
+    totalEnteredPaise: number;
+    totalEnteredCount: number;
+    cableTotalPaise: number;
+    internetTotalPaise: number;
+  } | null>(null);
+  const [handoverNote, setHandoverNote] = useState('');
+  const [submittingSession, setSubmittingSession] = useState(false);
   const [loading, setLoading] = useState(true);
   const [submittedMsg, setSubmittedMsg] = useState('');
   const [feedbackMsg, setFeedbackMsg] = useState('');
@@ -106,25 +139,45 @@ export const WorkerCollectionsListPage: React.FC<{
 
   const load = () => {
     setLoading(true);
-    const params = new URLSearchParams({ pageSize: '50', status: statusFilter });
+    const params = new URLSearchParams({ pageSize: '50', status: statusFilter, service });
     if (mode === 'today') params.set('date', ist.isoDate);
     Promise.all([
       apiFetch<{ payments: WorkerPayment[]; summary: typeof summary }>(`/api/payments?${params.toString()}`),
       mode === 'today'
-        ? apiFetch<{ sessions: Array<{ id: number; status: string }> }>(`/api/payments/sessions/today?date=${ist.isoDate}`)
-        : Promise.resolve({ sessions: [] }),
+        ? apiFetch<{
+            sessions: Array<{
+              id: number;
+              status: string;
+              submittedAt?: string | null;
+              verifiedAt?: string | null;
+              verifiedBy?: { fullName: string } | null;
+              notes?: string | null;
+            }>;
+            todaySummary?: {
+              cashTotalPaise: number;
+              upiTotalPaise: number;
+              transactionCount: number;
+              pendingApprovalCount: number;
+              totalEnteredPaise: number;
+              totalEnteredCount: number;
+              cableTotalPaise: number;
+              internetTotalPaise: number;
+            };
+          }>(`/api/payments/sessions/today?date=${ist.isoDate}`)
+        : Promise.resolve({ sessions: [], todaySummary: undefined }),
     ])
       .then(([pRes, sRes]) => {
         setPayments(pRes.payments);
         setSummary(pRes.summary);
         setSession(sRes.sessions[0] || null);
+        setTodaySummary(sRes.todaySummary || null);
       })
       .finally(() => setLoading(false));
   };
 
   useEffect(() => {
     load();
-  }, [mode, statusFilter]);
+  }, [mode, statusFilter, service]);
 
   const showNotice = (msg: string) => {
     setFeedbackError('');
@@ -133,10 +186,24 @@ export const WorkerCollectionsListPage: React.FC<{
   };
 
   const submitSession = async () => {
-    if (!session) return;
-    await apiFetch(`/api/payments/sessions/${session.id}/submit`, { method: 'POST', body: JSON.stringify({}) });
-    setSubmittedMsg("Today's collection submitted to Owner for verification.");
-    load();
+    setSubmittingSession(true);
+    setFeedbackError('');
+    try {
+      await apiFetch('/api/payments/sessions/submit-today', {
+        method: 'POST',
+        body: JSON.stringify({
+          date: ist.isoDate,
+          notes: handoverNote.trim() || undefined,
+        }),
+      });
+      setSubmittedMsg("Today's collection submitted to Owner for acceptance & verification.");
+      setHandoverNote('');
+      load();
+    } catch (err) {
+      setFeedbackError(err instanceof Error ? err.message : "Failed to submit today's collection");
+    } finally {
+      setSubmittingSession(false);
+    }
   };
 
   const handleRequestCorrection = async (e: React.FormEvent) => {
@@ -226,20 +293,95 @@ export const WorkerCollectionsListPage: React.FC<{
             {mode === 'today' ? "Today's Collections" : 'My Payment History'}
           </h1>
           <p className="text-xs text-slate-500">
-            Confirmed Total {formatINR(summary.totalCollectedPaise)} · Cash {formatINR(summary.cashTotalPaise)} · UPI {formatINR(summary.upiTotalPaise)}
+            Confirmed {formatINR(summary.totalCollectedPaise)} · Cable {formatINR(summary.cableCollectedPaise ?? 0)} · Internet {formatINR(summary.internetCollectedPaise ?? 0)} · Cash {formatINR(summary.cashTotalPaise)} · UPI {formatINR(summary.upiTotalPaise)}
           </p>
         </div>
 
-        {mode === 'today' && session && session.status === 'OPEN' && payments.some((p) => p.status === 'CONFIRMED') && (
-          <button
-            type="button"
-            onClick={submitSession}
-            className="min-h-[44px] inline-flex items-center gap-2 px-4 py-2 bg-slate-900 text-white text-xs font-semibold rounded-xl cursor-pointer"
-          >
-            <Send className="w-3.5 h-3.5" />
-            Submit Day&apos;s Collection
-          </button>
+        {mode === 'today' && todaySummary && todaySummary.totalEnteredCount > 0 && session?.status !== 'VERIFIED' && (
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              type="text"
+              value={handoverNote}
+              onChange={(e) => setHandoverNote(e.target.value)}
+              placeholder="Optional handover note..."
+              className="min-h-[40px] px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-xl w-48"
+            />
+            <button
+              type="button"
+              disabled={submittingSession}
+              onClick={submitSession}
+              className={`min-h-[40px] inline-flex items-center gap-2 px-4 py-2 text-white text-xs font-semibold rounded-xl cursor-pointer disabled:opacity-50 ${
+                session?.status === 'SUBMITTED' ? 'bg-blue-700 hover:bg-blue-800' : 'bg-slate-900 hover:bg-slate-800'
+              }`}
+            >
+              <Send className="w-3.5 h-3.5" />
+              {submittingSession
+                ? 'Submitting...'
+                : session?.status === 'SUBMITTED'
+                ? 'Re-submit Collection'
+                : "Submit Today's Collection"}
+            </button>
+          </div>
         )}
+      </div>
+
+      {mode === 'today' && todaySummary && (
+        <div
+          className={`rounded-2xl border p-3.5 flex flex-wrap items-center justify-between gap-2 text-xs ${
+            session?.status === 'VERIFIED'
+              ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+              : session?.status === 'SUBMITTED'
+              ? 'bg-blue-50 border-blue-200 text-blue-900'
+              : 'bg-slate-50 border-slate-200 text-slate-800'
+          }`}
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="font-semibold">End-of-Day Handover Status:</span>
+            <StatusText status={session?.status || 'OPEN'} />
+            <span className="font-mono">
+              · {todaySummary.totalEnteredCount} entries · Total {formatINR(todaySummary.totalEnteredPaise)} (Cable{' '}
+              {formatINR(todaySummary.cableTotalPaise)} · Internet {formatINR(todaySummary.internetTotalPaise)})
+            </span>
+          </div>
+          {session?.status === 'VERIFIED' && (
+            <span className="font-medium">
+              Accepted by {session.verifiedBy?.fullName || 'Owner'}
+              {session.verifiedAt ? ` · ${formatDateTimeIST(session.verifiedAt)}` : ''}
+            </span>
+          )}
+          {session?.status === 'SUBMITTED' && session.submittedAt && (
+            <span>Submitted {formatDateTimeIST(session.submittedAt)} — awaiting Owner acceptance</span>
+          )}
+        </div>
+      )}
+
+      {/* Cable TV vs Internet Service Tabs */}
+      <div className="bg-white border border-slate-200 rounded-2xl p-2 flex flex-wrap items-center gap-1.5">
+        {[
+          { id: 'ALL' as const, label: 'All Services', Icon: Layers },
+          { id: 'CABLE' as const, label: 'Cable TV', Icon: Tv },
+          { id: 'INTERNET' as const, label: 'Internet', Icon: Wifi },
+        ].map((tab) => {
+          const Icon = tab.Icon;
+          const active = service === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => setService(tab.id)}
+              className={`min-h-[36px] inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-xl cursor-pointer ${
+                active
+                  ? tab.id === 'INTERNET'
+                    ? 'bg-blue-700 text-white'
+                    : 'bg-slate-900 text-white'
+                  : 'text-slate-600 hover:bg-slate-100'
+              }`}
+            >
+              <Icon className="w-3.5 h-3.5" />
+              {tab.label}
+            </button>
+          );
+        })}
       </div>
 
       {/* Status Filter Strip */}
@@ -294,6 +436,15 @@ export const WorkerCollectionsListPage: React.FC<{
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="font-semibold text-sm text-slate-900">{p.customer.name}</span>
                     <span className="text-xs font-mono text-slate-500">({p.customer.customerCode})</span>
+                    {(p.customer.cableEnabled || p.customer.internetEnabled) && (
+                      <span className="text-[11px] font-semibold text-blue-700">
+                        {p.customer.cableEnabled && p.customer.internetEnabled
+                          ? 'Cable + Internet'
+                          : p.customer.internetEnabled
+                          ? 'Internet'
+                          : 'Cable TV'}
+                      </span>
+                    )}
                     {renderRowStatus(p)}
                   </div>
                   <p className="text-xs text-slate-500 font-mono">

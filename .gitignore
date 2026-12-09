@@ -15,5 +15,6 @@ data/
 *service-account*.json
 *google-credentials*.json
 *cablenet-backup*.json
+migration-report-*.json
 *.pem
 

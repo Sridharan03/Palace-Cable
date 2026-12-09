@@ -438,8 +438,40 @@ export async function generateMonthlyClosingWorkbook(
   return { buffer: Buffer.from(buf), filename };
 }
 
-export async function generateCustomerImportTemplate(): Promise<Buffer> {
+export async function generateCustomerImportTemplate(service: 'ALL' | 'CABLE' | 'INTERNET' = 'ALL'): Promise<Buffer> {
   const wb = new ExcelJS.Workbook();
+  if (service === 'INTERNET') {
+    const ws = wb.addWorksheet('Internet Customers Template');
+    const header = ws.addRow([
+      'Customer ID', 'Customer Name', 'Mobile Number', 'Alternate Mobile', 'Full Address',
+      'Area', 'Status', 'Internet Plan', 'Speed', 'Internet Username', 'Internet Charge', 'Opening Balance', 'Remarks',
+    ]);
+    styleHeaderRow(header);
+    ws.addRow([
+      '', 'Rohan Sharma', '9845099882', '', '#12, SPN Main Road',
+      'SPN', 'ACTIVE', 'Fiber 75 Stream', '75 Mbps', 'spn_rohan_01', 550, 0, 'New Internet customer',
+    ]);
+    ws.columns.forEach((col) => { col.width = 20; });
+    const buf = await wb.xlsx.writeBuffer();
+    return Buffer.from(buf);
+  }
+
+  if (service === 'CABLE') {
+    const ws = wb.addWorksheet('Cable Customers Template');
+    const header = ws.addRow([
+      'Customer ID', 'Customer Name', 'Mobile Number', 'Alternate Mobile', 'Full Address',
+      'Area', 'Status', 'Set Top Box', 'Connection No', 'Cable Charge', 'Opening Balance', 'Remarks',
+    ]);
+    styleHeaderRow(header);
+    ws.addRow([
+      '', 'Anita Deshmukh', '9845099881', '', '#24, NN Road',
+      'NN', 'ACTIVE', 'HD-80201', 'STB-NN-201', 250, 0, 'Cable TV subscriber',
+    ]);
+    ws.columns.forEach((col) => { col.width = 20; });
+    const buf = await wb.xlsx.writeBuffer();
+    return Buffer.from(buf);
+  }
+
   const ws = wb.addWorksheet('Customers Template');
   const header = ws.addRow([
     'Customer ID', 'Customer Name', 'Mobile Number', 'Alternate Mobile', 'Full Address',
@@ -457,17 +489,23 @@ export async function generateCustomerImportTemplate(): Promise<Buffer> {
   return Buffer.from(buf);
 }
 
-export async function generateCustomerMasterExport(): Promise<Buffer> {
+export async function generateCustomerMasterExport(service: 'ALL' | 'CABLE' | 'INTERNET' = 'ALL'): Promise<Buffer> {
   const prisma = getPrisma();
+  const where: Record<string, unknown> = { isDeleted: false };
+  if (service === 'CABLE') where.cableEnabled = true;
+  else if (service === 'INTERNET') where.internetEnabled = true;
+
   const customers = await prisma.customer.findMany({
-    where: { isDeleted: false },
+    where,
     orderBy: { customerCode: 'asc' },
   });
   const wb = new ExcelJS.Workbook();
-  const ws = wb.addWorksheet('Customer Master');
+  const sheetTitle =
+    service === 'CABLE' ? 'Cable TV Customers' : service === 'INTERNET' ? 'Internet Customers' : 'Customer Master';
+  const ws = wb.addWorksheet(sheetTitle);
   const h = ws.addRow([
     'Customer ID', 'Name', 'Mobile', 'Area', 'Address', 'Status',
-    'Cable Enabled', 'Cable Charge (₹)', 'Internet Enabled', 'Internet Charge (₹)', 'Monthly Total (₹)', 'Opening Balance (₹)',
+    'Cable Enabled', 'Cable Charge (₹)', 'Set Top Box', 'Internet Enabled', 'Internet Charge (₹)', 'Internet Plan', 'Internet Username', 'Monthly Total (₹)', 'Opening Balance (₹)',
   ]);
   styleHeaderRow(h);
   for (const c of customers) {
@@ -480,17 +518,20 @@ export async function generateCustomerMasterExport(): Promise<Buffer> {
       c.status,
       c.cableEnabled ? 'YES' : 'NO',
       paiseToRupees(c.cableChargePaise),
+      c.setTopBoxNo || '',
       c.internetEnabled ? 'YES' : 'NO',
       paiseToRupees(c.internetChargePaise),
+      c.internetPlanName || '',
+      c.internetUsername || '',
       paiseToRupees((c.cableEnabled ? c.cableChargePaise : 0) + (c.internetEnabled ? c.internetChargePaise : 0)),
       paiseToRupees(c.openingBalancePaise),
     ]);
     r.getCell(8).numFmt = INR_FORMAT;
-    r.getCell(10).numFmt = INR_FORMAT;
     r.getCell(11).numFmt = INR_FORMAT;
-    r.getCell(12).numFmt = INR_FORMAT;
+    r.getCell(14).numFmt = INR_FORMAT;
+    r.getCell(15).numFmt = INR_FORMAT;
   }
-  configurePrintAndWidths(ws, [14, 24, 15, 16, 34, 14, 14, 16, 16, 18, 18, 18], 1);
+  configurePrintAndWidths(ws, [14, 24, 15, 14, 32, 14, 14, 16, 18, 16, 18, 18, 18, 18, 18], 1);
   const buf = await wb.xlsx.writeBuffer();
   return Buffer.from(buf);
 }

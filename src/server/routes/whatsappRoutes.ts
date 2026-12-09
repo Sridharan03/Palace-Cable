@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { z } from 'zod';
-import { getPrisma } from '../db.ts';
+import { ciContains, getPrisma } from '../db.ts';
 import { requireAuth, type AuthedRequest } from '../auth.ts';
 import { formatDateDDMMYYYY, getISTParts } from '../../shared/date.ts';
 import { formatIndianWhatsAppNumber } from '../../shared/whatsapp.ts';
@@ -9,8 +9,10 @@ import { getRollingCycleDueReminders } from '../services/whatsappService.ts';
 const router = Router();
 
 // Owner / Worker: Rolling 30-day cycle lists (Due today & Due in 3 days) with WhatsApp Click-to-Chat links
-router.get('/rolling-due-reminders', requireAuth, async (_req, res) => {
-  const data = await getRollingCycleDueReminders(new Date());
+router.get('/rolling-due-reminders', requireAuth, async (req, res) => {
+  const raw = String(req.query.service || 'ALL').toUpperCase();
+  const service = raw === 'CABLE' || raw === 'INTERNET' ? raw : 'ALL';
+  const data = await getRollingCycleDueReminders(new Date(), service);
   return res.json(data);
 });
 
@@ -32,11 +34,12 @@ router.get('/click-to-chat-customers', requireAuth, async (req, res) => {
     where.internetEnabled = true;
   }
   if (search) {
+    const qFilter = ciContains(search);
     where.OR = [
-      { name: { contains: search } },
-      { customerCode: { contains: search } },
-      { mobile: { contains: search } },
-      { area: { contains: search } },
+      { name: qFilter },
+      { customerCode: qFilter },
+      { mobile: qFilter },
+      { area: qFilter },
     ];
   }
 
