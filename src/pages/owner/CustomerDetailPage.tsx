@@ -46,6 +46,14 @@ interface CustomerDetailResponse {
       id: number;
       invoiceNumber: string;
       accountingMonth: string;
+      serviceScope?: string;
+      isHistorical?: boolean;
+      historicalServiceType?: string | null;
+      historicalSource?: string | null;
+      collectorTag?: string | null;
+      collectorName?: string | null;
+      amountSource?: string | null;
+      isDeactivatedInHistory?: boolean;
       dueDate: string;
       openingBalancePaise: number;
       cableChargePaise: number;
@@ -79,6 +87,11 @@ interface CustomerDetailResponse {
       method: string;
       paymentDate: string;
       status: string;
+      isHistorical?: boolean;
+      historicalServiceType?: string | null;
+      collectorTag?: string | null;
+      collectorName?: string | null;
+      historicalSource?: string | null;
       collectedBy: { fullName: string };
       allocations?: Array<{
         id: number;
@@ -387,124 +400,170 @@ export const CustomerDetailPage: React.FC<{
       </div>
 
       {/* Monthly Billing History (Separate Monthly Bills & Payment Allocations) */}
-      <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-        <div className="px-5 py-3.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <h3 className="text-sm font-semibold text-slate-900">
-              Monthly Billing History ({c.invoices.length} {c.invoices.length === 1 ? 'month' : 'months'})
-            </h3>
-            <p className="text-xs text-slate-500">
-              Each monthly bill retains its own balance and FIFO payment allocations without resetting across months.
-            </p>
-          </div>
-          <span className="text-xs font-mono font-semibold text-slate-700">
-            Total Unpaid: <strong className="text-red-700">{formatINR(l.cumulativeOutstandingPaise ?? l.remainingDuePaise)}</strong>
-          </span>
-        </div>
-        <div className="overflow-x-auto">
-          <table className="w-full text-left text-xs">
-            <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
-              <tr>
-                <th className="px-4 py-2.5 font-semibold">Billing Month</th>
-                <th className="px-4 py-2.5 font-semibold text-right">Monthly Bill</th>
-                <th className="px-4 py-2.5 font-semibold text-right">Amount Received</th>
-                <th className="px-4 py-2.5 font-semibold text-right">Remaining Balance</th>
-                <th className="px-4 py-2.5 font-semibold">Payment Date</th>
-                <th className="px-4 py-2.5 font-semibold">Payment Allocation</th>
-                <th className="px-4 py-2.5 font-semibold">Payment Status</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100">
-              {c.invoices.length === 0 ? (
-                <tr>
-                  <td colSpan={7} className="px-4 py-6 text-center text-slate-500">
-                    No monthly bills generated yet.
-                  </td>
-                </tr>
-              ) : (
-                c.invoices.map((inv) => {
-                  const allocs = inv.allocations || [];
-                  const totalReceived = inv.paidAmountPaise + (inv.creditAppliedPaise || 0);
-                  return (
-                    <tr key={inv.id} className="hover:bg-slate-50 align-top">
-                      <td className="px-4 py-2.5">
-                        <div className="font-semibold text-slate-900">{formatMonthLabel(inv.accountingMonth)}</div>
-                        <div className="font-mono text-[11px] text-slate-500">
-                          {inv.invoiceNumber} · Due {formatDateDDMMYYYY(inv.dueDate)}
-                          {inv.isFinalized ? ' · Locked' : ''}
-                        </div>
-                      </td>
-                      <td className="px-4 py-2.5 text-right font-mono tabular-nums">
-                        <div className="font-semibold text-slate-900">{formatINR(inv.totalPayablePaise)}</div>
-                        <div className="text-[10px] text-slate-400">
-                          {inv.cableChargePaise > 0 ? `Cable ${formatINR(inv.cableChargePaise)}` : ''}
-                          {inv.cableChargePaise > 0 && inv.internetChargePaise > 0 ? ' · ' : ''}
-                          {inv.internetChargePaise > 0 ? `Net ${formatINR(inv.internetChargePaise)}` : ''}
-                          {inv.openingBalancePaise > 0 ? ` · Open ${formatINR(inv.openingBalancePaise)}` : ''}
-                          {inv.adjustmentPaise !== 0 ? ` · Adj ${formatINR(inv.adjustmentPaise)}` : ''}
-                        </div>
-                      </td>
-                      <td className="px-4 py-2.5 text-right font-mono text-emerald-700 font-medium tabular-nums">
-                        <div>{formatINR(totalReceived)}</div>
-                        {(inv.creditAppliedPaise || 0) > 0 && (
-                          <div className="text-[10px] text-blue-700">
-                            incl. credit {formatINR(inv.creditAppliedPaise)}
-                          </div>
-                        )}
-                      </td>
-                      <td
-                        className={`px-4 py-2.5 text-right font-mono font-bold tabular-nums ${
-                          inv.remainingDuePaise > 0 ? 'text-red-700' : 'text-emerald-700'
-                        }`}
-                      >
-                        {formatINR(inv.remainingDuePaise)}
-                      </td>
-                      <td className="px-4 py-2.5 font-mono text-slate-600 tabular-nums">
-                        {allocs.length === 0 ? (
-                          '—'
-                        ) : (
-                          <div className="space-y-1">
-                            {allocs.map((a) => (
-                              <div key={a.id}>{formatDateDDMMYYYY(a.payment.paymentDate)}</div>
-                            ))}
-                          </div>
-                        )}
-                      </td>
-                      <td className="px-4 py-2.5">
-                        {allocs.length === 0 ? (
-                          <span className="text-slate-400">
-                            {inv.creditAppliedPaise > 0 ? `Advance credit (${formatINR(inv.creditAppliedPaise)})` : 'No allocation'}
-                          </span>
-                        ) : (
-                          <div className="space-y-1">
-                            {allocs.map((a) => (
-                              <div key={a.id} className="font-mono text-[11px] text-slate-700">
-                                <button
-                                  type="button"
-                                  onClick={() => onNavigate(`/owner/receipt/${a.payment.id}`)}
-                                  className="text-blue-700 font-semibold hover:underline cursor-pointer"
-                                >
-                                  {a.payment.receiptNumber}
-                                </button>
-                                {' · '}
-                                <span className="text-emerald-700 font-semibold">{formatINR(a.allocatedAmountPaise)}</span>
-                                {' '}({a.payment.method})
-                              </div>
-                            ))}
-                          </div>
-                        )}
-                      </td>
-                      <td className="px-4 py-2.5">
-                        <StatusText status={inv.status} />
+      {(() => {
+        const histInvoices = c.invoices.filter((inv) => inv.isHistorical);
+        const cableHist = histInvoices.filter((inv) => (inv.historicalServiceType || inv.serviceScope) === 'CABLE');
+        const netHist = histInvoices.filter((inv) => (inv.historicalServiceType || inv.serviceScope) === 'INTERNET');
+        const cablePaid = cableHist.reduce((s, i) => s + i.paidAmountPaise, 0);
+        const cableDue = cableHist.reduce((s, i) => s + i.remainingDuePaise, 0);
+        const netPaid = netHist.reduce((s, i) => s + i.paidAmountPaise, 0);
+        const netDue = netHist.reduce((s, i) => s + i.remainingDuePaise, 0);
+
+        return (
+          <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+            <div className="px-5 py-3.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-900">
+                  Monthly Billing History ({c.invoices.length} {c.invoices.length === 1 ? 'record' : 'records'})
+                </h3>
+                <p className="text-xs text-slate-500">
+                  Each monthly bill retains its own balance and FIFO payment allocations without resetting across months.
+                </p>
+                {histInvoices.length > 0 && (
+                  <p className="text-[11px] font-mono text-slate-600 mt-1">
+                    {cableHist.length > 0 && `Cable Hist (${cableHist.length}m): ${formatINR(cablePaid)} paid / ${formatINR(cableDue)} due`}
+                    {cableHist.length > 0 && netHist.length > 0 ? '  ·  ' : ''}
+                    {netHist.length > 0 && `Internet Hist (${netHist.length}m): ${formatINR(netPaid)} paid / ${formatINR(netDue)} due`}
+                  </p>
+                )}
+              </div>
+              <span className="text-xs font-mono font-semibold text-slate-700">
+                Total Unpaid: <strong className="text-red-700">{formatINR(l.cumulativeOutstandingPaise ?? l.remainingDuePaise)}</strong>
+              </span>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                  <tr>
+                    <th className="px-4 py-2.5 font-semibold">Billing Month &amp; Origin</th>
+                    <th className="px-4 py-2.5 font-semibold text-right">Monthly Bill</th>
+                    <th className="px-4 py-2.5 font-semibold text-right">Amount Received</th>
+                    <th className="px-4 py-2.5 font-semibold text-right">Remaining Balance</th>
+                    <th className="px-4 py-2.5 font-semibold">Payment Date</th>
+                    <th className="px-4 py-2.5 font-semibold">Payment Allocation &amp; Collector</th>
+                    <th className="px-4 py-2.5 font-semibold">Status</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {c.invoices.length === 0 ? (
+                    <tr>
+                      <td colSpan={7} className="px-4 py-6 text-center text-slate-500">
+                        No monthly bills generated yet.
                       </td>
                     </tr>
-                  );
-                })
-              )}
+                  ) : (
+                    c.invoices.map((inv) => {
+                      const allocs = inv.allocations || [];
+                      const totalReceived = inv.paidAmountPaise + (inv.creditAppliedPaise || 0);
+                      const svcLabel = inv.historicalServiceType || (inv.serviceScope && inv.serviceScope !== 'COMBINED' ? inv.serviceScope : null);
+                      return (
+                        <tr key={inv.id} className="hover:bg-slate-50 align-top">
+                          <td className="px-4 py-2.5">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="font-semibold text-slate-900">{formatMonthLabel(inv.accountingMonth)}</span>
+                              {inv.isHistorical && (
+                                <span className="text-[11px] font-mono font-semibold text-blue-700">
+                                  · Historical{svcLabel ? ` (${svcLabel === 'CABLE' ? 'Cable' : 'Internet'})` : ''}
+                                </span>
+                              )}
+                            </div>
+                            <div className="font-mono text-[11px] text-slate-500">
+                              {inv.invoiceNumber} · Due {formatDateDDMMYYYY(inv.dueDate)}
+                              {inv.isFinalized ? ' · Locked' : ''}
+                            </div>
+                            {inv.amountSource === 'CUSTOMER_MONTHLY_FALLBACK' && (
+                              <div className="text-[11px] text-amber-700 mt-0.5">
+                                Existing customer monthly charge – fallback
+                              </div>
+                            )}
+                            {inv.isDeactivatedInHistory && (
+                              <div className="text-[11px] text-slate-600 mt-0.5">
+                                Deactivated in sheet (DA)
+                              </div>
+                            )}
+                          </td>
+                          <td className="px-4 py-2.5 text-right font-mono tabular-nums">
+                            <div className="font-semibold text-slate-900">{formatINR(inv.totalPayablePaise)}</div>
+                            <div className="text-[10px] text-slate-400">
+                              {inv.cableChargePaise > 0 ? `Cable ${formatINR(inv.cableChargePaise)}` : ''}
+                              {inv.cableChargePaise > 0 && inv.internetChargePaise > 0 ? ' · ' : ''}
+                              {inv.internetChargePaise > 0 ? `Net ${formatINR(inv.internetChargePaise)}` : ''}
+                              {inv.openingBalancePaise > 0 ? ` · Open ${formatINR(inv.openingBalancePaise)}` : ''}
+                              {inv.adjustmentPaise !== 0 ? ` · Adj ${formatINR(inv.adjustmentPaise)}` : ''}
+                            </div>
+                          </td>
+                          <td className="px-4 py-2.5 text-right font-mono text-emerald-700 font-medium tabular-nums">
+                            <div>{formatINR(totalReceived)}</div>
+                            {(inv.creditAppliedPaise || 0) > 0 && (
+                              <div className="text-[10px] text-blue-700">
+                                incl. credit {formatINR(inv.creditAppliedPaise)}
+                              </div>
+                            )}
+                          </td>
+                          <td
+                            className={`px-4 py-2.5 text-right font-mono font-bold tabular-nums ${
+                              inv.remainingDuePaise > 0 ? 'text-red-700' : 'text-emerald-700'
+                            }`}
+                          >
+                            {formatINR(inv.remainingDuePaise)}
+                          </td>
+                          <td className="px-4 py-2.5 font-mono text-slate-600 tabular-nums">
+                            {allocs.length === 0 ? (
+                              '—'
+                            ) : (
+                              <div className="space-y-1">
+                                {allocs.map((a) => (
+                                  <div key={a.id}>{formatDateDDMMYYYY(a.payment.paymentDate)}</div>
+                                ))}
+                              </div>
+                            )}
+                          </td>
+                          <td className="px-4 py-2.5">
+                            {inv.collectorName && (
+                              <div className="text-[11px] font-medium text-slate-700 mb-0.5">
+                                Collector: {inv.collectorName}{inv.collectorTag ? ` (${inv.collectorTag})` : ''}
+                              </div>
+                            )}
+                            {allocs.length === 0 ? (
+                              <span className="text-slate-400">
+                                {inv.creditAppliedPaise > 0
+                                  ? `Advance credit (${formatINR(inv.creditAppliedPaise)})`
+                                  : inv.isDeactivatedInHistory
+                                  ? 'Deactivated (no bill)'
+                                  : 'No allocation'}
+                              </span>
+                            ) : (
+                              <div className="space-y-1">
+                                {allocs.map((a) => (
+                                  <div key={a.id} className="font-mono text-[11px] text-slate-700">
+                                    <button
+                                      type="button"
+                                      onClick={() => onNavigate(`/owner/receipt/${a.payment.id}`)}
+                                      className="text-blue-700 font-semibold hover:underline cursor-pointer"
+                                    >
+                                      {a.payment.receiptNumber}
+                                    </button>
+                                    {' · '}
+                                    <span className="text-emerald-700 font-semibold">{formatINR(a.allocatedAmountPaise)}</span>
+                                    {' '}({a.payment.method})
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </td>
+                          <td className="px-4 py-2.5">
+                            <StatusText status={inv.status} />
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
             </tbody>
           </table>
         </div>
       </div>
+        );
+      })()}
 
       {/* Payment & Worker Collection History */}
       <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
@@ -541,7 +600,17 @@ export const CustomerDetailPage: React.FC<{
                       </button>
                     </td>
                     <td className="px-4 py-2 font-mono text-xs text-slate-600 tabular-nums">{formatDateTimeIST(p.paymentDate)}</td>
-                    <td className="px-4 py-2 text-xs text-slate-700">{p.method} · {p.collectedBy.fullName}</td>
+                    <td className="px-4 py-2 text-xs text-slate-700">
+                      {p.method} ·{' '}
+                      {p.collectorName
+                        ? `${p.collectorName}${p.collectorTag ? ` (${p.collectorTag})` : ''}`
+                        : p.collectedBy.fullName}
+                      {p.isHistorical && (
+                        <span className="block text-[11px] font-mono text-blue-700">
+                          Historical {p.historicalServiceType || ''}
+                        </span>
+                      )}
+                    </td>
                     <td className="px-4 py-2 text-xs font-mono text-slate-600">
                       {p.allocations && p.allocations.length > 0
                         ? p.allocations

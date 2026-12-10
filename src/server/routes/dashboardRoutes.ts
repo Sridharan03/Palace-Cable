@@ -72,9 +72,12 @@ function getPaymentAmountForService(
     cableChargePaise: number;
     internetChargePaise: number;
   },
-  service: ServiceFilter
+  service: ServiceFilter,
+  historicalServiceType?: string | null
 ): number {
   if (service === 'ALL') return amountPaise;
+  if (historicalServiceType === 'CABLE') return service === 'CABLE' ? amountPaise : 0;
+  if (historicalServiceType === 'INTERNET') return service === 'INTERNET' ? amountPaise : 0;
   const split = splitAmountByService(amountPaise, cust);
   return service === 'CABLE' ? split.cablePaise : split.internetPaise;
 }
@@ -85,6 +88,8 @@ function getInvoiceMetricsForService(
     remainingDuePaise: number;
     cableChargePaise: number;
     internetChargePaise: number;
+    serviceScope?: string;
+    historicalServiceType?: string | null;
     customer: {
       cableEnabled: boolean;
       internetEnabled: boolean;
@@ -96,6 +101,17 @@ function getInvoiceMetricsForService(
 ): { billedPaise: number; remainingPaise: number } {
   if (service === 'ALL') {
     return { billedPaise: inv.currentBillPaise, remainingPaise: inv.remainingDuePaise };
+  }
+  const explicitSvc = inv.historicalServiceType || (inv.serviceScope !== 'COMBINED' ? inv.serviceScope : null);
+  if (explicitSvc === 'CABLE') {
+    return service === 'CABLE'
+      ? { billedPaise: inv.currentBillPaise, remainingPaise: inv.remainingDuePaise }
+      : { billedPaise: 0, remainingPaise: 0 };
+  }
+  if (explicitSvc === 'INTERNET') {
+    return service === 'INTERNET'
+      ? { billedPaise: inv.currentBillPaise, remainingPaise: inv.remainingDuePaise }
+      : { billedPaise: 0, remainingPaise: 0 };
   }
   const c = inv.customer;
   if (service === 'CABLE') {

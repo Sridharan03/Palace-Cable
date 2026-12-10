@@ -41,6 +41,7 @@ import aiRoutes from './src/server/routes/aiRoutes.ts';
 import cronRoutes from './src/server/routes/cronRoutes.ts';
 import reportRoutes from './src/server/routes/reportRoutes.ts';
 import calendarRoutes from './src/server/routes/calendarRoutes.ts';
+import historicalImportRoutes from './src/server/routes/historicalImportRoutes.ts';
 import { catchUpMonthlyCycle, startMonthlyCycleScheduler } from './src/server/services/monthlyResetService.ts';
 import {
   getGoogleSheetsConfigStatus,
@@ -66,6 +67,8 @@ async function ensureMigrationsApplied() {
       await prisma.paymentReversal.findFirst({ select: { id: true } });
       await prisma.googleSheetSyncJob.findFirst({ select: { id: true } });
       await prisma.googleSheetSyncState.findFirst({ select: { id: true } });
+      await prisma.historicalImportBatch.findFirst({ select: { id: true } });
+      await prisma.invoice.findFirst({ select: { id: true, serviceScope: true, isHistorical: true } });
       schemaReady = true;
     }
   } catch (err) {
@@ -257,6 +260,7 @@ async function startServer() {
   app.use('/api/cron', cronRoutes);
   app.use('/api/reports', reportRoutes);
   app.use('/api/calendar', calendarRoutes);
+  app.use('/api/historical-import', historicalImportRoutes);
 
   // Return JSON 404 for unknown /api routes
   app.use('/api', (_req, res) => {

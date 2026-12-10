@@ -46,10 +46,12 @@ model User {
   cancelledPayments    Payment[]            @relation("CancelledPayments")
   approvedPayments     Payment[]            @relation("ApprovedPayments")
   reversedPayments     Payment[]            @relation("ReversedPayments")
-  initiatedReversals   PaymentReversal[]    @relation("InitiatedReversals")
-  reviewedReversals    PaymentReversal[]    @relation("ReviewedReversals")
-  createdAt            DateTime             @default(now())
-  updatedAt            DateTime             @updatedAt
+  initiatedReversals        PaymentReversal[]       @relation("InitiatedReversals")
+  reviewedReversals         PaymentReversal[]       @relation("ReviewedReversals")
+  historicalBatchesCreated  HistoricalImportBatch[] @relation("HistoricalBatchCreator")
+  historicalBatchesApproved HistoricalImportBatch[] @relation("HistoricalBatchApprover")
+  createdAt                 DateTime                @default(now())
+  updatedAt                 DateTime                @updatedAt
 
   @@index([roleId])
   @@index([isActive])
@@ -123,6 +125,7 @@ model Customer {
   consentHistory             WhatsAppConsentLog[]
   supportTickets             SupportTicket[]
   paymentReversals           PaymentReversal[]
+  historicalImportEntries    HistoricalImportEntry[]
   createdAt                  DateTime               @default(now())
   updatedAt                  DateTime               @updatedAt
 
@@ -184,17 +187,30 @@ model Invoice {
   paidAmountPaise     Int                 @default(0)
   creditAppliedPaise  Int                 @default(0)
   remainingDuePaise   Int                 @default(0)
-  status              String              @default("UNPAID") // UNPAID | PARTIAL | PAID | OVERDUE | CREDIT
-  isFinalized         Boolean             @default(false)
-  lines               InvoiceLine[]
-  allocations         PaymentAllocation[]
-  adjustments         AccountAdjustment[]
-  createdAt           DateTime            @default(now())
-  updatedAt           DateTime            @updatedAt
+  status                   String                 @default("UNPAID") // UNPAID | PARTIAL | PAID | OVERDUE | CREDIT
+  isFinalized              Boolean                @default(false)
+  serviceScope             String                 @default("COMBINED") // COMBINED | CABLE | INTERNET
+  isHistorical             Boolean                @default(false)
+  historicalServiceType    String?                // CABLE | INTERNET
+  historicalSource         String?
+  collectorTag             String?                // B | N
+  collectorName            String?                // Balaji | Nitheesh
+  amountSource             String?
+  historicalBatchId        Int?
+  historicalBatch          HistoricalImportBatch? @relation(fields: [historicalBatchId], references: [id], onDelete: SetNull)
+  historicalImportedAt     DateTime?
+  isDeactivatedInHistory   Boolean                @default(false)
+  lines                    InvoiceLine[]
+  allocations              PaymentAllocation[]
+  adjustments              AccountAdjustment[]
+  createdAt                DateTime               @default(now())
+  updatedAt                DateTime               @updatedAt
 
-  @@unique([customerId, accountingMonth])
+  @@unique([customerId, accountingMonth, serviceScope])
   @@index([accountingMonth])
   @@index([status])
+  @@index([isHistorical, accountingMonth])
+  @@index([historicalBatchId])
 }
 
 model InvoiceLine {
@@ -242,12 +258,19 @@ model Payment {
   reversedAt             DateTime?
   reversalReason         String?
   reversalTransactionId  String?
+  isHistorical           Boolean                @default(false)
+  historicalServiceType  String?                // CABLE | INTERNET
+  collectorTag           String?                // B | N
+  collectorName          String?                // Balaji | Nitheesh
+  historicalBatchId      Int?
+  historicalBatch        HistoricalImportBatch? @relation(fields: [historicalBatchId], references: [id], onDelete: SetNull)
+  historicalSource       String?
   allocations            PaymentAllocation[]
   credits                CustomerCredit[]
   correctionRequests     CorrectionRequest[]
   reversals              PaymentReversal[]
-  createdAt              DateTime            @default(now())
-  updatedAt              DateTime            @updatedAt
+  createdAt              DateTime               @default(now())
+  updatedAt              DateTime               @updatedAt
 
   @@index([customerId])
   @@index([collectedById])
@@ -255,6 +278,8 @@ model Payment {
   @@index([paymentDate])
   @@index([status])
   @@index([reversalStatus])
+  @@index([isHistorical, accountingMonth])
+  @@index([collectorTag])
 }
 
 model PaymentReversal {
@@ -670,4 +695,92 @@ model GoogleSheetSyncState {
   lastSummaryJson  String?
   updatedAt        DateTime  @updatedAt
 }
+
+model HistoricalImportBatch {
+  id                    Int                     @id @default(autoincrement())
+  batchCode             String                  @unique
+  sourceType            String                  // GOOGLE_SHEET | EXCEL_UPLOAD | CSV_UPLOAD
+  serviceType           String                  // CABLE | INTERNET
+  spreadsheetId         String?
+  sheetTabName          String?
+  fileName              String?
+  allowedMonthsJson     String
+  status                String                  @default("PREVIEWED") // PREVIEWED | COMPLETED | FAILED | CANCELLED
+  totalCustomerRows     Int                     @default(0)
+  totalMonthCells       Int                     @default(0)
+  matchedCustomers      Int                     @default(0)
+  unmatchedCustomers    Int                     @default(0)
+  duplicateCandidates   Int                     @default(0)
+  paidCellsCount        Int                     @default(0)
+  unpaidCellsCount      Int                     @default(0)
+  deactivatedCount      Int                     @default(0)
+  manualReviewCount     Int                     @default(0)
+  fallbackAmountCount   Int                     @default(0)
+  importedCount         Int                     @default(0)
+  skippedDuplicateCount Int                     @default(0)
+  skippedManualCount    Int                     @default(0)
+  errorCount            Int                     @default(0)
+  totalImportedPaise    Int                     @default(0)
+  totalOutstandingPaise Int                     @default(0)
+  errorMessage          String?
+  createdById           Int
+  createdBy             User                    @relation("HistoricalBatchCreator", fields: [createdById], references: [id])
+  approvedById          Int?
+  approvedBy            User?                   @relation("HistoricalBatchApprover", fields: [approvedById], references: [id])
+  approvedAt            DateTime?
+  entries               HistoricalImportEntry[]
+  invoices              Invoice[]
+  payments              Payment[]
+  createdAt             DateTime                @default(now())
+  updatedAt             DateTime                @updatedAt
+
+  @@index([serviceType, status])
+  @@index([createdAt])
+}
+
+model HistoricalImportEntry {
+  id                   Int                   @id @default(autoincrement())
+  batchId              Int
+  batch                HistoricalImportBatch @relation(fields: [batchId], references: [id], onDelete: Cascade)
+  rowNumber            Int
+  sectionArea          String?
+  rawCustomerName      String
+  rawBoxNo             String?
+  rawPhone             String?
+  rawPaymentCode       String?
+  rawAmountCol         String?
+  accountingMonth      String
+  monthHeader          String
+  rawMonthValue        String
+  serviceType          String                // CABLE | INTERNET
+  matchStatus          String                // MATCHED | UNMATCHED | DUPLICATE_CANDIDATE | MANUAL_MATCHED
+  matchedCustomerId    Int?
+  matchedCustomer      Customer?             @relation(fields: [matchedCustomerId], references: [id], onDelete: SetNull)
+  matchMethod          String?               // CUSTOMER_CODE | SET_TOP_BOX | MOBILE | EXACT_NAME | OWNER_MANUAL
+  candidateMatchesJson String?
+  collectorTag         String?               // B | N
+  collectorName        String?               // Balaji | Nitheesh
+  interpretedStatus    String                // PAID | UNPAID | DEACTIVATED | NEEDS_REVIEW
+  amountSource         String                // SHEET_NUMERIC_CELL | SHEET_AMOUNT_COLUMN | CUSTOMER_MONTHLY_FALLBACK | NEEDS_MANUAL_REVIEW | OWNER_MANUAL_OVERRIDE | DEACTIVATED_DA | AMBIGUOUS_VALUE
+  originalBillPaise    Int                   @default(0)
+  paidAmountPaise      Int                   @default(0)
+  remainingDuePaise    Int                   @default(0)
+  needsManualReview    Boolean               @default(false)
+  reviewReason         String?
+  isDeactivated        Boolean               @default(false)
+  existingBillConflict Boolean               @default(false)
+  skipImport           Boolean               @default(false)
+  importOutcome        String                @default("PENDING") // PENDING | IMPORTED | SKIPPED_DUPLICATE | SKIPPED_MANUAL | SKIPPED_UNMATCHED | SKIPPED_DEACTIVATED | ERROR
+  importedInvoiceId    Int?
+  importedPaymentId    Int?
+  notes                String?
+  createdAt            DateTime              @default(now())
+  updatedAt            DateTime              @updatedAt
+
+  @@index([batchId, accountingMonth])
+  @@index([batchId, interpretedStatus])
+  @@index([batchId, needsManualReview])
+  @@index([matchedCustomerId])
+}
+
 

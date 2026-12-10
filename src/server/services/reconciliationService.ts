@@ -92,7 +92,8 @@ export async function generateBillingReconciliationReport(): Promise<BillingReco
     for (let idx = 0; idx < custInvoices.length; idx++) {
       const inv = custInvoices[idx];
 
-      if (seenMonths.has(inv.accountingMonth)) {
+      const invKey = `${inv.accountingMonth}:${inv.serviceScope || 'COMBINED'}`;
+      if (seenMonths.has(invKey)) {
         inconsistencies.push({
           type: 'DUPLICATE_INVOICE',
           severity: 'HIGH',
@@ -101,9 +102,10 @@ export async function generateBillingReconciliationReport(): Promise<BillingReco
           customerName: c.name,
           invoiceId: inv.id,
           accountingMonth: inv.accountingMonth,
-          detail: `Duplicate invoice found for ${inv.accountingMonth} (${inv.invoiceNumber}).`,
+          detail: `Duplicate invoice found for ${inv.accountingMonth} (${inv.serviceScope || 'COMBINED'} · ${inv.invoiceNumber}).`,
         });
       }
+      seenMonths.add(invKey);
       seenMonths.add(inv.accountingMonth);
 
       // Flag if a subsequent month still carries openingBalancePaise alongside unpaid prior bills

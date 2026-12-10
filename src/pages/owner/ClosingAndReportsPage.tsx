@@ -237,7 +237,107 @@ interface ReconciliationReportData {
   safeToProceed: boolean;
 }
 
-type ReportSectionTab = 'overview' | 'ledger' | 'paid_unpaid' | 'events';
+interface HistoricalReportsData {
+  totals: {
+    cableCollectionsPaise: number;
+    internetCollectionsPaise: number;
+    totalHistoricalCollectedPaise: number;
+    historicalUnpaidPaise: number;
+    totalCumulativeOutstandingPaise: number;
+    deactivatedCount: number;
+    manualReviewCount: number;
+  };
+  cableCollections: Array<{
+    paymentId: number;
+    receiptNumber: string;
+    accountingMonth: string;
+    monthLabel: string;
+    customerCode: string;
+    customerName: string;
+    mobile: string;
+    area: string;
+    amountPaise: number;
+    method: string;
+    collectorTag: string | null;
+    collectorName: string;
+  }>;
+  internetCollections: Array<{
+    paymentId: number;
+    receiptNumber: string;
+    accountingMonth: string;
+    monthLabel: string;
+    customerCode: string;
+    customerName: string;
+    mobile: string;
+    area: string;
+    amountPaise: number;
+    method: string;
+    collectorTag: string | null;
+    collectorName: string;
+  }>;
+  monthWiseSummary: Array<{
+    accountingMonth: string;
+    monthLabel: string;
+    serviceType: string;
+    paidCount: number;
+    unpaidCount: number;
+    deactivatedCount: number;
+    totalBilledPaise: number;
+    totalPaidPaise: number;
+    totalUnpaidPaise: number;
+  }>;
+  customerOutstanding: Array<{
+    customerId: number;
+    customerCode: string;
+    customerName: string;
+    mobile: string;
+    area: string;
+    services: string;
+    pendingMonthsCount: number;
+    oldestUnpaidMonth: string;
+    historicalOutstandingPaise: number;
+    totalOutstandingPaise: number;
+    pendingMonthsList: string[];
+  }>;
+  collectorSummary: Array<{
+    collectorTag: string;
+    collectorName: string;
+    transactionsCount: number;
+    cableAmountPaise: number;
+    internetAmountPaise: number;
+    totalAmountPaise: number;
+  }>;
+  deactivatedRecords: Array<{
+    source: string;
+    serviceType: string;
+    accountingMonth: string;
+    monthLabel: string;
+    customerCode: string;
+    customerName: string;
+    mobile: string;
+    area: string;
+    collectorName: string;
+    batchCode: string;
+  }>;
+  manualReviewRecords: Array<{
+    entryId: number;
+    batchId: number;
+    batchCode: string;
+    batchStatus: string;
+    serviceType: string;
+    accountingMonth: string;
+    monthLabel: string;
+    rawCustomerName: string;
+    rawAmountCol: string | null;
+    rawMonthValue: string | null;
+    collectorName: string | null;
+    matchStatus: string;
+    matchedCustomerName: string | null;
+    reviewReason: string;
+  }>;
+}
+
+type ReportSectionTab = 'overview' | 'ledger' | 'paid_unpaid' | 'events' | 'historical';
 
 export const ClosingAndReportsPage: React.FC<{
   initialTab: 'closing' | 'approvals' | 'reports';
@@ -254,6 +354,12 @@ export const ClosingAndReportsPage: React.FC<{
   const [reportTab, setReportTab] = useState<ReportSectionTab>('overview');
   const [ledgerFilter, setLedgerFilter] = useState<'ALL' | 'PAID' | 'PARTIAL' | 'UNPAID'>('ALL');
   const [ledgerSearch, setLedgerSearch] = useState('');
+
+  const [histReports, setHistReports] = useState<HistoricalReportsData | null>(null);
+  const [histLoading, setHistLoading] = useState(false);
+  const [histServiceFilter, setHistServiceFilter] = useState<'ALL' | 'CABLE' | 'INTERNET'>('ALL');
+  const [histMonthFilter, setHistMonthFilter] = useState<string>('ALL');
+  const [histCollectorFilter, setHistCollectorFilter] = useState<'ALL' | 'B' | 'N' | 'UNASSIGNED'>('ALL');
 
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -307,6 +413,27 @@ export const ClosingAndReportsPage: React.FC<{
     loadDetailAndReport(selectedMonth);
   }, [selectedMonth]);
 
+  const loadHistoricalReports = async () => {
+    setHistLoading(true);
+    try {
+      const qs = new URLSearchParams({
+        serviceType: histServiceFilter,
+        collector: histCollectorFilter,
+      });
+      if (histMonthFilter !== 'ALL') qs.set('month', histMonthFilter);
+      const res = await apiFetch<{ reports: HistoricalReportsData }>(`/api/historical-import/reports?${qs.toString()}`);
+      setHistReports(res.reports);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to load historical reports');
+    } finally {
+      setHistLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    loadHistoricalReports();
+  }, [histServiceFilter, histMonthFilter, histCollectorFilter]);
+
   const runAction = async (endpoint: string, body?: unknown, msg?: string) => {
     setBusy(true);
     setError('');
@@ -349,6 +476,23 @@ export const ClosingAndReportsPage: React.FC<{
       await downloadFile(`/api/reports/monthly?month=${month}&format=pdf`, safeName);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'PDF export failed');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDownloadHistoricalExcel = async () => {
+    setBusy(true);
+    setError('');
+    try {
+      const qs = new URLSearchParams({
+        serviceType: histServiceFilter,
+        collector: histCollectorFilter,
+      });
+      if (histMonthFilter !== 'ALL') qs.set('month', histMonthFilter);
+      await downloadFile(`/api/historical-import/reports/export?${qs.toString()}`, 'CableNet_Historical_Reports_Jun_Nov_2026.xlsx');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Historical Excel export failed');
     } finally {
       setBusy(false);
     }
@@ -789,6 +933,7 @@ export const ClosingAndReportsPage: React.FC<{
               { id: 'ledger' as const, label: `Customer-Wise Ledger (${report.customerLedger.length})` },
               { id: 'paid_unpaid' as const, label: `Paid (${report.paidCustomers.length}) & Unpaid (${report.unpaidCustomers.length})` },
               { id: 'events' as const, label: `Connections & Pending (${report.failedAndPendingEntries.length})` },
+              { id: 'historical' as const, label: 'Historical Reports (Jun–Nov 2026)' },
             ].map((t) => (
               <button
                 key={t.id}
@@ -1168,6 +1313,450 @@ export const ClosingAndReportsPage: React.FC<{
                   </table>
                 </div>
               </div>
+            </div>
+          )}
+          {/* Tab 5: Historical Billing & Collection Reports (Jun–Nov 2026) + Excel Export */}
+          {reportTab === 'historical' && (
+            <div className="space-y-6">
+              <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h3 className="text-sm font-bold text-slate-900">
+                      Historical Billing &amp; Collection Reports (June–November 2026)
+                    </h3>
+                    <p className="text-xs text-slate-500 mt-0.5">
+                      Cable (Aug–Nov 2026) and Internet (Jun–Nov 2026) collections, outstanding balances, Balaji (B) vs Nitheesh (N) totals, DA records, and manual review queue.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <select
+                      value={histServiceFilter}
+                      onChange={(e) => setHistServiceFilter(e.target.value as 'ALL' | 'CABLE' | 'INTERNET')}
+                      className="px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
+                    >
+                      <option value="ALL">All Services</option>
+                      <option value="CABLE">Cable (Aug–Nov 2026)</option>
+                      <option value="INTERNET">Internet (Jun–Nov 2026)</option>
+                    </select>
+                    <select
+                      value={histMonthFilter}
+                      onChange={(e) => setHistMonthFilter(e.target.value)}
+                      className="px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
+                    >
+                      <option value="ALL">All Historical Months</option>
+                      <option value="2026-06">June 2026 (Internet)</option>
+                      <option value="2026-07">July 2026 (Internet)</option>
+                      <option value="2026-08">August 2026</option>
+                      <option value="2026-09">September 2026</option>
+                      <option value="2026-10">October 2026</option>
+                      <option value="2026-11">November 2026</option>
+                    </select>
+                    <select
+                      value={histCollectorFilter}
+                      onChange={(e) => setHistCollectorFilter(e.target.value as 'ALL' | 'B' | 'N' | 'UNASSIGNED')}
+                      className="px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
+                    >
+                      <option value="ALL">All Collectors</option>
+                      <option value="B">Balaji (B)</option>
+                      <option value="N">Nitheesh (N)</option>
+                      <option value="UNASSIGNED">Direct / Unassigned</option>
+                    </select>
+                    <button
+                      type="button"
+                      disabled={busy || histLoading}
+                      onClick={handleDownloadHistoricalExcel}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-white bg-emerald-700 rounded-lg hover:bg-emerald-800 cursor-pointer disabled:opacity-50"
+                    >
+                      <FileSpreadsheet className="w-3.5 h-3.5" />
+                      Export Historical Excel (.xlsx)
+                    </button>
+                  </div>
+                </div>
+
+                {histLoading || !histReports ? (
+                  <p className="text-xs text-slate-500 py-4">Loading historical reports...</p>
+                ) : (
+                  <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 pt-1">
+                    <div className="bg-slate-50 border border-slate-200 rounded-lg p-3">
+                      <p className="text-[11px] text-slate-500">Cable Collected</p>
+                      <p className="font-mono font-bold text-slate-900 text-sm tabular-nums mt-0.5">
+                        {formatINR(histReports.totals.cableCollectionsPaise)}
+                      </p>
+                    </div>
+                    <div className="bg-slate-50 border border-slate-200 rounded-lg p-3">
+                      <p className="text-[11px] text-slate-500">Internet Collected</p>
+                      <p className="font-mono font-bold text-slate-900 text-sm tabular-nums mt-0.5">
+                        {formatINR(histReports.totals.internetCollectionsPaise)}
+                      </p>
+                    </div>
+                    <div className="bg-emerald-50/70 border border-emerald-200 rounded-lg p-3">
+                      <p className="text-[11px] text-emerald-700">Total Historical Paid</p>
+                      <p className="font-mono font-bold text-emerald-800 text-sm tabular-nums mt-0.5">
+                        {formatINR(histReports.totals.totalHistoricalCollectedPaise)}
+                      </p>
+                    </div>
+                    <div className="bg-red-50/70 border border-red-200 rounded-lg p-3">
+                      <p className="text-[11px] text-red-700">Historical Unpaid</p>
+                      <p className="font-mono font-bold text-red-800 text-sm tabular-nums mt-0.5">
+                        {formatINR(histReports.totals.historicalUnpaidPaise)}
+                      </p>
+                    </div>
+                    <div className="bg-slate-50 border border-slate-200 rounded-lg p-3">
+                      <p className="text-[11px] text-slate-500">Deactivated (DA)</p>
+                      <p className="font-mono font-bold text-slate-900 text-sm tabular-nums mt-0.5">
+                        {histReports.totals.deactivatedCount}
+                      </p>
+                    </div>
+                    <div className="bg-amber-50/70 border border-amber-200 rounded-lg p-3">
+                      <p className="text-[11px] text-amber-800">Manual Review</p>
+                      <p className="font-mono font-bold text-amber-900 text-sm tabular-nums mt-0.5">
+                        {histReports.totals.manualReviewCount}
+                      </p>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {histReports && (
+                <>
+                  {/* 3 & 5: Month-wise Paid/Unpaid Summary + Collector-wise Collections */}
+                  <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                    <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+                      <div className="px-5 py-3.5 border-b border-slate-200">
+                        <h4 className="text-sm font-semibold text-slate-900">
+                          Month-Wise Paid &amp; Unpaid Summary ({histReports.monthWiseSummary.length})
+                        </h4>
+                      </div>
+                      <div className="overflow-x-auto max-h-80 overflow-y-auto">
+                        <table className="w-full text-left text-xs">
+                          <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 sticky top-0">
+                            <tr>
+                              <th className="px-4 py-2 font-semibold">Month</th>
+                              <th className="px-4 py-2 font-semibold">Service</th>
+                              <th className="px-4 py-2 font-semibold text-right">Paid</th>
+                              <th className="px-4 py-2 font-semibold text-right">Unpaid</th>
+                              <th className="px-4 py-2 font-semibold text-right">DA</th>
+                              <th className="px-4 py-2 font-semibold text-right">Collected</th>
+                              <th className="px-4 py-2 font-semibold text-right">Pending Due</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-100">
+                            {histReports.monthWiseSummary.length === 0 ? (
+                              <tr>
+                                <td colSpan={7} className="px-4 py-6 text-center text-slate-500">
+                                  No imported historical bills yet.
+                                </td>
+                              </tr>
+                            ) : (
+                              histReports.monthWiseSummary.map((m, idx) => (
+                                <tr key={`${m.accountingMonth}-${m.serviceType}-${idx}`}>
+                                  <td className="px-4 py-2 font-medium text-slate-900">{m.monthLabel}</td>
+                                  <td className="px-4 py-2 font-mono text-slate-600">{m.serviceType}</td>
+                                  <td className="px-4 py-2 text-right font-mono text-emerald-700">{m.paidCount}</td>
+                                  <td className="px-4 py-2 text-right font-mono text-red-700">{m.unpaidCount}</td>
+                                  <td className="px-4 py-2 text-right font-mono text-slate-500">{m.deactivatedCount}</td>
+                                  <td className="px-4 py-2 text-right font-mono font-semibold text-emerald-700 tabular-nums">
+                                    {formatINR(m.totalPaidPaise)}
+                                  </td>
+                                  <td className="px-4 py-2 text-right font-mono font-semibold text-red-700 tabular-nums">
+                                    {formatINR(m.totalUnpaidPaise)}
+                                  </td>
+                                </tr>
+                              ))
+                            )}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+
+                    <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+                      <div className="px-5 py-3.5 border-b border-slate-200">
+                        <h4 className="text-sm font-semibold text-slate-900">
+                          Collector-Wise Historical Collections (Balaji vs Nitheesh)
+                        </h4>
+                      </div>
+                      <div className="overflow-x-auto max-h-80 overflow-y-auto">
+                        <table className="w-full text-left text-xs">
+                          <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 sticky top-0">
+                            <tr>
+                              <th className="px-4 py-2 font-semibold">Collector</th>
+                              <th className="px-4 py-2 font-semibold">Tag</th>
+                              <th className="px-4 py-2 font-semibold text-right">Receipts</th>
+                              <th className="px-4 py-2 font-semibold text-right">Cable</th>
+                              <th className="px-4 py-2 font-semibold text-right">Internet</th>
+                              <th className="px-4 py-2 font-semibold text-right">Total</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-100">
+                            {histReports.collectorSummary.length === 0 ? (
+                              <tr>
+                                <td colSpan={6} className="px-4 py-6 text-center text-slate-500">
+                                  No historical collections attributed yet.
+                                </td>
+                              </tr>
+                            ) : (
+                              histReports.collectorSummary.map((cs) => (
+                                <tr key={cs.collectorTag}>
+                                  <td className="px-4 py-2 font-semibold text-slate-900">{cs.collectorName}</td>
+                                  <td className="px-4 py-2 font-mono text-slate-600">{cs.collectorTag}</td>
+                                  <td className="px-4 py-2 text-right font-mono">{cs.transactionsCount}</td>
+                                  <td className="px-4 py-2 text-right font-mono tabular-nums">{formatINR(cs.cableAmountPaise)}</td>
+                                  <td className="px-4 py-2 text-right font-mono tabular-nums">{formatINR(cs.internetAmountPaise)}</td>
+                                  <td className="px-4 py-2 text-right font-mono font-bold text-emerald-700 tabular-nums">
+                                    {formatINR(cs.totalAmountPaise)}
+                                  </td>
+                                </tr>
+                              ))
+                            )}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* 1 & 2: Historical Cable Collections + Historical Internet Collections */}
+                  <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                    <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+                      <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between">
+                        <h4 className="text-sm font-semibold text-slate-900">
+                          Historical Cable Collections ({histReports.cableCollections.length})
+                        </h4>
+                        <span className="font-mono text-xs font-bold text-emerald-700">
+                          {formatINR(histReports.totals.cableCollectionsPaise)}
+                        </span>
+                      </div>
+                      <div className="overflow-x-auto max-h-80 overflow-y-auto">
+                        <table className="w-full text-left text-xs">
+                          <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 sticky top-0">
+                            <tr>
+                              <th className="px-4 py-2 font-semibold">Month</th>
+                              <th className="px-4 py-2 font-semibold">Customer</th>
+                              <th className="px-4 py-2 font-semibold">Collector</th>
+                              <th className="px-4 py-2 font-semibold text-right">Amount</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-100">
+                            {histReports.cableCollections.length === 0 ? (
+                              <tr>
+                                <td colSpan={4} className="px-4 py-6 text-center text-slate-500">
+                                  No historical Cable payments recorded.
+                                </td>
+                              </tr>
+                            ) : (
+                              histReports.cableCollections.map((r) => (
+                                <tr key={r.paymentId}>
+                                  <td className="px-4 py-2 font-mono text-slate-600">{r.monthLabel}</td>
+                                  <td className="px-4 py-2">
+                                    <span className="font-medium text-slate-900">{r.customerName}</span>
+                                    <span className="block font-mono text-[11px] text-slate-400">{r.customerCode} · {r.area}</span>
+                                  </td>
+                                  <td className="px-4 py-2 text-slate-700">{r.collectorName}</td>
+                                  <td className="px-4 py-2 text-right font-mono font-semibold text-emerald-700 tabular-nums">
+                                    {formatINR(r.amountPaise)}
+                                  </td>
+                                </tr>
+                              ))
+                            )}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+
+                    <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+                      <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between">
+                        <h4 className="text-sm font-semibold text-slate-900">
+                          Historical Internet Collections ({histReports.internetCollections.length})
+                        </h4>
+                        <span className="font-mono text-xs font-bold text-emerald-700">
+                          {formatINR(histReports.totals.internetCollectionsPaise)}
+                        </span>
+                      </div>
+                      <div className="overflow-x-auto max-h-80 overflow-y-auto">
+                        <table className="w-full text-left text-xs">
+                          <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 sticky top-0">
+                            <tr>
+                              <th className="px-4 py-2 font-semibold">Month</th>
+                              <th className="px-4 py-2 font-semibold">Customer</th>
+                              <th className="px-4 py-2 font-semibold">Collector</th>
+                              <th className="px-4 py-2 font-semibold text-right">Amount</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-100">
+                            {histReports.internetCollections.length === 0 ? (
+                              <tr>
+                                <td colSpan={4} className="px-4 py-6 text-center text-slate-500">
+                                  No historical Internet payments recorded.
+                                </td>
+                              </tr>
+                            ) : (
+                              histReports.internetCollections.map((r) => (
+                                <tr key={r.paymentId}>
+                                  <td className="px-4 py-2 font-mono text-slate-600">{r.monthLabel}</td>
+                                  <td className="px-4 py-2">
+                                    <span className="font-medium text-slate-900">{r.customerName}</span>
+                                    <span className="block font-mono text-[11px] text-slate-400">{r.customerCode} · {r.area}</span>
+                                  </td>
+                                  <td className="px-4 py-2 text-slate-700">{r.collectorName}</td>
+                                  <td className="px-4 py-2 text-right font-mono font-semibold text-emerald-700 tabular-nums">
+                                    {formatINR(r.amountPaise)}
+                                  </td>
+                                </tr>
+                              ))
+                            )}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* 4: Customer-wise Cumulative Outstanding Balances */}
+                  <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+                    <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between">
+                      <h4 className="text-sm font-semibold text-slate-900">
+                        Customer-Wise Cumulative Outstanding Balances ({histReports.customerOutstanding.length})
+                      </h4>
+                      <span className="font-mono text-xs font-bold text-red-700">
+                        Total Due {formatINR(histReports.totals.totalCumulativeOutstandingPaise)}
+                      </span>
+                    </div>
+                    <div className="overflow-x-auto max-h-80 overflow-y-auto">
+                      <table className="w-full text-left text-xs">
+                        <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 sticky top-0">
+                          <tr>
+                            <th className="px-4 py-2 font-semibold">Customer</th>
+                            <th className="px-4 py-2 font-semibold">Services</th>
+                            <th className="px-4 py-2 font-semibold">Pending Months Breakdown</th>
+                            <th className="px-4 py-2 font-semibold text-right">Historical Due</th>
+                            <th className="px-4 py-2 font-semibold text-right">Total Outstanding</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100">
+                          {histReports.customerOutstanding.length === 0 ? (
+                            <tr>
+                              <td colSpan={5} className="px-4 py-6 text-center text-slate-500">
+                                Zero unpaid balances across historical and current bills.
+                              </td>
+                            </tr>
+                          ) : (
+                            histReports.customerOutstanding.slice(0, 100).map((co) => (
+                              <tr key={co.customerId}>
+                                <td className="px-4 py-2">
+                                  <span className="font-medium text-slate-900">{co.customerName}</span>
+                                  <span className="block font-mono text-[11px] text-slate-400">
+                                    {co.customerCode} · {co.mobile} · {co.area}
+                                  </span>
+                                </td>
+                                <td className="px-4 py-2 text-slate-600">{co.services}</td>
+                                <td className="px-4 py-2 font-mono text-[11px] text-slate-600">
+                                  {co.pendingMonthsCount} mo ({co.pendingMonthsList.join(', ')})
+                                </td>
+                                <td className="px-4 py-2 text-right font-mono tabular-nums text-amber-800">
+                                  {formatINR(co.historicalOutstandingPaise)}
+                                </td>
+                                <td className="px-4 py-2 text-right font-mono font-bold tabular-nums text-red-700">
+                                  {formatINR(co.totalOutstandingPaise)}
+                                </td>
+                              </tr>
+                            ))
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+
+                  {/* 6 & 7: Deactivated Customers (DA) + Manual Review Queue */}
+                  <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                    <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+                      <div className="px-5 py-3.5 border-b border-slate-200">
+                        <h4 className="text-sm font-semibold text-slate-900">
+                          Deactivated Customers in History (DA) ({histReports.deactivatedRecords.length})
+                        </h4>
+                      </div>
+                      <div className="overflow-x-auto max-h-72 overflow-y-auto">
+                        <table className="w-full text-left text-xs">
+                          <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 sticky top-0">
+                            <tr>
+                              <th className="px-4 py-2 font-semibold">Month</th>
+                              <th className="px-4 py-2 font-semibold">Service</th>
+                              <th className="px-4 py-2 font-semibold">Customer</th>
+                              <th className="px-4 py-2 font-semibold">Batch</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-100">
+                            {histReports.deactivatedRecords.length === 0 ? (
+                              <tr>
+                                <td colSpan={4} className="px-4 py-6 text-center text-slate-500">
+                                  No deactivated (DA) historical records.
+                                </td>
+                              </tr>
+                            ) : (
+                              histReports.deactivatedRecords.map((da, idx) => (
+                                <tr key={`${da.customerCode}-${da.accountingMonth}-${idx}`}>
+                                  <td className="px-4 py-2 font-mono text-slate-600">{da.monthLabel}</td>
+                                  <td className="px-4 py-2 font-mono text-slate-600">{da.serviceType}</td>
+                                  <td className="px-4 py-2">
+                                    <span className="font-medium text-slate-900">{da.customerName}</span>
+                                    <span className="block font-mono text-[11px] text-slate-400">
+                                      {da.customerCode} · {da.area}
+                                    </span>
+                                  </td>
+                                  <td className="px-4 py-2 font-mono text-slate-500">{da.batchCode}</td>
+                                </tr>
+                              ))
+                            )}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+
+                    <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+                      <div className="px-5 py-3.5 border-b border-slate-200">
+                        <h4 className="text-sm font-semibold text-slate-900">
+                          Records Requiring Manual Review ({histReports.manualReviewRecords.length})
+                        </h4>
+                      </div>
+                      <div className="overflow-x-auto max-h-72 overflow-y-auto">
+                        <table className="w-full text-left text-xs">
+                          <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 sticky top-0">
+                            <tr>
+                              <th className="px-4 py-2 font-semibold">Month</th>
+                              <th className="px-4 py-2 font-semibold">Customer / Raw</th>
+                              <th className="px-4 py-2 font-semibold">Cell</th>
+                              <th className="px-4 py-2 font-semibold">Review Reason</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-100">
+                            {histReports.manualReviewRecords.length === 0 ? (
+                              <tr>
+                                <td colSpan={4} className="px-4 py-6 text-center text-slate-500">
+                                  No historical records requiring manual review.
+                                </td>
+                              </tr>
+                            ) : (
+                              histReports.manualReviewRecords.map((mr) => (
+                                <tr key={mr.entryId}>
+                                  <td className="px-4 py-2 font-mono text-slate-600">
+                                    {mr.monthLabel}
+                                    <span className="block text-[10px] text-slate-400">{mr.serviceType}</span>
+                                  </td>
+                                  <td className="px-4 py-2">
+                                    <span className="font-medium text-slate-900">{mr.matchedCustomerName || mr.rawCustomerName}</span>
+                                    <span className="block font-mono text-[11px] text-slate-400">{mr.batchCode}</span>
+                                  </td>
+                                  <td className="px-4 py-2 font-mono text-slate-700">
+                                    {mr.rawMonthValue || '—'} / Amt: {mr.rawAmountCol || '—'}
+                                  </td>
+                                  <td className="px-4 py-2 text-amber-800">{mr.reviewReason}</td>
+                                </tr>
+                              ))
+                            )}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  </div>
+                </>
+              )}
             </div>
           )}
         </div>

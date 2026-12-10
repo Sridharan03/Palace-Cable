@@ -168,7 +168,7 @@ export async function generateMonthlyInvoicePdf(
   }
 
   let invoice = await prisma.invoice.findUnique({
-    where: { customerId_accountingMonth: { customerId, accountingMonth: month } },
+    where: { customerId_accountingMonth_serviceScope: { customerId, accountingMonth: month, serviceScope: 'COMBINED' } },
     include: { lines: true },
   });
   if (!invoice) {

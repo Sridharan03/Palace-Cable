@@ -116,7 +116,7 @@ async function syncCurrentMonthInvoiceAndSubscriptionsTx(
   if (monthLocked) return;
 
   const inv = await tx.invoice.findUnique({
-    where: { customerId_accountingMonth: { customerId: customer.id, accountingMonth: currMonth } },
+    where: { customerId_accountingMonth_serviceScope: { customerId: customer.id, accountingMonth: currMonth, serviceScope: 'COMBINED' } },
     include: { lines: true },
   });
 

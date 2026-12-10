@@ -13,6 +13,7 @@ import { CustomersPage } from './pages/owner/CustomersPage.tsx';
 import { CustomerFormPage } from './pages/owner/CustomerFormPage.tsx';
 import { CustomerDetailPage } from './pages/owner/CustomerDetailPage.tsx';
 import { ExcelImportWizard } from './pages/owner/ExcelImportWizard.tsx';
+import { HistoricalImportPage } from './pages/owner/HistoricalImportPage.tsx';
 import { ServicePlansPage } from './pages/owner/ServicePlansPage.tsx';
 import { PaymentsRegisterPage } from './pages/owner/PaymentsPages.tsx';
 import { MonthlyAccountsPage, OutstandingPaymentsPage } from './pages/owner/LedgerPages.tsx';
@@ -280,6 +281,10 @@ export default function App() {
             onPaymentRecorded={(paymentId) => navigate(`/owner/receipt/${paymentId}`)}
           />
         );
+      }
+
+      if (pathname === '/owner/historical-import') {
+        return <HistoricalImportPage onNavigate={navigate} />;
       }
 
       if (pathname === '/owner/workers') {

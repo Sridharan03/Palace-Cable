@@ -328,7 +328,7 @@ router.get('/statement/:customerId', requireAuth, async (req, res) => {
   const settings = await prisma.businessSettings.findUnique({ where: { id: 1 } });
 
   let invoice = await prisma.invoice.findUnique({
-    where: { customerId_accountingMonth: { customerId, accountingMonth: month } },
+    where: { customerId_accountingMonth_serviceScope: { customerId, accountingMonth: month, serviceScope: 'COMBINED' } },
     include: { lines: true, allocations: true },
   });
 

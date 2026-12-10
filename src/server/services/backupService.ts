@@ -35,6 +35,8 @@ const SERIAL_TABLES = [
   'BillingPeriod',
   'CalendarHolidayCache',
   'GoogleSheetSyncJob',
+  'HistoricalImportBatch',
+  'HistoricalImportEntry',
 ] as const;
 
 export function ensureBackupDir(): string {
@@ -88,6 +90,8 @@ async function exportAllTablesSnapshot() {
     calendarHolidayCache,
     googleSheetSyncJobs,
     googleSheetSyncState,
+    historicalImportBatches,
+    historicalImportEntries,
   ] = await Promise.all([
     prisma.role.findMany({ orderBy: { id: 'asc' } }),
     prisma.user.findMany({ orderBy: { id: 'asc' } }),
@@ -120,6 +124,8 @@ async function exportAllTablesSnapshot() {
     prisma.calendarHolidayCache.findMany({ orderBy: { id: 'asc' } }),
     prisma.googleSheetSyncJob.findMany({ orderBy: { id: 'asc' } }),
     prisma.googleSheetSyncState.findMany({ orderBy: { id: 'asc' } }),
+    prisma.historicalImportBatch.findMany({ orderBy: { id: 'asc' } }),
+    prisma.historicalImportEntry.findMany({ orderBy: { id: 'asc' } }),
   ]);
 
   const tables = {
@@ -154,6 +160,8 @@ async function exportAllTablesSnapshot() {
     CalendarHolidayCache: calendarHolidayCache,
     GoogleSheetSyncJob: googleSheetSyncJobs,
     GoogleSheetSyncState: googleSheetSyncState,
+    HistoricalImportBatch: historicalImportBatches,
+    HistoricalImportEntry: historicalImportEntries,
   };
 
   const counts = Object.fromEntries(Object.entries(tables).map(([k, v]) => [k, v.length]));
@@ -251,6 +259,8 @@ const DATE_FIELDS: Record<string, string[]> = {
   CalendarHolidayCache: ['fetchedAt'],
   GoogleSheetSyncJob: ['nextRetryAt', 'completedAt', 'createdAt', 'updatedAt'],
   GoogleSheetSyncState: ['lastAttemptAt', 'lastSuccessAt', 'lastFullSyncAt', 'lastReconciledAt', 'updatedAt'],
+  HistoricalImportBatch: ['approvedAt', 'createdAt', 'updatedAt'],
+  HistoricalImportEntry: ['createdAt', 'updatedAt'],
 };
 
 function reviveRows<T extends Record<string, unknown>>(tableName: string, rows: unknown): T[] {
@@ -337,6 +347,8 @@ export async function restoreFromBackupFile(sourcePath: string, actorId: number,
       await tx.collectionSession.deleteMany();
       await tx.invoiceLine.deleteMany();
       await tx.invoice.deleteMany();
+      await tx.historicalImportEntry.deleteMany();
+      await tx.historicalImportBatch.deleteMany();
       await tx.customerSubscription.deleteMany();
       await tx.customer.deleteMany();
       await tx.servicePlan.deleteMany();
@@ -356,10 +368,12 @@ export async function restoreFromBackupFile(sourcePath: string, actorId: number,
         ['ServicePlan', (d) => tx.servicePlan.createMany({ data: d })],
         ['Customer', (d) => tx.customer.createMany({ data: d })],
         ['CustomerSubscription', (d) => tx.customerSubscription.createMany({ data: d })],
+        ['HistoricalImportBatch', (d) => tx.historicalImportBatch.createMany({ data: d })],
         ['Invoice', (d) => tx.invoice.createMany({ data: d })],
         ['InvoiceLine', (d) => tx.invoiceLine.createMany({ data: d })],
         ['CollectionSession', (d) => tx.collectionSession.createMany({ data: d })],
         ['Payment', (d) => tx.payment.createMany({ data: d })],
+        ['HistoricalImportEntry', (d) => tx.historicalImportEntry.createMany({ data: d })],
         ['PaymentReversal', (d) => tx.paymentReversal.createMany({ data: d })],
         ['PaymentAllocation', (d) => tx.paymentAllocation.createMany({ data: d })],
         ['CustomerCredit', (d) => tx.customerCredit.createMany({ data: d })],

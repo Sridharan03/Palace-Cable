@@ -1,4 +1,5 @@
 import crypto from 'crypto';
+import fs from 'fs';
 import { google, type sheets_v4 } from 'googleapis';
 import { getPrisma } from '../db.ts';
 import { createNotification, writeAuditLog } from '../audit.ts';
@@ -50,13 +51,35 @@ function normalizePrivateKey(raw?: string): string {
 
 function getEnvCredentials() {
   const spreadsheetId = (process.env.GOOGLE_SHEETS_SPREADSHEET_ID || '').trim();
-  const clientEmail = (process.env.GOOGLE_SERVICE_ACCOUNT_EMAIL || '').trim();
-  const privateKey = normalizePrivateKey(process.env.GOOGLE_PRIVATE_KEY);
-  return { spreadsheetId, clientEmail, privateKey };
+  let clientEmail = (process.env.GOOGLE_SERVICE_ACCOUNT_EMAIL || '').trim();
+  let privateKey = normalizePrivateKey(process.env.GOOGLE_PRIVATE_KEY);
+  let authMethod: 'ENV_VARS' | 'CREDENTIALS_FILE' | 'NONE' =
+    clientEmail && privateKey ? 'ENV_VARS' : 'NONE';
+
+  if ((!clientEmail || !privateKey) && process.env.GOOGLE_APPLICATION_CREDENTIALS) {
+    const credPath = process.env.GOOGLE_APPLICATION_CREDENTIALS.trim();
+    if (credPath && fs.existsSync(credPath)) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(credPath, 'utf8')) as {
+          client_email?: string;
+          private_key?: string;
+        };
+        if (parsed.client_email && parsed.private_key) {
+          clientEmail = parsed.client_email.trim();
+          privateKey = normalizePrivateKey(parsed.private_key);
+          authMethod = 'CREDENTIALS_FILE';
+        }
+      } catch {
+        // Ignore malformed credentials file; handled in status/error check
+      }
+    }
+  }
+
+  return { spreadsheetId, clientEmail, privateKey, authMethod };
 }
 
 export function getGoogleSheetsConfigStatus() {
-  const { spreadsheetId, clientEmail, privateKey } = getEnvCredentials();
+  const { spreadsheetId, clientEmail, privateKey, authMethod } = getEnvCredentials();
   const hasSpreadsheetId = spreadsheetId.length > 0;
   const hasServiceAccountEmail = clientEmail.length > 0 && clientEmail.includes('@');
   const hasPrivateKey =
@@ -70,6 +93,9 @@ export function getGoogleSheetsConfigStatus() {
 
   return {
     configured: Boolean(testGatewayOverride || (hasSpreadsheetId && hasServiceAccountEmail && hasPrivateKey)),
+    hasServiceCredentials: Boolean(testGatewayOverride || (hasServiceAccountEmail && hasPrivateKey)),
+    authMethod,
+    serviceAccountEmail: hasServiceAccountEmail ? clientEmail : null,
     usingEnvCredentials: hasSpreadsheetId && hasServiceAccountEmail && hasPrivateKey,
     hasSpreadsheetId,
     hasServiceAccountEmail,
@@ -77,6 +103,118 @@ export function getGoogleSheetsConfigStatus() {
     maskedSpreadsheetId,
     spreadsheetUrl: hasSpreadsheetId ? `https://docs.google.com/spreadsheets/d/${spreadsheetId}` : null,
   };
+}
+
+export interface HistoricalSheetReadResult {
+  spreadsheetId: string;
+  spreadsheetTitle: string;
+  sheetTitles: string[];
+  selectedTab: string;
+  values: string[][];
+  readOnly: true;
+}
+
+export async function readHistoricalGoogleSheet(params: {
+  spreadsheetId: string;
+  sheetTabName?: string;
+}): Promise<HistoricalSheetReadResult> {
+  const cleanId = String(params.spreadsheetId || '').trim();
+  if (!cleanId) {
+    throw new Error('Google Spreadsheet ID is required.');
+  }
+
+  if (testGatewayOverride) {
+    const meta = await testGatewayOverride.getSpreadsheetMeta();
+    const selectedTab =
+      params.sheetTabName && meta.sheetTitles.includes(params.sheetTabName)
+        ? params.sheetTabName
+        : meta.sheetTitles[0] || 'Sheet1';
+    const quoted = `'${selectedTab.replace(/'/g, "''")}'!A1:Z2000`;
+    const values = await testGatewayOverride.getValues(quoted);
+    return {
+      spreadsheetId: cleanId,
+      spreadsheetTitle: meta.title,
+      sheetTitles: meta.sheetTitles,
+      selectedTab,
+      values,
+      readOnly: true,
+    };
+  }
+
+  const { clientEmail, privateKey } = getEnvCredentials();
+  const hasEmail = clientEmail.length > 0 && clientEmail.includes('@');
+  const hasKey = privateKey.length > 50 && privateKey.includes('BEGIN') && privateKey.includes('PRIVATE KEY');
+
+  if (!hasEmail || !hasKey) {
+    throw new Error(
+      'Google Sheets service account credentials are not configured on the server. Set GOOGLE_SERVICE_ACCOUNT_EMAIL and GOOGLE_PRIVATE_KEY (or GOOGLE_APPLICATION_CREDENTIALS) in server environment variables, then share both Google Sheets with that service account as Viewer.'
+    );
+  }
+
+  const auth = new google.auth.JWT({
+    email: clientEmail,
+    key: privateKey,
+    scopes: ['https://www.googleapis.com/auth/spreadsheets.readonly'],
+  });
+  const sheets: sheets_v4.Sheets = google.sheets({ version: 'v4', auth });
+
+  try {
+    const metaResp = await sheets.spreadsheets.get({
+      spreadsheetId: cleanId,
+      fields: 'properties.title,sheets.properties.title',
+    });
+    const spreadsheetTitle = metaResp.data.properties?.title || 'Historical Spreadsheet';
+    const sheetTitles = (metaResp.data.sheets || [])
+      .map((s) => s.properties?.title || '')
+      .filter(Boolean);
+
+    if (sheetTitles.length === 0) {
+      throw new Error(`Google Spreadsheet "${spreadsheetTitle}" contains no readable worksheet tabs.`);
+    }
+
+    const selectedTab =
+      params.sheetTabName && sheetTitles.includes(params.sheetTabName)
+        ? params.sheetTabName
+        : sheetTitles[0];
+
+    const range = `'${selectedTab.replace(/'/g, "''")}'!A1:AZ5000`;
+    const valResp = await sheets.spreadsheets.values.get({
+      spreadsheetId: cleanId,
+      range,
+      valueRenderOption: 'FORMATTED_VALUE',
+    });
+
+    const values = (valResp.data.values || []).map((row) =>
+      row.map((cell) => String(cell ?? '').trim())
+    );
+
+    return {
+      spreadsheetId: cleanId,
+      spreadsheetTitle,
+      sheetTitles,
+      selectedTab,
+      values,
+      readOnly: true,
+    };
+  } catch (err: unknown) {
+    const status =
+      (err as { code?: number; status?: number; response?: { status?: number } })?.code ||
+      (err as { status?: number; response?: { status?: number } })?.status ||
+      (err as { response?: { status?: number } })?.response?.status;
+    const rawMsg = err instanceof Error ? err.message : String(err || '');
+
+    if (status === 403 || /permission|caller does not have permission|forbidden/i.test(rawMsg)) {
+      throw new Error(
+        `Permission denied reading Google Sheet (${cleanId}). Share the spreadsheet as "Viewer" with service account ${clientEmail}.`
+      );
+    }
+    if (status === 404 || /not found|requested entity was not found/i.test(rawMsg)) {
+      throw new Error(
+        `Google Spreadsheet "${cleanId}" was not found. Verify the Spreadsheet ID and sharing settings.`
+      );
+    }
+    throw new Error(`Failed to read Google Sheet (${cleanId}): ${sanitizeErrorMessage(err)}`);
+  }
 }
 
 function sanitizeErrorMessage(err: unknown): string {

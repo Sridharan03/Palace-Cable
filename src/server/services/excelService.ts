@@ -602,3 +602,154 @@ export async function parseSpreadsheetBuffer(buffer: Buffer, filename: string): 
 
   return { headers: cleanHeaders, rows };
 }
+
+export async function generateHistoricalReportsWorkbook(filters?: {
+  serviceType?: 'ALL' | 'CABLE' | 'INTERNET';
+  month?: string;
+  collector?: 'ALL' | 'B' | 'N' | 'UNASSIGNED';
+}): Promise<{ buffer: Buffer; filename: string }> {
+  const { getHistoricalReportsData } = await import('./historicalImportService.ts');
+  const data = await getHistoricalReportsData(filters);
+  const prisma = getPrisma();
+  const settings = await prisma.businessSettings.findUnique({ where: { id: 1 } });
+  const businessName = settings?.businessName || 'CableNet Manager';
+
+  const wb = new ExcelJS.Workbook();
+  wb.creator = businessName;
+  wb.created = new Date();
+
+  const stamp = new Date().toISOString().slice(0, 10);
+  const filename = `CableNet_Historical_Reports_${stamp}.xlsx`;
+
+  // 1. Historical Cable Collections
+  const s1 = wb.addWorksheet('Cable Collections');
+  addSheetBanner(s1, `${businessName} — Historical Cable Collections`, 'Period: Aug – Nov 2026', 8);
+  styleHeaderRow(s1.addRow(['Receipt No', 'Month', 'Customer ID', 'Customer Name', 'Mobile', 'Area', 'Collector', 'Amount (₹)']));
+  for (const r of data.cableCollections) {
+    const row = s1.addRow([
+      r.receiptNumber,
+      r.monthLabel,
+      r.customerCode,
+      r.customerName,
+      r.mobile,
+      r.area,
+      r.collectorName,
+      paiseToRupees(r.amountPaise),
+    ]);
+    row.getCell(8).numFmt = INR_FORMAT;
+  }
+  configurePrintAndWidths(s1, [24, 16, 14, 24, 15, 12, 16, 16], 4);
+
+  // 2. Historical Internet Collections
+  const s2 = wb.addWorksheet('Internet Collections');
+  addSheetBanner(s2, `${businessName} — Historical Internet Collections`, 'Period: Jun – Nov 2026', 8);
+  styleHeaderRow(s2.addRow(['Receipt No', 'Month', 'Customer ID', 'Customer Name', 'Mobile', 'Area', 'Collector', 'Amount (₹)']));
+  for (const r of data.internetCollections) {
+    const row = s2.addRow([
+      r.receiptNumber,
+      r.monthLabel,
+      r.customerCode,
+      r.customerName,
+      r.mobile,
+      r.area,
+      r.collectorName,
+      paiseToRupees(r.amountPaise),
+    ]);
+    row.getCell(8).numFmt = INR_FORMAT;
+  }
+  configurePrintAndWidths(s2, [24, 16, 14, 24, 15, 12, 16, 16], 4);
+
+  // 3. Month-wise Paid & Unpaid
+  const s3 = wb.addWorksheet('Month-Wise Paid & Unpaid');
+  addSheetBanner(s3, `${businessName} — Month-Wise Historical Billing`, 'Paid, Unpaid, and Deactivated Breakdown', 9);
+  styleHeaderRow(s3.addRow(['Month', 'Service', 'Paid Customers', 'Unpaid Customers', 'Deactivated (DA)', 'Billed (₹)', 'Collected (₹)', 'Unpaid Due (₹)', 'Period Code']));
+  for (const r of data.monthWiseSummary) {
+    const row = s3.addRow([
+      r.monthLabel,
+      r.serviceType,
+      r.paidCount,
+      r.unpaidCount,
+      r.deactivatedCount,
+      paiseToRupees(r.totalBilledPaise),
+      paiseToRupees(r.totalPaidPaise),
+      paiseToRupees(r.totalUnpaidPaise),
+      r.accountingMonth,
+    ]);
+    row.getCell(6).numFmt = INR_FORMAT;
+    row.getCell(7).numFmt = INR_FORMAT;
+    row.getCell(8).numFmt = INR_FORMAT;
+  }
+  configurePrintAndWidths(s3, [18, 14, 16, 18, 18, 16, 16, 16, 14], 4);
+
+  // 4. Customer-Wise Outstanding Balances
+  const s4 = wb.addWorksheet('Customer Outstanding');
+  addSheetBanner(s4, `${businessName} — Customer-Wise Cumulative Outstanding`, 'Includes unpaid historical and current months', 9);
+  styleHeaderRow(s4.addRow(['Customer ID', 'Customer Name', 'Mobile', 'Area', 'Services', 'Pending Months', 'Oldest Unpaid', 'Historical Due (₹)', 'Total Outstanding (₹)']));
+  for (const r of data.customerOutstanding) {
+    const row = s4.addRow([
+      r.customerCode,
+      r.customerName,
+      r.mobile,
+      r.area,
+      r.services,
+      r.pendingMonthsCount,
+      r.oldestUnpaidMonth,
+      paiseToRupees(r.historicalOutstandingPaise),
+      paiseToRupees(r.totalOutstandingPaise),
+    ]);
+    row.getCell(8).numFmt = INR_FORMAT;
+    row.getCell(9).numFmt = INR_FORMAT;
+  }
+  configurePrintAndWidths(s4, [14, 24, 15, 12, 16, 15, 16, 18, 20], 4);
+
+  // 5. Collector-Wise Collections
+  const s5 = wb.addWorksheet('Collector Collections');
+  addSheetBanner(s5, `${businessName} — Collector-Wise Historical Collections`, 'Balaji (B) vs Nitheesh (N)', 6);
+  styleHeaderRow(s5.addRow(['Collector Code', 'Collector Name', 'Transactions', 'Cable Collected (₹)', 'Internet Collected (₹)', 'Total Collected (₹)']));
+  for (const r of data.collectorSummary) {
+    const row = s5.addRow([
+      r.collectorTag,
+      r.collectorName,
+      r.transactionsCount,
+      paiseToRupees(r.cableAmountPaise),
+      paiseToRupees(r.internetAmountPaise),
+      paiseToRupees(r.totalAmountPaise),
+    ]);
+    row.getCell(4).numFmt = INR_FORMAT;
+    row.getCell(5).numFmt = INR_FORMAT;
+    row.getCell(6).numFmt = INR_FORMAT;
+  }
+  configurePrintAndWidths(s5, [16, 22, 16, 20, 20, 20], 4);
+
+  // 6. Deactivated Customers (DA)
+  const s6 = wb.addWorksheet('Deactivated Customers');
+  addSheetBanner(s6, `${businessName} — Deactivated Customers (DA)`, 'Deactivation records preserved without creating payments', 8);
+  styleHeaderRow(s6.addRow(['Service', 'Month', 'Customer ID', 'Customer Name', 'Mobile', 'Area', 'Collector', 'Batch Code']));
+  for (const r of data.deactivatedRecords) {
+    s6.addRow([r.serviceType, r.monthLabel, r.customerCode, r.customerName, r.mobile, r.area, r.collectorName, r.batchCode]);
+  }
+  configurePrintAndWidths(s6, [12, 16, 14, 24, 15, 12, 16, 24], 4);
+
+  // 7. Manual Review Records
+  const s7 = wb.addWorksheet('Manual Review Required');
+  addSheetBanner(s7, `${businessName} — Records Requiring Manual Review`, 'Unresolved P-without-amount, collector-only cells, or unmatched rows', 9);
+  styleHeaderRow(s7.addRow(['Batch Code', 'Service', 'Month', 'Raw Customer', 'Matched Customer', 'Raw Amount', 'Raw Month Cell', 'Reason', 'Outcome']));
+  for (const r of data.manualReviewRecords) {
+    s7.addRow([
+      r.batchCode,
+      r.serviceType,
+      r.monthLabel,
+      r.rawCustomerName,
+      r.matchedCustomerCode ? `${r.matchedCustomerCode} (${r.matchedCustomerName})` : 'UNMATCHED',
+      r.rawAmountCol || '—',
+      r.rawMonthValue || '(blank)',
+      r.reviewReason,
+      r.importOutcome,
+    ]);
+  }
+  configurePrintAndWidths(s7, [22, 12, 16, 22, 24, 14, 16, 42, 18], 4);
+
+  const buf = await wb.xlsx.writeBuffer();
+  return { buffer: Buffer.from(buf), filename };
+}
+

@@ -49,7 +49,7 @@ export async function ensureMonthlyInvoiceForCustomer(
   accountingMonth: string
 ) {
   const existing = await tx.invoice.findUnique({
-    where: { customerId_accountingMonth: { customerId, accountingMonth } },
+    where: { customerId_accountingMonth_serviceScope: { customerId, accountingMonth, serviceScope: 'COMBINED' } },
     include: { lines: true, allocations: true },
   });
   if (existing) return existing;
@@ -160,7 +160,7 @@ export async function ensureMonthlyInvoiceForCustomer(
     // Handle concurrent duplicate creation attempts safely via unique (customerId, accountingMonth)
     if (err && typeof err === 'object' && 'code' in err && (err as { code?: string }).code === 'P2002') {
       const concurrentExisting = await tx.invoice.findUnique({
-        where: { customerId_accountingMonth: { customerId, accountingMonth } },
+        where: { customerId_accountingMonth_serviceScope: { customerId, accountingMonth, serviceScope: 'COMBINED' } },
         include: { lines: true, allocations: true },
       });
       if (concurrentExisting) return concurrentExisting;
@@ -185,7 +185,7 @@ export async function generateMonthlyInvoicesForAllActive(accountingMonth: strin
     async (tx) => {
       for (const c of customers) {
         const existing = await tx.invoice.findUnique({
-          where: { customerId_accountingMonth: { customerId: c.id, accountingMonth } },
+          where: { customerId_accountingMonth_serviceScope: { customerId: c.id, accountingMonth, serviceScope: 'COMBINED' } },
         });
         if (!existing) {
           await ensureMonthlyInvoiceForCustomer(tx, c.id, accountingMonth);
