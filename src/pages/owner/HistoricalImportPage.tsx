@@ -158,6 +158,7 @@ export const HistoricalImportPage: React.FC<{ onNavigate: (route: string) => voi
   const [busySource, setBusySource] = useState<string | null>(null);
   const [approving, setApproving] = useState(false);
   const [confirmApproveOpen, setConfirmApproveOpen] = useState(false);
+  const [autoCreateUnmatched, setAutoCreateUnmatched] = useState(true);
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
 
@@ -181,7 +182,7 @@ export const HistoricalImportPage: React.FC<{ onNavigate: (route: string) => voi
   const [editSkip, setEditSkip] = useState(false);
   const [savingEntry, setSavingEntry] = useState(false);
 
-  const loadInitial = async () => {
+  const loadInitial = async (autoOpenLatest = false) => {
     try {
       const [src, bList] = await Promise.all([
         apiFetch<SourcesInfo>('/api/historical-import/sources'),
@@ -191,13 +192,18 @@ export const HistoricalImportPage: React.FC<{ onNavigate: (route: string) => voi
       setCableSheetId((prev) => prev || src.sources.CABLE.spreadsheetId);
       setInternetSheetId((prev) => prev || src.sources.INTERNET.spreadsheetId);
       setBatches(bList.batches || []);
+      if (autoOpenLatest && bList.batches?.length > 0) {
+        const latest = bList.batches[0];
+        const res = await apiFetch<{ batch: BatchDetail }>(`/api/historical-import/batches/${latest.id}`);
+        setActiveBatch(res.batch);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load historical import workspace');
     }
   };
 
   useEffect(() => {
-    loadInitial();
+    loadInitial(true);
   }, []);
 
   const loadBatch = async (id: number) => {
@@ -366,10 +372,10 @@ export const HistoricalImportPage: React.FC<{ onNavigate: (route: string) => voi
         totalImportedOutstandingPaise: number;
       }>(`/api/historical-import/batches/${activeBatch.id}/approve`, {
         method: 'POST',
-        body: JSON.stringify({ approved: true }),
+        body: JSON.stringify({ approved: true, autoCreateUnmatched }),
       });
       setSuccess(
-        `Historical import ${res.batch.batchCode} completed: ${res.importedCount} bill(s) imported (${formatINR(res.totalImportedPaidPaise)} paid, ${formatINR(res.totalImportedOutstandingPaise)} unpaid due). ${res.skippedDuplicateCount} duplicate(s) and ${res.skippedManualCount} review/unmatched rows skipped safely.`
+        `Historical import ${res.batch.batchCode} completed and stored permanently: ${res.importedCount} bill(s) imported (${formatINR(res.totalImportedPaidPaise)} paid, ${formatINR(res.totalImportedOutstandingPaise)} unpaid due). Pending balances only change when a payment is recorded.`
       );
       await loadBatch(activeBatch.id);
       await loadInitial();
@@ -411,11 +417,10 @@ export const HistoricalImportPage: React.FC<{ onNavigate: (route: string) => voi
         !e.skipImport &&
         !e.needsManualReview &&
         !e.existingBillConflict &&
-        e.matchedCustomerId &&
-        e.matchStatus !== 'UNMATCHED' &&
+        (e.matchedCustomerId || (autoCreateUnmatched && e.matchStatus === 'UNMATCHED')) &&
         e.matchStatus !== 'DUPLICATE_CANDIDATE'
     ).length;
-  }, [activeBatch]);
+  }, [activeBatch, autoCreateUnmatched]);
 
   return (
     <div className="space-y-6">
@@ -689,15 +694,25 @@ export const HistoricalImportPage: React.FC<{ onNavigate: (route: string) => voi
             </div>
 
             {activeBatch.status !== 'COMPLETED' && (
-              <button
-                type="button"
-                disabled={approving || readyToImportCount === 0}
-                onClick={() => setConfirmApproveOpen(true)}
-                className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-emerald-700 rounded-lg hover:bg-emerald-800 cursor-pointer disabled:opacity-50"
-              >
-                <CheckCircle2 className="w-4 h-4" />
-                {approving ? 'Importing...' : `Approve & Import (${readyToImportCount} ready)`}
-              </button>
+              <div className="flex flex-wrap items-center gap-3">
+                <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={autoCreateUnmatched}
+                    onChange={(e) => setAutoCreateUnmatched(e.target.checked)}
+                  />
+                  Auto-create unmatched customers &amp; store pending dues permanently
+                </label>
+                <button
+                  type="button"
+                  disabled={approving || readyToImportCount === 0}
+                  onClick={() => setConfirmApproveOpen(true)}
+                  className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-emerald-700 rounded-lg hover:bg-emerald-800 cursor-pointer disabled:opacity-50"
+                >
+                  <CheckCircle2 className="w-4 h-4" />
+                  {approving ? 'Importing...' : `Approve & Save Permanently (${readyToImportCount} ready)`}
+                </button>
+              </div>
             )}
           </div>
 

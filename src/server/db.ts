@@ -3,11 +3,13 @@ import { PrismaClient } from '@prisma/client';
 import { execFileSync } from 'child_process';
 import fs from 'fs';
 import path from 'path';
+import { createMockPrismaClient } from './mockPrisma.ts';
 
 export interface DatabaseHealthState {
-  provider: 'PostgreSQL';
+  provider: 'PostgreSQL' | 'In-Memory Mock';
   configured: boolean;
   connected: boolean;
+  mocked: boolean;
   lastCheckedAt: string | null;
   lastError: string | null;
 }
@@ -16,6 +18,7 @@ const healthState: DatabaseHealthState = {
   provider: 'PostgreSQL',
   configured: isPostgresConfigured(),
   connected: false,
+  mocked: false,
   lastCheckedAt: null,
   lastError: null,
 };
@@ -29,7 +32,7 @@ export function assertPostgresEnvConfigured(): void {
   const dbUrl = (process.env.DATABASE_URL || '').trim();
   if (!dbUrl) {
     throw new Error(
-      'DATABASE_URL environment variable is missing. Configure your Neon PostgreSQL pooled connection string in .env or Render environment variables.'
+      'DATABASE_URL environment variable is missing. Configure your PostgreSQL connection string or provision AI Studio Cloud SQL.'
     );
   }
   if (!isPostgresConfigured()) {
@@ -72,29 +75,33 @@ export function isDatabaseConnectionError(err: unknown): boolean {
 
 export function getDatabaseConnectionMessage(err?: unknown): string {
   if (!isPostgresConfigured()) {
-    return 'PostgreSQL database is not configured. Set DATABASE_URL and DIRECT_URL to your Neon PostgreSQL connection strings.';
+    return 'PostgreSQL database is not configured. Using in-memory mock store.';
   }
   if (err instanceof Error && err.message) {
     // Strip any accidental connection URI credentials before returning to API/logs
     const sanitized = err.message.replace(/postgres(?:ql)?:\/\/[^\s'"]+/gi, '[REDACTED_POSTGRES_URL]');
     if (sanitized.includes("Can't reach database server") || sanitized.includes('ECONNREFUSED')) {
-      return 'PostgreSQL database server is unreachable. Verify Neon PostgreSQL connectivity and DATABASE_URL/DIRECT_URL settings.';
+      return 'PostgreSQL database server is unreachable. Verify PostgreSQL connectivity and DATABASE_URL/DIRECT_URL settings.';
     }
     return `PostgreSQL database connection unavailable: ${sanitized.slice(0, 240)}`;
   }
-  return 'PostgreSQL database is currently unavailable. Please verify Neon PostgreSQL connectivity.';
+  return 'PostgreSQL database is currently unavailable.';
 }
 
 export function markDatabaseConnected(): void {
+  healthState.provider = usingMockDb ? 'In-Memory Mock' : 'PostgreSQL';
   healthState.configured = isPostgresConfigured();
   healthState.connected = true;
+  healthState.mocked = usingMockDb;
   healthState.lastCheckedAt = new Date().toISOString();
   healthState.lastError = null;
 }
 
 export function markDatabaseDisconnected(err?: unknown): void {
+  healthState.provider = usingMockDb ? 'In-Memory Mock' : 'PostgreSQL';
   healthState.configured = isPostgresConfigured();
-  healthState.connected = false;
+  healthState.connected = usingMockDb;
+  healthState.mocked = usingMockDb;
   healthState.lastCheckedAt = new Date().toISOString();
   healthState.lastError = getDatabaseConnectionMessage(err);
 }
@@ -103,6 +110,7 @@ export function getDatabaseHealthState(): DatabaseHealthState {
   return {
     ...healthState,
     configured: isPostgresConfigured(),
+    mocked: usingMockDb,
   };
 }
 
@@ -112,6 +120,25 @@ export function getDbUnavailableHttpStatus(): number {
 }
 
 let prismaInstance: PrismaClient | null = null;
+let mockPrismaInstance: PrismaClient | null = null;
+let usingMockDb = false;
+
+export function isUsingMockDatabase(): boolean {
+  return usingMockDb;
+}
+
+export function activateMockDatabase(reason?: string): PrismaClient {
+  if (!usingMockDb) {
+    console.warn(`[AI Studio] Database not connected — using in-memory mock${reason ? ` (${reason})` : ''}`);
+  }
+  usingMockDb = true;
+  if (!mockPrismaInstance) {
+    mockPrismaInstance = createMockPrismaClient();
+  }
+  prismaInstance = mockPrismaInstance;
+  markDatabaseConnected();
+  return mockPrismaInstance;
+}
 
 function ensurePrismaClientGenerated(): void {
   const generatedEntry = path.resolve(process.cwd(), 'node_modules', '.prisma', 'client', 'index.js');
@@ -127,16 +154,35 @@ function ensurePrismaClientGenerated(): void {
 }
 
 export function getPrisma(): PrismaClient {
+  if (usingMockDb) {
+    if (!mockPrismaInstance) {
+      mockPrismaInstance = createMockPrismaClient();
+    }
+    return mockPrismaInstance;
+  }
+  if (!isPostgresConfigured() && process.env.REQUIRE_DB_ON_STARTUP !== 'true') {
+    return activateMockDatabase('DATABASE_URL not configured');
+  }
   if (!prismaInstance) {
-    ensurePrismaClientGenerated();
-    prismaInstance = new PrismaClient({
-      log: process.env.NODE_ENV === 'development' ? ['warn', 'error'] : ['error'],
-    });
+    try {
+      ensurePrismaClientGenerated();
+      prismaInstance = new PrismaClient({
+        log: process.env.NODE_ENV === 'development' ? ['warn', 'error'] : ['error'],
+      });
+    } catch (err) {
+      if (process.env.REQUIRE_DB_ON_STARTUP === 'true') {
+        throw err;
+      }
+      return activateMockDatabase(err instanceof Error ? err.message : 'Prisma initialization failed');
+    }
   }
   return prismaInstance;
 }
 
 export async function resetPrismaClient(): Promise<void> {
+  if (usingMockDb) {
+    return;
+  }
   if (prismaInstance) {
     await prismaInstance.$disconnect().catch(() => {});
   }

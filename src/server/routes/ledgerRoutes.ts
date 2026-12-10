@@ -5,6 +5,7 @@ import { requireAuth, requireRole, type AuthedRequest } from '../auth.ts';
 import { formatDateDDMMYYYY, formatMonthLabel, getISTParts, rupeesToPaise } from '../../shared/date.ts';
 import {
   applyAccountAdjustmentTx,
+  buildPendingMonthsList,
   computeInvoiceStatus,
   ensureMonthlyInvoiceForCustomer,
   generateMonthlyInvoicesForAllActive,
@@ -483,22 +484,25 @@ router.get('/previous-months', requireAuth, requireRole('OWNER'), async (req, re
 router.get('/outstanding', requireAuth, async (req, res) => {
   const prisma = getPrisma();
   const month = String(req.query.month || getISTParts().yearMonth);
-  const filter = String(req.query.filter || 'ALL_OUTSTANDING'); // ALL_OUTSTANDING | PARTIAL | UNPAID | OVERDUE | PAID | CREDIT
+  const filter = String(req.query.filter || 'ALL_OUTSTANDING'); // ALL | ALL_OUTSTANDING | PARTIAL | UNPAID | OVERDUE | PAID | CREDIT
   const area = String(req.query.area || 'ALL');
   const search = String(req.query.search || '').trim().toLowerCase();
   const sortBy = String(req.query.sortBy || 'highest_due');
   const serviceRaw = String(req.query.service || 'ALL').toUpperCase();
   const service = serviceRaw === 'CABLE' || serviceRaw === 'INTERNET' ? serviceRaw : 'ALL';
 
-  const [allInvoicesUpToMonth, lastPayments, credits] = await Promise.all([
+  const [allCustomers, allInvoicesUpToMonth, lastPayments, credits] = await Promise.all([
+    prisma.customer.findMany({
+      where: { isDeleted: false },
+      orderBy: { customerCode: 'asc' },
+    }),
     prisma.invoice.findMany({
       where: { accountingMonth: { lte: month }, customer: { isDeleted: false } },
-      include: { customer: true },
-      orderBy: [{ customerId: 'asc' }, { accountingMonth: 'asc' }],
+      orderBy: [{ customerId: 'asc' }, { accountingMonth: 'asc' }, { id: 'asc' }],
     }),
     prisma.payment.findMany({
       where: { status: { in: ['CONFIRMED', 'FLAGGED'] } },
-      orderBy: { paymentDate: 'desc' },
+      orderBy: [{ paymentDate: 'desc' }, { id: 'desc' }],
       distinct: ['customerId'],
       select: { customerId: true, paymentDate: true, amountPaise: true, method: true },
     }),
@@ -518,22 +522,49 @@ router.get('/outstanding', requireAuth, async (req, res) => {
     byCustomer.set(inv.customerId, arr);
   }
 
-  let list = Array.from(byCustomer.values()).map((custInvs) => {
-    const currInv = custInvs.find((i) => i.accountingMonth === month);
+  const now = new Date();
+  const defaultDueDate = new Date(`${month}-10T23:59:59.000+05:30`);
+
+  let list = allCustomers.map((cust) => {
+    const custInvs = byCustomer.get(cust.id) || [];
+    const currInvs = custInvs.filter((i) => i.accountingMonth === month);
+    const currInv = currInvs.find((i) => i.serviceScope === 'COMBINED') || currInvs[0];
     const unpaidInvs = custInvs.filter((i) => i.remainingDuePaise > 0);
-    const refInv = currInv || unpaidInvs[unpaidInvs.length - 1] || custInvs[custInvs.length - 1];
-    const cust = refInv.customer;
+    const pendingMonthsList = buildPendingMonthsList(unpaidInvs);
     const creditPaise = creditMap.get(cust.id) || 0;
 
     const priorUnpaidPaise = unpaidInvs
       .filter((i) => i.accountingMonth < month)
       .reduce((s, i) => s + i.remainingDuePaise, 0);
-    const currentMonthBillPaise = currInv?.currentBillPaise ?? 0;
-    const cumulativeRemainingPaise = unpaidInvs.reduce((s, i) => s + i.remainingDuePaise, 0);
-    const totalPayablePaise = priorUnpaidPaise + currentMonthBillPaise + (currInv?.openingBalancePaise ?? 0);
-    const totalPaidPaise = currInv ? currInv.paidAmountPaise + currInv.creditAppliedPaise : 0;
 
-    const now = new Date();
+    const currentMonthBillPaise =
+      currInvs.length > 0
+        ? currInvs.reduce((s, i) => s + i.currentBillPaise, 0)
+        : cust.status === 'ACTIVE'
+        ? (cust.cableEnabled ? cust.cableChargePaise : 0) + (cust.internetEnabled ? cust.internetChargePaise : 0)
+        : 0;
+    const unbilledOpening = custInvs.length === 0 ? cust.openingBalancePaise : 0;
+    const currOpening = currInvs.reduce((s, i) => s + i.openingBalancePaise, 0);
+
+    const cumulativeRemainingPaise =
+      custInvs.length > 0
+        ? unpaidInvs.reduce((s, i) => s + i.remainingDuePaise, 0)
+        : Math.max(0, currentMonthBillPaise + unbilledOpening);
+
+    if (custInvs.length === 0 && cumulativeRemainingPaise > 0 && pendingMonthsList.length === 0) {
+      pendingMonthsList.push({
+        accountingMonth: month,
+        monthLabel: formatMonthLabel(month),
+        totalPayablePaise: cumulativeRemainingPaise,
+        paidAmountPaise: 0,
+        remainingDuePaise: cumulativeRemainingPaise,
+        status: 'UNPAID',
+      });
+    }
+
+    const totalPayablePaise = priorUnpaidPaise + currentMonthBillPaise + currOpening + unbilledOpening;
+    const totalPaidPaise = currInvs.reduce((s, i) => s + i.paidAmountPaise + i.creditAppliedPaise, 0);
+
     const hasPastDueUnpaid = unpaidInvs.some((i) => now > i.dueDate);
     const hasPartialUnpaid = unpaidInvs.some((i) => i.paidAmountPaise > 0 || i.creditAppliedPaise > 0);
     const computedStatus =
@@ -549,34 +580,38 @@ router.get('/outstanding', requireAuth, async (req, res) => {
 
     const lp = lastPayMap.get(cust.id);
     const nextDue = cust.nextPaymentDueDate;
+    const refInv = currInv || unpaidInvs[unpaidInvs.length - 1] || custInvs[custInvs.length - 1];
+
     return {
       customerId: cust.id,
       customerCode: cust.customerCode,
       customerName: cust.name,
+      customerStatus: cust.status,
       mobile: cust.mobile,
       area: cust.area,
       address: cust.address,
       cableEnabled: cust.cableEnabled,
       internetEnabled: cust.internetEnabled,
-      cableChargePaise: refInv.cableChargePaise,
-      internetChargePaise: refInv.internetChargePaise,
+      cableChargePaise: currInv?.cableChargePaise ?? cust.cableChargePaise,
+      internetChargePaise: currInv?.internetChargePaise ?? cust.internetChargePaise,
       setTopBoxNo: cust.setTopBoxNo,
       internetPlanName: cust.internetPlanName,
       internetUsername: cust.internetUsername,
       monthlyAmountPaise: currentMonthBillPaise,
-      previousDuePaise: priorUnpaidPaise + (currInv?.openingBalancePaise ?? 0),
+      previousDuePaise: priorUnpaidPaise + currOpening + unbilledOpening,
       totalPayablePaise,
       totalPaidPaise,
       remainingDuePaise: cumulativeRemainingPaise,
-      pendingMonths: unpaidInvs.length,
-      oldestUnpaidMonth: unpaidInvs[0]?.accountingMonth ?? null,
+      pendingMonths: pendingMonthsList.length,
+      pendingMonthsList,
+      oldestUnpaidMonth: pendingMonthsList[0]?.accountingMonth ?? null,
       creditBalancePaise: creditPaise,
       lastPaymentDate: lp ? formatDateDDMMYYYY(lp.paymentDate) : '—',
       lastPaymentAmountPaise: lp ? lp.amountPaise : null,
       lastPaymentMethod: lp ? lp.method : null,
       nextPaymentDueDate: nextDue ? formatDateDDMMYYYY(nextDue) : null,
       nextPaymentDueIso: nextDue ? getISTParts(nextDue).isoDate : null,
-      dueDate: formatDateDDMMYYYY((unpaidInvs[0] || refInv).dueDate),
+      dueDate: formatDateDDMMYYYY((unpaidInvs[0] || refInv)?.dueDate ?? defaultDueDate),
       status: computedStatus,
     };
   });
@@ -594,11 +629,24 @@ router.get('/outstanding', requireAuth, async (req, res) => {
     );
   }
 
+  const serviceFilteredList =
+    service === 'CABLE'
+      ? list.filter((r) => r.cableEnabled)
+      : service === 'INTERNET'
+      ? list.filter((r) => r.internetEnabled)
+      : list;
+
+  const summaryCounts = {
+    allCount: serviceFilteredList.length,
+    pendingCount: serviceFilteredList.filter((r) => r.remainingDuePaise > 0).length,
+    paidCount: serviceFilteredList.filter((r) => r.remainingDuePaise <= 0).length,
+  };
+
   if (filter === 'ALL_OUTSTANDING') list = list.filter((r) => r.remainingDuePaise > 0);
   else if (filter === 'PARTIAL') list = list.filter((r) => r.status === 'PARTIAL');
   else if (filter === 'UNPAID') list = list.filter((r) => r.status === 'UNPAID' || r.status === 'OVERDUE');
   else if (filter === 'OVERDUE') list = list.filter((r) => r.status === 'OVERDUE');
-  else if (filter === 'PAID') list = list.filter((r) => r.status === 'PAID');
+  else if (filter === 'PAID') list = list.filter((r) => r.remainingDuePaise <= 0);
   else if (filter === 'CREDIT') list = list.filter((r) => r.creditBalancePaise > 0);
 
   const cableRows = list.filter((r) => r.cableEnabled);
@@ -630,7 +678,7 @@ router.get('/outstanding', requireAuth, async (req, res) => {
   else if (service === 'INTERNET') list = internetRows;
 
   if (sortBy === 'highest_due') {
-    list.sort((a, b) => b.remainingDuePaise - a.remainingDuePaise);
+    list.sort((a, b) => (b.remainingDuePaise - a.remainingDuePaise) || a.customerCode.localeCompare(b.customerCode));
   } else {
     list.sort((a, b) => a.customerCode.localeCompare(b.customerCode));
   }
@@ -640,6 +688,7 @@ router.get('/outstanding', requireAuth, async (req, res) => {
     accountingMonth: month,
     monthLabel: formatMonthLabel(month),
     records: list,
+    summaryCounts,
     serviceBreakdown,
     totalOutstandingPaise: list.reduce((s, r) => s + r.remainingDuePaise, 0),
   });

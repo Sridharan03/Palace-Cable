@@ -1,12 +1,21 @@
 import React, { useEffect, useState } from 'react';
 import { CheckCircle2, Clock, IndianRupee, Layers, Search, Tv, Wifi } from 'lucide-react';
 import { apiFetch } from '../../lib/api.ts';
-import { formatDateDDMMYYYY, formatINR, getISTParts } from '../../shared/date.ts';
+import { formatDateDDMMYYYY, formatINR, formatMonthLabel, getISTParts } from '../../shared/date.ts';
 import { useOnlineStatus } from '../../hooks/useOnlineStatus.ts';
 import { enqueueOfflineCollection } from '../../lib/offlineQueue.ts';
 import { ReceiptView } from '../../components/ReceiptView.tsx';
 
 type ServiceFilter = 'ALL' | 'CABLE' | 'INTERNET';
+
+interface PendingMonthBreakdownItem {
+  accountingMonth: string;
+  monthLabel: string;
+  totalPayablePaise: number;
+  paidAmountPaise: number;
+  remainingDuePaise: number;
+  status: string;
+}
 
 interface SelectedCustomer {
   id: number;
@@ -23,6 +32,7 @@ interface SelectedCustomer {
   monthlyBillPaise: number;
   remainingDuePaise: number;
   pendingMonthsCount?: number;
+  pendingMonthsList?: PendingMonthBreakdownItem[];
   totalPayablePaise: number;
   paidAmountPaise: number;
   lastPaymentDate?: string | null;
@@ -84,6 +94,7 @@ export const WorkerRecordPaymentPage: React.FC<{
           remainingDuePaise: number;
           cumulativeOutstandingPaise?: number;
           pendingMonthsCount?: number;
+          pendingMonthsList?: PendingMonthBreakdownItem[];
           totalPayablePaise: number;
           paidAmountPaise: number;
         };
@@ -104,6 +115,7 @@ export const WorkerRecordPaymentPage: React.FC<{
           monthlyBillPaise: res.currentLedger.currentBillPaise,
           remainingDuePaise: res.currentLedger.cumulativeOutstandingPaise ?? res.currentLedger.remainingDuePaise,
           pendingMonthsCount: res.currentLedger.pendingMonthsCount,
+          pendingMonthsList: res.currentLedger.pendingMonthsList || [],
           totalPayablePaise: res.currentLedger.totalPayablePaise,
           paidAmountPaise: res.currentLedger.paidAmountPaise,
           lastPaymentDate: res.customer.lastPaymentDate,
@@ -124,12 +136,12 @@ export const WorkerRecordPaymentPage: React.FC<{
 
   useEffect(() => {
     if (!selected && query.trim().length >= 1) {
-      const q = new URLSearchParams({ search: query, service, pageSize: '12' });
+      const q = new URLSearchParams({ search: query, service, pageSize: '25' });
       apiFetch<{ customers: SelectedCustomer[] }>(`/api/customers?${q.toString()}`)
         .then((r) => setResults(r.customers))
         .catch(() => {});
     } else if (!query.trim()) {
-      const q = new URLSearchParams({ service, pageSize: '10' });
+      const q = new URLSearchParams({ service, pageSize: '15' });
       apiFetch<{ customers: SelectedCustomer[] }>(`/api/customers?${q.toString()}`)
         .then((r) => setResults(r.customers))
         .catch(() => {});
@@ -140,6 +152,46 @@ export const WorkerRecordPaymentPage: React.FC<{
     setSelected(c);
     setAmountRupees(String((c.remainingDuePaise > 0 ? c.remainingDuePaise : c.monthlyBillPaise) / 100 || ''));
     setIdempotencyKey(crypto.randomUUID());
+
+    // Hydrate full ledger breakdown (including exact pendingMonthsList) from customer detail endpoint
+    apiFetch<{
+      customer: {
+        lastPaymentDate?: string | null;
+        nextPaymentDueDate?: string | null;
+        payments?: Array<{ paymentDate: string; amountPaise: number; method: string; status: string }>;
+      };
+      currentLedger: {
+        currentBillPaise: number;
+        remainingDuePaise: number;
+        cumulativeOutstandingPaise?: number;
+        pendingMonthsCount?: number;
+        pendingMonthsList?: PendingMonthBreakdownItem[];
+        totalPayablePaise: number;
+        paidAmountPaise: number;
+      };
+    }>(`/api/customers/${c.id}`)
+      .then((res) => {
+        const latestPay = (res.customer.payments || []).find((p) => p.status === 'CONFIRMED' || p.status === 'FLAGGED') || res.customer.payments?.[0];
+        const hydratedRemaining = res.currentLedger.cumulativeOutstandingPaise ?? res.currentLedger.remainingDuePaise;
+        setSelected((prev) => {
+          if (!prev || prev.id !== c.id) return prev;
+          return {
+            ...prev,
+            monthlyBillPaise: res.currentLedger.currentBillPaise,
+            remainingDuePaise: hydratedRemaining,
+            pendingMonthsCount: res.currentLedger.pendingMonthsCount,
+            pendingMonthsList: res.currentLedger.pendingMonthsList || prev.pendingMonthsList || [],
+            totalPayablePaise: res.currentLedger.totalPayablePaise,
+            paidAmountPaise: res.currentLedger.paidAmountPaise,
+            lastPaymentDate: res.customer.lastPaymentDate,
+            nextPaymentDueDate: res.customer.nextPaymentDueDate,
+            previousPayment: latestPay
+              ? { paymentDate: latestPay.paymentDate, amountPaise: latestPay.amountPaise, method: latestPay.method }
+              : prev.previousPayment,
+          };
+        });
+      })
+      .catch(() => {});
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -369,9 +421,16 @@ export const WorkerRecordPaymentPage: React.FC<{
                         </p>
                       )}
                     </div>
-                    <span className={`font-mono text-sm font-bold ${c.remainingDuePaise > 0 ? 'text-red-700' : 'text-emerald-700'}`}>
-                      Due {formatINR(c.remainingDuePaise)}
-                    </span>
+                    <div className="text-right shrink-0">
+                      <span className={`font-mono text-sm font-bold block ${c.remainingDuePaise > 0 ? 'text-red-700' : 'text-emerald-700'}`}>
+                        {c.remainingDuePaise > 0 ? `Due ${formatINR(c.remainingDuePaise)}` : 'Paid · ₹0'}
+                      </span>
+                      {c.remainingDuePaise > 0 && (
+                        <span className="text-[11px] font-semibold text-red-700">
+                          {c.pendingMonthsCount || 1} {(c.pendingMonthsCount || 1) === 1 ? 'Month' : 'Months'} Pending
+                        </span>
+                      )}
+                    </div>
                   </button>
                 );
               })
@@ -412,8 +471,14 @@ export const WorkerRecordPaymentPage: React.FC<{
               <p className="text-slate-500">Total Outstanding Due</p>
               <p className={`font-mono font-bold text-sm ${selected.remainingDuePaise > 0 ? 'text-red-700' : 'text-emerald-700'}`}>
                 {formatINR(selected.remainingDuePaise)}
-                {(selected.pendingMonthsCount ?? 0) > 1 && (
-                  <span className="text-[11px] font-normal text-slate-500"> ({selected.pendingMonthsCount} mo)</span>
+                {selected.remainingDuePaise > 0 ? (
+                  <span className="text-[11px] font-semibold text-red-700">
+                    {' '}
+                    ({selected.pendingMonthsCount || selected.pendingMonthsList?.length || 1}{' '}
+                    {(selected.pendingMonthsCount || selected.pendingMonthsList?.length || 1) === 1 ? 'Month' : 'Months'} Pending)
+                  </span>
+                ) : (
+                  <span className="text-[11px] font-semibold text-emerald-700"> (Paid)</span>
                 )}
               </p>
             </div>
@@ -434,6 +499,101 @@ export const WorkerRecordPaymentPage: React.FC<{
               </p>
             </div>
           </div>
+
+          {/* Pending Months Quick-Select Options (1 Month, 2 Months, 3 Months, ...) */}
+          {(() => {
+            const pendingMonths: PendingMonthBreakdownItem[] =
+              selected.pendingMonthsList && selected.pendingMonthsList.length > 0
+                ? selected.pendingMonthsList
+                : selected.remainingDuePaise > 0
+                ? [
+                    {
+                      accountingMonth: ist.yearMonth,
+                      monthLabel: formatMonthLabel(ist.yearMonth),
+                      totalPayablePaise: selected.remainingDuePaise,
+                      paidAmountPaise: 0,
+                      remainingDuePaise: selected.remainingDuePaise,
+                      status: 'UNPAID',
+                    },
+                  ]
+                : [];
+
+            if (pendingMonths.length === 0) {
+              return (
+                <div className="rounded-xl bg-emerald-50 border border-emerald-200 p-3 text-xs text-emerald-800">
+                  All months are paid (0 months pending). Any collection entered below will be saved as advance credit.
+                </div>
+              );
+            }
+
+            let runningPaise = 0;
+            const options = pendingMonths.map((pm, idx) => {
+              runningPaise += pm.remainingDuePaise;
+              const monthCount = idx + 1;
+              const rangeLabel =
+                monthCount === 1
+                  ? pm.monthLabel
+                  : `${pendingMonths[0].monthLabel} – ${pm.monthLabel}`;
+              return {
+                monthCount,
+                cumulativePaise: runningPaise,
+                rangeLabel,
+              };
+            });
+
+            const enteredPaise = Math.round((Number(amountRupees) || 0) * 100);
+
+            return (
+              <div className="rounded-xl border border-red-200 bg-red-50/40 p-3.5 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="text-xs font-bold text-slate-900">
+                    Select Pending Months to Pay ({pendingMonths.length}{' '}
+                    {pendingMonths.length === 1 ? 'Month' : 'Months'} Pending)
+                  </p>
+                  <span className="text-[11px] font-mono text-slate-600">Oldest month cleared first</span>
+                </div>
+
+                <div className="flex flex-wrap gap-1.5 text-[11px] font-mono text-red-800">
+                  {pendingMonths.map((pm) => (
+                    <span
+                      key={pm.accountingMonth}
+                      className="px-2 py-0.5 rounded bg-white border border-red-200"
+                    >
+                      {pm.monthLabel}: {formatINR(pm.remainingDuePaise)}
+                    </span>
+                  ))}
+                </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                  {options.map((opt) => {
+                    const isActive = enteredPaise === opt.cumulativePaise;
+                    return (
+                      <button
+                        key={opt.monthCount}
+                        type="button"
+                        onClick={() => setAmountRupees(String(opt.cumulativePaise / 100))}
+                        className={`p-2.5 rounded-xl border text-left transition-colors cursor-pointer ${
+                          isActive
+                            ? 'bg-blue-700 text-white border-blue-700'
+                            : 'bg-white text-slate-800 border-slate-300 hover:bg-slate-50'
+                        }`}
+                      >
+                        <p className="text-xs font-bold">
+                          {opt.monthCount} {opt.monthCount === 1 ? 'Month' : 'Months'}
+                        </p>
+                        <p className={`text-sm font-mono font-bold mt-0.5 ${isActive ? 'text-white' : 'text-slate-900'}`}>
+                          {formatINR(opt.cumulativePaise)}
+                        </p>
+                        <p className={`text-[10px] truncate mt-0.5 ${isActive ? 'text-blue-100' : 'text-slate-500'}`}>
+                          {opt.rangeLabel}
+                        </p>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            );
+          })()}
 
           {error && <div className="rounded-xl bg-red-50 border border-red-200 p-3 text-xs text-red-700">{error}</div>}
 

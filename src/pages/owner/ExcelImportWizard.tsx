@@ -7,6 +7,8 @@ type ImportServiceMode = 'AUTO' | 'CABLE' | 'INTERNET';
 interface ValidatedRow {
   rowIndex: number;
   customerCode: string;
+  existingCustomerId?: number | null;
+  existingCustomerCode?: string | null;
   name: string;
   mobile: string;
   alternateMobile: string;
@@ -22,6 +24,7 @@ interface ValidatedRow {
   internetPlanName?: string;
   internetSpeed?: string;
   openingBalanceRupees: number;
+  pendingMonths?: number;
   errors: string[];
   warnings: string[];
   isDuplicate: boolean;
@@ -45,7 +48,8 @@ const APP_FIELDS = [
   { key: 'internetUsername', label: 'Internet Username / PPPoE' },
   { key: 'internetPlanName', label: 'Internet Plan Name' },
   { key: 'internetSpeed', label: 'Internet Speed' },
-  { key: 'openingBalance', label: 'Opening Balance (₹)' },
+  { key: 'openingBalance', label: 'Pending / Opening Balance (₹)' },
+  { key: 'pendingMonths', label: 'Pending Months Count (e.g. 1, 2, 3)' },
   { key: 'whatsappConsent', label: 'WhatsApp Opt-In (optional, default NO)' },
   { key: 'remarks', label: 'Remarks' },
 ];
@@ -62,6 +66,26 @@ function computeAutoMapping(headers: string[], mode: ImportServiceMode): Record<
       if (f.key === 'name' && (hl === 'name' || hl.includes('customername') || hl.includes('subscriber'))) return true;
       if (f.key === 'area' && (hl.includes('locality') || hl.includes('zone') || hl.includes('ward'))) return true;
       if (f.key === 'setTopBoxNo' && (hl.includes('box') || hl.includes('stb') || hl.includes('settop'))) return true;
+      if (
+        f.key === 'pendingMonths' &&
+        (hl.includes('pendingmonth') || hl.includes('monthspending') || hl.includes('duemonth') || hl === 'months')
+      ) {
+        return true;
+      }
+      if (
+        f.key === 'openingBalance' &&
+        (hl.includes('pendingamount') ||
+          hl.includes('pendingbalance') ||
+          hl.includes('pendingdue') ||
+          hl === 'pending' ||
+          hl.includes('outstanding') ||
+          hl.includes('arrear') ||
+          hl.includes('dueamount') ||
+          hl === 'due' ||
+          hl.includes('balance'))
+      ) {
+        return true;
+      }
       if (
         f.key === 'internetUsername' &&
         (hl.includes('username') || hl.includes('userid') || hl.includes('pppoe') || hl.includes('login') || hl.includes('mac'))
@@ -109,7 +133,8 @@ export const ExcelImportWizard: React.FC<{
   const [rawRows, setRawRows] = useState<Record<string, string>[]>([]);
   const [mapping, setMapping] = useState<Record<string, string>>({});
   const [validatedRows, setValidatedRows] = useState<ValidatedRow[]>([]);
-  const [summary, setSummary] = useState<{ totalRows: number; imported: number; skipped: number; duplicates: number; invalid: number } | null>(null);
+  const [updateExistingPending, setUpdateExistingPending] = useState(true);
+  const [summary, setSummary] = useState<{ totalRows: number; imported: number; updatedExisting?: number; skipped: number; duplicates: number; invalid: number } | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
 
@@ -193,7 +218,7 @@ export const ExcelImportWizard: React.FC<{
     try {
       const res = await apiFetch<{ summary: typeof summary }>('/api/customers/import/commit', {
         method: 'POST',
-        body: JSON.stringify({ rows: validatedRows, importServiceMode }),
+        body: JSON.stringify({ rows: validatedRows, importServiceMode, updateExistingPending }),
       });
       setSummary(res.summary);
       setStep(4);
@@ -377,10 +402,20 @@ export const ExcelImportWizard: React.FC<{
       {step === 3 && (
         <div className="space-y-4">
           <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-wrap items-center justify-between gap-4">
-            <div className="text-sm">
-              <span className="font-semibold text-emerald-700">{readyCount} ready to import</span>
-              <span className="mx-2 text-slate-300">·</span>
-              <span className="font-semibold text-red-700">{errorCount} with errors (skipped or editable below)</span>
+            <div className="space-y-1">
+              <div className="text-sm">
+                <span className="font-semibold text-emerald-700">{readyCount} ready to import</span>
+                <span className="mx-2 text-slate-300">·</span>
+                <span className="font-semibold text-red-700">{errorCount} with errors (skipped or editable below)</span>
+              </div>
+              <label className="inline-flex items-center gap-2 text-xs text-slate-600 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={updateExistingPending}
+                  onChange={(e) => setUpdateExistingPending(e.target.checked)}
+                />
+                Permanently save pending dues for matching existing customers (only changes when payment is recorded)
+              </label>
             </div>
             <div className="flex items-center gap-3">
               <button type="button" onClick={() => setStep(2)} className="px-3 py-2 text-xs border border-slate-300 rounded-lg cursor-pointer">
@@ -392,7 +427,7 @@ export const ExcelImportWizard: React.FC<{
                 onClick={handleCommit}
                 className="px-4 py-2 text-xs font-semibold text-white bg-blue-700 rounded-lg hover:bg-blue-800 disabled:opacity-50 cursor-pointer"
               >
-                {loading ? 'Importing...' : `Confirm & Import ${readyCount} Customers`}
+                {loading ? 'Importing...' : `Confirm & Save ${readyCount} Rows`}
               </button>
             </div>
           </div>
@@ -410,6 +445,7 @@ export const ExcelImportWizard: React.FC<{
                   <th className="px-3 py-2 font-semibold">Service</th>
                   <th className="px-3 py-2 font-semibold">Cable ₹</th>
                   <th className="px-3 py-2 font-semibold">Net ₹</th>
+                  <th className="px-3 py-2 font-semibold">Pending ₹ / Mo</th>
                   <th className="px-3 py-2 font-semibold">Validation</th>
                 </tr>
               </thead>
@@ -424,7 +460,7 @@ export const ExcelImportWizard: React.FC<{
                         onChange={(e) => updateCell(idx, 'skip', e.target.checked)}
                       />
                     </td>
-                    <td className="px-3 py-2 font-mono">{r.customerCode || 'Auto'}</td>
+                    <td className="px-3 py-2 font-mono">{r.existingCustomerCode || r.customerCode || 'Auto'}</td>
                     <td className="px-3 py-2">
                       <input
                         type="text"
@@ -453,6 +489,10 @@ export const ExcelImportWizard: React.FC<{
                     </td>
                     <td className="px-3 py-2 font-mono">{r.cableChargeRupees}</td>
                     <td className="px-3 py-2 font-mono">{r.internetChargeRupees}</td>
+                    <td className="px-3 py-2 font-mono">
+                      ₹{r.openingBalanceRupees}
+                      {(r.pendingMonths ?? 0) > 0 ? ` (${r.pendingMonths} mo)` : ''}
+                    </td>
                     <td className="px-3 py-2">
                       {r.errors.length > 0 ? (
                         <span className="text-red-700 font-medium">{r.errors.join('; ')}</span>
@@ -473,16 +513,25 @@ export const ExcelImportWizard: React.FC<{
       {step === 4 && summary && (
         <div className="bg-white border border-slate-200 rounded-xl p-8 max-w-xl mx-auto text-center space-y-4">
           <CheckCircle2 className="w-12 h-12 text-emerald-700 mx-auto" />
-          <h2 className="text-lg font-bold text-slate-900">Import Completed</h2>
+          <h2 className="text-lg font-bold text-slate-900">Import Saved Permanently</h2>
+          <p className="text-xs text-slate-500">
+            Imported customer &amp; pending balances are stored permanently and will only update when payments are recorded.
+          </p>
           <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 text-left pt-2">
             <div className="p-3 bg-slate-50 rounded-lg">
               <p className="text-xs text-slate-500">Total Rows</p>
               <p className="text-lg font-bold font-mono">{summary.totalRows}</p>
             </div>
             <div className="p-3 bg-emerald-50 rounded-lg">
-              <p className="text-xs text-emerald-700">Imported</p>
+              <p className="text-xs text-emerald-700">New Imported</p>
               <p className="text-lg font-bold font-mono text-emerald-700">{summary.imported}</p>
             </div>
+            {(summary.updatedExisting ?? 0) > 0 && (
+              <div className="p-3 bg-blue-50 rounded-lg">
+                <p className="text-xs text-blue-700">Existing Updated</p>
+                <p className="text-lg font-bold font-mono text-blue-700">{summary.updatedExisting}</p>
+              </div>
+            )}
             <div className="p-3 bg-slate-50 rounded-lg">
               <p className="text-xs text-slate-500">Skipped</p>
               <p className="text-lg font-bold font-mono">{summary.skipped}</p>

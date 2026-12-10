@@ -8,6 +8,15 @@ import { WhatsAppComposerModal } from '../../components/WhatsAppComposerModal.ts
 
 type ServiceFilter = 'ALL' | 'CABLE' | 'INTERNET';
 
+interface PendingMonthBreakdownItem {
+  accountingMonth: string;
+  monthLabel: string;
+  totalPayablePaise: number;
+  paidAmountPaise: number;
+  remainingDuePaise: number;
+  status: string;
+}
+
 interface WorkerCustomer {
   id: number;
   customerCode: string;
@@ -27,6 +36,7 @@ interface WorkerCustomer {
   monthlyBillPaise: number;
   remainingDuePaise: number;
   pendingMonthsCount?: number;
+  pendingMonthsList?: PendingMonthBreakdownItem[];
   invoiceStatus: string;
   lastPaymentDate?: string | null;
   nextPaymentDueDate?: string | null;
@@ -57,7 +67,7 @@ export const WorkerCustomerSearch: React.FC<{ onNavigate: (path: string) => void
   useEffect(() => {
     setLoading(true);
     setError('');
-    const q = new URLSearchParams({ search, service, area, pageSize: '50' });
+    const q = new URLSearchParams({ search, service, area, pageSize: '500' });
     apiFetch<{
       customers: WorkerCustomer[];
       counts?: { all: number; cable: number; internet: number };
@@ -175,8 +185,13 @@ export const WorkerCustomerSearch: React.FC<{ onNavigate: (path: string) => void
                     <span className={`font-mono font-bold ${c.remainingDuePaise > 0 ? 'text-red-700' : 'text-emerald-700'}`}>
                       {formatINR(c.remainingDuePaise)}
                     </span>
-                    {(c.pendingMonthsCount ?? 0) > 1 && (
-                      <span className="font-mono text-slate-500"> ({c.pendingMonthsCount} mo)</span>
+                    {c.remainingDuePaise > 0 ? (
+                      <span className="font-semibold text-red-700">
+                        {' '}
+                        ({c.pendingMonthsCount || 1} {(c.pendingMonthsCount || 1) === 1 ? 'Month' : 'Months'} Pending)
+                      </span>
+                    ) : (
+                      <span className="font-semibold text-emerald-700"> (Paid · 0 Months Pending)</span>
                     )}
                   </p>
                   <p className="text-[11px] text-slate-600 mt-0.5">
@@ -283,6 +298,7 @@ export const WorkerCustomerDetail: React.FC<{
       remainingDuePaise: number;
       cumulativeOutstandingPaise?: number;
       pendingMonthsCount?: number;
+      pendingMonthsList?: PendingMonthBreakdownItem[];
       status: string;
     };
   } | null>(null);
@@ -398,12 +414,36 @@ export const WorkerCustomerDetail: React.FC<{
           <div className="flex justify-between pt-2 border-t border-slate-100 text-base font-bold">
             <span>
               Total Cumulative Due
-              {(l.pendingMonthsCount ?? 0) > 1 ? ` (${l.pendingMonthsCount} mo)` : ''}
+              {(l.cumulativeOutstandingPaise ?? l.remainingDuePaise) > 0 ? (
+                <span className="text-xs font-semibold text-red-700 ml-1.5">
+                  ({l.pendingMonthsCount || 1} {(l.pendingMonthsCount || 1) === 1 ? 'Month' : 'Months'} Pending)
+                </span>
+              ) : (
+                <span className="text-xs font-semibold text-emerald-700 ml-1.5">(Paid · No Pending)</span>
+              )}
             </span>
             <span className={`font-mono ${(l.cumulativeOutstandingPaise ?? l.remainingDuePaise) > 0 ? 'text-red-700' : 'text-emerald-700'}`}>
               {formatINR(l.cumulativeOutstandingPaise ?? l.remainingDuePaise)}
             </span>
           </div>
+          {l.pendingMonthsList && l.pendingMonthsList.length > 0 && (
+            <div className="pt-2 space-y-1">
+              <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                Pending Months Breakdown
+              </p>
+              <div className="flex flex-wrap gap-1.5">
+                {l.pendingMonthsList.map((pm) => (
+                  <span
+                    key={pm.accountingMonth}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-red-50 border border-red-200 text-xs font-mono text-red-800"
+                  >
+                    <span>{pm.monthLabel}:</span>
+                    <strong>{formatINR(pm.remainingDuePaise)}</strong>
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-2">
@@ -513,6 +553,8 @@ export const WorkerCustomerDetail: React.FC<{
 
 export const WorkerPendingCollections: React.FC<{ onNavigate: (path: string) => void }> = ({ onNavigate }) => {
   const [service, setService] = useState<ServiceFilter>('ALL');
+  const [statusTab, setStatusTab] = useState<'ALL' | 'ALL_OUTSTANDING' | 'PAID'>('ALL');
+  const [search, setSearch] = useState('');
   const [records, setRecords] = useState<Array<{
     customerId: number;
     customerCode: string;
@@ -524,6 +566,9 @@ export const WorkerPendingCollections: React.FC<{ onNavigate: (path: string) => 
     setTopBoxNo?: string | null;
     internetPlanName?: string | null;
     remainingDuePaise: number;
+    pendingMonths: number;
+    pendingMonthsList?: PendingMonthBreakdownItem[];
+    creditBalancePaise?: number;
     lastPaymentDate: string;
     lastPaymentAmountPaise?: number | null;
     lastPaymentMethod?: string | null;
@@ -532,6 +577,11 @@ export const WorkerPendingCollections: React.FC<{ onNavigate: (path: string) => 
     dueDate: string;
     status: string;
   }>>([]);
+  const [summaryCounts, setSummaryCounts] = useState({
+    allCount: 0,
+    pendingCount: 0,
+    paidCount: 0,
+  });
   const [serviceBreakdown, setServiceBreakdown] = useState({
     allCount: 0,
     cableCount: 0,
@@ -566,25 +616,34 @@ export const WorkerPendingCollections: React.FC<{ onNavigate: (path: string) => 
     setLoading(true);
     setError('');
     const m = getISTParts().yearMonth;
+    const q = new URLSearchParams({
+      month: m,
+      filter: statusTab,
+      sortBy: 'highest_due',
+      service,
+      search,
+    });
     Promise.all([
       apiFetch<{
         records: typeof records;
+        summaryCounts?: typeof summaryCounts;
         serviceBreakdown?: typeof serviceBreakdown;
-      }>(`/api/ledger/outstanding?month=${m}&filter=ALL_OUTSTANDING&sortBy=highest_due&service=${service}`),
+      }>(`/api/ledger/outstanding?${q.toString()}`),
       apiFetch<{ upcomingCollectionDue: typeof upcomingDue }>(`/api/whatsapp/rolling-due-reminders?service=${service}`).catch(() => ({
         upcomingCollectionDue: [],
       })),
     ])
       .then(([outRes, rollingRes]) => {
         setRecords(outRes.records || []);
+        if (outRes.summaryCounts) setSummaryCounts(outRes.summaryCounts);
         if (outRes.serviceBreakdown) setServiceBreakdown(outRes.serviceBreakdown);
         setUpcomingDue(rollingRes?.upcomingCollectionDue || []);
       })
       .catch((err) => {
-        setError(err instanceof Error ? err.message : 'Failed to load pending collections');
+        setError(err instanceof Error ? err.message : 'Failed to load monthly pending balances');
       })
       .finally(() => setLoading(false));
-  }, [service, reloadTick]);
+  }, [service, statusTab, search, reloadTick]);
 
   const filteredRecords = records.filter((r) => {
     if (filterMode === 'HAS_PREV') return r.lastPaymentDate && r.lastPaymentDate !== '—';
@@ -596,12 +655,14 @@ export const WorkerPendingCollections: React.FC<{ onNavigate: (path: string) => 
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
-          <h1 className="text-lg font-bold text-slate-900">Pending &amp; Previous Payment Collections ({filteredRecords.length})</h1>
-          <p className="text-xs text-slate-500">Review previous payments, 30-day cycle due dates, and pending balances</p>
+          <h1 className="text-lg font-bold text-slate-900">Monthly Pending Balance — All Customers ({filteredRecords.length})</h1>
+          <p className="text-xs text-slate-500">
+            See every customer&apos;s payment status, how many months are pending, and previous 30-day collection cycles
+          </p>
         </div>
         <div className="flex flex-wrap gap-1.5">
           {[
-            { id: 'ALL', label: 'All Pending' },
+            { id: 'ALL', label: 'All' },
             { id: 'HAS_PREV', label: 'With Previous Payment' },
             { id: 'ROLLING_DUE', label: 'On 30-Day Cycle' },
           ].map((f) => (
@@ -618,6 +679,47 @@ export const WorkerPendingCollections: React.FC<{ onNavigate: (path: string) => 
               {f.label}
             </button>
           ))}
+        </div>
+      </div>
+
+      {/* Status Filter Tabs + Search */}
+      <div className="bg-white border border-slate-200 rounded-2xl p-3 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {[
+              { id: 'ALL' as const, label: `All Customers (${summaryCounts.allCount})` },
+              { id: 'ALL_OUTSTANDING' as const, label: `Pending (${summaryCounts.pendingCount})` },
+              { id: 'PAID' as const, label: `Paid (${summaryCounts.paidCount})` },
+            ].map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setStatusTab(tab.id)}
+                className={`min-h-[36px] px-3 py-1.5 text-xs font-semibold rounded-xl cursor-pointer ${
+                  statusTab === tab.id
+                    ? tab.id === 'ALL_OUTSTANDING'
+                      ? 'bg-red-700 text-white'
+                      : tab.id === 'PAID'
+                      ? 'bg-emerald-700 text-white'
+                      : 'bg-slate-900 text-white'
+                    : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                }`}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
+
+          <div className="relative w-full sm:w-72">
+            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Search name, ID, mobile, area..."
+              className="w-full min-h-[38px] pl-9 pr-3 text-xs border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-700/20"
+            />
+          </div>
         </div>
       </div>
 
@@ -751,76 +853,99 @@ export const WorkerPendingCollections: React.FC<{ onNavigate: (path: string) => 
         ) : filteredRecords.length === 0 ? (
           <div className="p-8 text-center text-xs text-slate-500">No customers match this collection filter.</div>
         ) : (
-          filteredRecords.map((r) => (
-            <div key={r.customerId} className="p-4 flex flex-wrap items-center justify-between gap-3">
-              <div onClick={() => onNavigate(`/worker/customers/${r.customerId}`)} className="min-w-0 flex-1 cursor-pointer">
-                <div className="flex items-center gap-2">
-                  <span className="font-semibold text-sm text-slate-900 truncate">{r.customerName}</span>
-                  <StatusText status={r.status} />
-                </div>
-                <p className="text-xs text-slate-500 font-mono">
-                  {r.customerCode} · {r.area} · {r.mobile}
-                  {r.cableEnabled && r.internetEnabled
-                    ? ' · Cable + Internet'
-                    : r.internetEnabled
-                    ? ' · Internet'
-                    : r.cableEnabled
-                    ? ' · Cable TV'
-                    : ''}
-                </p>
-                <p className="text-xs text-slate-600 mt-1">
-                  Previous Payment:{' '}
-                  <span className="font-mono font-medium">
-                    {r.lastPaymentDate}
-                    {r.lastPaymentAmountPaise != null
-                      ? ` (${formatINR(r.lastPaymentAmountPaise)}${r.lastPaymentMethod ? ` · ${r.lastPaymentMethod}` : ''})`
+          filteredRecords.map((r) => {
+            const isPaid = r.remainingDuePaise <= 0;
+            const pendingCount = isPaid ? 0 : Math.max(1, r.pendingMonths || r.pendingMonthsList?.length || 1);
+            return (
+              <div key={r.customerId} className="p-4 flex flex-wrap items-center justify-between gap-3">
+                <div onClick={() => onNavigate(`/worker/customers/${r.customerId}`)} className="min-w-0 flex-1 cursor-pointer">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-semibold text-sm text-slate-900 truncate">{r.customerName}</span>
+                    <StatusText status={r.status} />
+                    {isPaid ? (
+                      <span className="text-xs font-semibold text-emerald-700">
+                        {(r.creditBalancePaise ?? 0) > 0
+                          ? `Paid · Credit ${formatINR(r.creditBalancePaise || 0)}`
+                          : 'Paid · 0 Months Pending'}
+                      </span>
+                    ) : (
+                      <span className="text-xs font-bold text-red-700">
+                        {pendingCount} {pendingCount === 1 ? 'Month' : 'Months'} Pending
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-xs text-slate-500 font-mono">
+                    {r.customerCode} · {r.area} · {r.mobile}
+                    {r.cableEnabled && r.internetEnabled
+                      ? ' · Cable + Internet'
+                      : r.internetEnabled
+                      ? ' · Internet'
+                      : r.cableEnabled
+                      ? ' · Cable TV'
                       : ''}
-                  </span>
-                  {' '}·{' '}
-                  {r.nextPaymentDueDate ? (
-                    <>
-                      30d Due: <span className="font-mono font-semibold text-slate-900">{r.nextPaymentDueDate}</span>
-                    </>
-                  ) : (
-                    <>
-                      Bill Due: <span className="font-mono">{r.dueDate}</span>
-                    </>
+                  </p>
+                  {!isPaid && r.pendingMonthsList && r.pendingMonthsList.length > 0 && (
+                    <p className="text-[11px] text-red-800 mt-1 font-mono">
+                      Pending Months:{' '}
+                      {r.pendingMonthsList.map((pm) => `${pm.monthLabel} (${formatINR(pm.remainingDuePaise)})`).join(' · ')}
+                    </p>
                   )}
-                </p>
+                  <p className="text-xs text-slate-600 mt-1">
+                    Previous Payment:{' '}
+                    <span className="font-mono font-medium">
+                      {r.lastPaymentDate}
+                      {r.lastPaymentAmountPaise != null
+                        ? ` (${formatINR(r.lastPaymentAmountPaise)}${r.lastPaymentMethod ? ` · ${r.lastPaymentMethod}` : ''})`
+                        : ''}
+                    </span>
+                    {' '}·{' '}
+                    {r.nextPaymentDueDate ? (
+                      <>
+                        30d Due: <span className="font-mono font-semibold text-slate-900">{r.nextPaymentDueDate}</span>
+                      </>
+                    ) : (
+                      <>
+                        Bill Due: <span className="font-mono">{r.dueDate}</span>
+                      </>
+                    )}
+                  </p>
+                </div>
+                <div className="text-right shrink-0 flex items-center gap-2">
+                  <span className={`font-mono font-bold tabular-nums ${isPaid ? 'text-emerald-700' : 'text-red-700'}`}>
+                    {isPaid ? 'Paid (₹0)' : formatINR(r.remainingDuePaise)}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setWaCustomer({
+                        id: r.customerId,
+                        customerCode: r.customerCode,
+                        name: r.customerName,
+                        mobile: r.mobile,
+                        area: r.area,
+                        remainingDuePaise: r.remainingDuePaise,
+                        dueDateText: r.nextPaymentDueDate || r.dueDate,
+                        lastPaymentAmountPaise: r.lastPaymentAmountPaise ?? null,
+                        lastPaymentMethod: r.lastPaymentMethod ?? null,
+                        lastPaymentDateText: r.lastPaymentDate !== '—' ? r.lastPaymentDate : null,
+                      })
+                    }
+                    className="min-h-[44px] inline-flex items-center gap-1 px-2.5 py-2 text-xs font-semibold text-emerald-800 bg-emerald-50 border border-emerald-300 rounded-xl hover:bg-emerald-100 cursor-pointer"
+                  >
+                    <MessageSquare className="w-3.5 h-3.5" />
+                    WhatsApp
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onNavigate(`/worker/collect/${r.customerId}`)}
+                    className="min-h-[44px] px-3.5 py-2 bg-blue-700 text-white text-xs font-semibold rounded-xl hover:bg-blue-800 cursor-pointer"
+                  >
+                    Collect
+                  </button>
+                </div>
               </div>
-              <div className="text-right shrink-0 flex items-center gap-2">
-                <span className="font-mono font-bold text-red-700 tabular-nums">{formatINR(r.remainingDuePaise)}</span>
-                <button
-                  type="button"
-                  onClick={() =>
-                    setWaCustomer({
-                      id: r.customerId,
-                      customerCode: r.customerCode,
-                      name: r.customerName,
-                      mobile: r.mobile,
-                      area: r.area,
-                      remainingDuePaise: r.remainingDuePaise,
-                      dueDateText: r.nextPaymentDueDate || r.dueDate,
-                      lastPaymentAmountPaise: r.lastPaymentAmountPaise ?? null,
-                      lastPaymentMethod: r.lastPaymentMethod ?? null,
-                      lastPaymentDateText: r.lastPaymentDate !== '—' ? r.lastPaymentDate : null,
-                    })
-                  }
-                  className="min-h-[44px] inline-flex items-center gap-1 px-2.5 py-2 text-xs font-semibold text-emerald-800 bg-emerald-50 border border-emerald-300 rounded-xl hover:bg-emerald-100 cursor-pointer"
-                >
-                  <MessageSquare className="w-3.5 h-3.5" />
-                  WhatsApp
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onNavigate(`/worker/collect/${r.customerId}`)}
-                  className="min-h-[44px] px-3.5 py-2 bg-blue-700 text-white text-xs font-semibold rounded-xl hover:bg-blue-800 cursor-pointer"
-                >
-                  Collect
-                </button>
-              </div>
-            </div>
-          ))
+            );
+          })
         )}
       </div>
 

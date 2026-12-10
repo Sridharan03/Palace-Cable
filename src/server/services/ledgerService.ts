@@ -1467,6 +1467,15 @@ export async function flagOrCorrectOrVoidPaymentTx(params: {
   return result;
 }
 
+export interface PendingMonthBreakdown {
+  accountingMonth: string;
+  monthLabel: string;
+  totalPayablePaise: number;
+  paidAmountPaise: number;
+  remainingDuePaise: number;
+  status: string;
+}
+
 export interface CustomerCumulativeSummary {
   accountingMonth: string;
   openingBalancePaise: number;
@@ -1481,12 +1490,46 @@ export interface CustomerCumulativeSummary {
   remainingDuePaise: number;
   cumulativeOutstandingPaise: number;
   pendingMonthsCount: number;
+  pendingMonthsList: PendingMonthBreakdown[];
   oldestUnpaidMonth: string | null;
   latestPaymentDate: string | null;
   totalBilledAllMonthsPaise: number;
   totalPaidAllMonthsPaise: number;
   creditBalancePaise: number;
   status: string;
+}
+
+export function buildPendingMonthsList(
+  unpaidInvoices: Array<{
+    accountingMonth: string;
+    totalPayablePaise: number;
+    paidAmountPaise: number;
+    creditAppliedPaise: number;
+    remainingDuePaise: number;
+    status: string;
+  }>
+): PendingMonthBreakdown[] {
+  const byMonth = new Map<string, PendingMonthBreakdown>();
+  for (const u of unpaidInvoices) {
+    const existing = byMonth.get(u.accountingMonth);
+    if (existing) {
+      existing.totalPayablePaise += u.totalPayablePaise;
+      existing.paidAmountPaise += u.paidAmountPaise + u.creditAppliedPaise;
+      existing.remainingDuePaise += u.remainingDuePaise;
+      if (u.status === 'OVERDUE') existing.status = 'OVERDUE';
+      else if (u.status === 'PARTIAL' && existing.status !== 'OVERDUE') existing.status = 'PARTIAL';
+    } else {
+      byMonth.set(u.accountingMonth, {
+        accountingMonth: u.accountingMonth,
+        monthLabel: formatMonthLabel(u.accountingMonth),
+        totalPayablePaise: u.totalPayablePaise,
+        paidAmountPaise: u.paidAmountPaise + u.creditAppliedPaise,
+        remainingDuePaise: u.remainingDuePaise,
+        status: u.status,
+      });
+    }
+  }
+  return Array.from(byMonth.values()).sort((a, b) => a.accountingMonth.localeCompare(b.accountingMonth));
 }
 
 export async function getCustomerCurrentBalance(
@@ -1514,39 +1557,52 @@ export async function getCustomerCurrentBalance(
   if (!cust) return null;
 
   const creditBalancePaise = credits._sum.remainingPaise || 0;
-  const inv = allInvoices.find((i) => i.accountingMonth === month);
+  const currMonthInvoices = allInvoices.filter((i) => i.accountingMonth === month);
+  const inv = currMonthInvoices.find((i) => i.serviceScope === 'COMBINED') || currMonthInvoices[0];
   const priorUnpaidInvoices = allInvoices.filter((i) => i.accountingMonth < month && i.remainingDuePaise > 0);
   const priorUnpaidPaise = priorUnpaidInvoices.reduce((s, i) => s + i.remainingDuePaise, 0);
   const unpaidInvoices = allInvoices.filter((i) => i.remainingDuePaise > 0);
+  const pendingMonthsList = buildPendingMonthsList(unpaidInvoices);
 
   const totalBilledAllMonthsPaise = allInvoices.reduce((s, i) => s + i.totalPayablePaise, 0);
   const totalPaidAllMonthsPaise = allInvoices.reduce((s, i) => s + i.paidAmountPaise + i.creditAppliedPaise, 0);
 
   if (inv) {
     const cumulativeOutstandingPaise = unpaidInvoices.reduce((s, i) => s + i.remainingDuePaise, 0);
+    const aggOpening = currMonthInvoices.reduce((s, i) => s + i.openingBalancePaise, 0);
+    const aggCable = currMonthInvoices.reduce((s, i) => s + i.cableChargePaise, 0);
+    const aggInternet = currMonthInvoices.reduce((s, i) => s + i.internetChargePaise, 0);
+    const aggAdj = currMonthInvoices.reduce((s, i) => s + i.adjustmentPaise, 0);
+    const aggBill = currMonthInvoices.reduce((s, i) => s + i.currentBillPaise, 0);
+    const aggPayable = currMonthInvoices.reduce((s, i) => s + i.totalPayablePaise, 0);
+    const aggPaid = currMonthInvoices.reduce((s, i) => s + i.paidAmountPaise, 0);
+    const aggCredit = currMonthInvoices.reduce((s, i) => s + i.creditAppliedPaise, 0);
+    const aggRemaining = currMonthInvoices.reduce((s, i) => s + i.remainingDuePaise, 0);
+
     return {
       accountingMonth: month,
-      openingBalancePaise: inv.openingBalancePaise,
+      openingBalancePaise: aggOpening,
       priorUnpaidPaise,
-      cableChargePaise: inv.cableChargePaise,
-      internetChargePaise: inv.internetChargePaise,
-      adjustmentPaise: inv.adjustmentPaise,
-      currentBillPaise: inv.currentBillPaise,
-      totalPayablePaise: inv.totalPayablePaise,
-      paidAmountPaise: inv.paidAmountPaise,
-      creditAppliedPaise: inv.creditAppliedPaise,
+      cableChargePaise: aggCable,
+      internetChargePaise: aggInternet,
+      adjustmentPaise: aggAdj,
+      currentBillPaise: aggBill,
+      totalPayablePaise: aggPayable,
+      paidAmountPaise: aggPaid,
+      creditAppliedPaise: aggCredit,
       remainingDuePaise: cumulativeOutstandingPaise,
       cumulativeOutstandingPaise,
-      pendingMonthsCount: unpaidInvoices.length,
-      oldestUnpaidMonth: unpaidInvoices[0]?.accountingMonth ?? null,
+      pendingMonthsCount: pendingMonthsList.length,
+      pendingMonthsList,
+      oldestUnpaidMonth: pendingMonthsList[0]?.accountingMonth ?? null,
       latestPaymentDate: (latestPayment?.paymentDate || cust.lastPaymentDate)?.toISOString() ?? null,
       totalBilledAllMonthsPaise,
       totalPaidAllMonthsPaise,
       creditBalancePaise,
       status: computeInvoiceStatus(
-        inv.remainingDuePaise,
-        inv.paidAmountPaise,
-        inv.creditAppliedPaise,
+        aggRemaining,
+        aggPaid,
+        aggCredit,
         inv.dueDate,
         creditBalancePaise > 0
       ),
@@ -1559,6 +1615,21 @@ export async function getCustomerCurrentBalance(
   const unbilledOpening = allInvoices.length === 0 ? cust.openingBalancePaise : 0;
   const totalPayable = unbilledOpening + currentBill;
   const cumulativeOutstandingPaise = priorUnpaidPaise + totalPayable;
+  const effectivePendingList =
+    totalPayable > 0
+      ? [
+          ...pendingMonthsList,
+          {
+            accountingMonth: month,
+            monthLabel: formatMonthLabel(month),
+            totalPayablePaise: totalPayable,
+            paidAmountPaise: 0,
+            remainingDuePaise: totalPayable,
+            status: 'UNPAID',
+          },
+        ]
+      : pendingMonthsList;
+
   return {
     accountingMonth: month,
     openingBalancePaise: unbilledOpening,
@@ -1572,8 +1643,9 @@ export async function getCustomerCurrentBalance(
     creditAppliedPaise: 0,
     remainingDuePaise: cumulativeOutstandingPaise,
     cumulativeOutstandingPaise,
-    pendingMonthsCount: unpaidInvoices.length + (totalPayable > 0 ? 1 : 0),
-    oldestUnpaidMonth: unpaidInvoices[0]?.accountingMonth ?? (totalPayable > 0 ? month : null),
+    pendingMonthsCount: effectivePendingList.length,
+    pendingMonthsList: effectivePendingList,
+    oldestUnpaidMonth: effectivePendingList[0]?.accountingMonth ?? null,
     latestPaymentDate: (latestPayment?.paymentDate || cust.lastPaymentDate)?.toISOString() ?? null,
     totalBilledAllMonthsPaise: totalBilledAllMonthsPaise + totalPayable,
     totalPaidAllMonthsPaise,

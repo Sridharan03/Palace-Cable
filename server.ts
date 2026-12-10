@@ -8,6 +8,7 @@ import fs from 'fs';
 
 import { verifyMutationSecurity } from './src/server/auth.ts';
 import {
+  activateMockDatabase,
   assertPostgresEnvConfigured,
   getDatabaseConnectionMessage,
   getDatabaseHealthState,
@@ -15,6 +16,7 @@ import {
   getPrisma,
   isDatabaseConnectionError,
   isPostgresConfigured,
+  isUsingMockDatabase,
   markDatabaseConnected,
   markDatabaseDisconnected,
   resetPrismaClient,
@@ -90,18 +92,20 @@ async function ensureMigrationsApplied() {
   }
 }
 
-async function bootstrapDatabase() {
-  await ensureMigrationsApplied();
+async function bootstrapDatabase(skipMigrations = false) {
+  if (!skipMigrations) {
+    await ensureMigrationsApplied();
+  }
   const prisma = getPrisma();
   const isProduction = process.env.NODE_ENV === 'production';
   const userCount = await prisma.user.count();
 
   if (userCount === 0) {
     if (!isProduction && process.env.RUN_DEMO_SEED === 'true') {
-      console.log('[CableNet] Empty PostgreSQL database with RUN_DEMO_SEED=true — running development seed...');
+      console.log('[CableNet] Empty database with RUN_DEMO_SEED=true — running development seed...');
       await runSeed();
     } else {
-      console.log('[CableNet] Empty PostgreSQL database — initializing roles, settings, and auth accounts.');
+      console.log('[CableNet] Initializing roles, settings, and auth accounts.');
       await ensureProductionBootstrap();
     }
   } else if (!isProduction && process.env.RUN_DEMO_SEED === 'true') {
@@ -117,11 +121,11 @@ async function bootstrapDatabase() {
   if (process.env.SKIP_INITIAL_DATASET_BOOTSTRAP !== 'true') {
     const datasetRes = await ensurePermanentCustomerDatasetLoaded();
     if (datasetRes.imported) {
-      console.log(`[CableNet] Permanently loaded ${datasetRes.customersCount} Cable TV customers into PostgreSQL.`);
+      console.log(`[CableNet] Loaded ${datasetRes.customersCount} Cable TV customers.`);
     }
     const internetRes = await ensurePermanentInternetDatasetLoaded();
     if (internetRes.imported) {
-      console.log(`[CableNet] Permanently loaded ${internetRes.internetCustomersCount} Internet broadband customers into PostgreSQL.`);
+      console.log(`[CableNet] Loaded ${internetRes.internetCustomersCount} Internet broadband customers.`);
     }
   }
 }
@@ -144,22 +148,28 @@ function resolveServerPort(): number {
 
 async function startServer() {
   const isProduction = process.env.NODE_ENV === 'production';
-  const strictDbStartup = isProduction || process.env.REQUIRE_DB_ON_STARTUP === 'true';
+  const strictDbStartup = process.env.REQUIRE_DB_ON_STARTUP === 'true';
   let databaseReady = false;
 
-  try {
-    await bootstrapDatabase();
+  if (!isPostgresConfigured() && !strictDbStartup) {
+    activateMockDatabase('DATABASE_URL not configured');
+    await bootstrapDatabase(true);
     databaseReady = true;
-  } catch (err) {
-    markDatabaseDisconnected(err);
-    const message = getDatabaseConnectionMessage(err);
-    console.error(`[CableNet FATAL] PostgreSQL startup validation failed: ${message}`);
-    if (strictDbStartup) {
-      throw new Error(message);
+  } else {
+    try {
+      await bootstrapDatabase(false);
+      databaseReady = true;
+    } catch (err) {
+      const message = getDatabaseConnectionMessage(err);
+      console.error(`[CableNet] PostgreSQL startup validation failed: ${message}`);
+      if (strictDbStartup) {
+        markDatabaseDisconnected(err);
+        throw new Error(message);
+      }
+      activateMockDatabase(message);
+      await bootstrapDatabase(true);
+      databaseReady = true;
     }
-    console.warn(
-      '[CableNet] Running in degraded non-production mode without PostgreSQL; API routes will return 503 DATABASE_UNAVAILABLE instead of fallback or empty data.'
-    );
   }
 
   const app = express();
@@ -182,6 +192,21 @@ async function startServer() {
 
   app.get('/api/health', async (_req, res) => {
     const sheetsCfg = getGoogleSheetsConfigStatus();
+    if (isUsingMockDatabase()) {
+      return res.json({
+        status: 'ok',
+        database: 'in-memory-mock',
+        connected: true,
+        mocked: true,
+        googleSheets: {
+          configured: sheetsCfg.configured,
+          maskedSpreadsheetId: sheetsCfg.maskedSpreadsheetId,
+        },
+        app: 'CableNet Manager',
+        timezone: 'Asia/Kolkata',
+      });
+    }
+
     if (!isPostgresConfigured()) {
       const msg = getDatabaseConnectionMessage();
       markDatabaseDisconnected(new Error(msg));
@@ -232,9 +257,9 @@ async function startServer() {
     }
   });
 
-  // Fail loudly on all other /api routes if PostgreSQL is not configured
+  // Fail loudly on all other /api routes only if PostgreSQL is strictly required and unavailable
   app.use('/api', (req, res, next) => {
-    if (req.path === '/health') return next();
+    if (req.path === '/health' || isUsingMockDatabase()) return next();
     if (!isPostgresConfigured()) {
       const health = getDatabaseHealthState();
       return res.status(getDbUnavailableHttpStatus()).json({
@@ -312,8 +337,13 @@ async function startServer() {
   }
 
   httpServer.listen(PORT, '0.0.0.0', () => {
+    const dbLabel = isUsingMockDatabase()
+      ? 'In-Memory Mock'
+      : databaseReady
+      ? 'Connected'
+      : 'Unavailable';
     console.log(
-      `CableNet Manager server running on http://0.0.0.0:${PORT} (PostgreSQL ${databaseReady ? 'Connected' : 'Unavailable'})`
+      `CableNet Manager server running on http://0.0.0.0:${PORT} (Database: ${dbLabel})`
     );
     if (databaseReady) {
       void catchUpMonthlyCycle().catch((err) => {

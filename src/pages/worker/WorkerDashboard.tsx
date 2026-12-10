@@ -611,7 +611,7 @@ export const WorkerDashboard: React.FC<{ onNavigate: (path: string) => void }> =
             onClick={() => onNavigate('/worker/pending')}
             className="text-xs font-semibold text-blue-700 hover:underline cursor-pointer"
           >
-            All Pending &amp; Previous Payments →
+            All Customers Monthly Pending →
           </button>
         </div>
 
@@ -624,7 +624,7 @@ export const WorkerDashboard: React.FC<{ onNavigate: (path: string) => void }> =
                 onClick={() => onNavigate('/worker/pending')}
                 className="font-semibold text-blue-700 hover:underline cursor-pointer"
               >
-                View Pending Collections →
+                View All Customers Monthly Pending →
               </button>
             </div>
           ) : (
@@ -724,7 +724,7 @@ export const WorkerDashboard: React.FC<{ onNavigate: (path: string) => void }> =
                   onClick={() => onNavigate('/worker/pending')}
                   className="text-xs font-semibold text-blue-700 hover:underline cursor-pointer"
                 >
-                  Pending Route →
+                  Monthly Pending →
                 </button>
               </div>
               <div className="divide-y divide-slate-100">
@@ -764,7 +764,7 @@ export const WorkerDashboard: React.FC<{ onNavigate: (path: string) => void }> =
               onClick={() => onNavigate('/worker/pending')}
               className="text-xs font-semibold text-blue-700 hover:underline cursor-pointer"
             >
-              Pending Route →
+              Monthly Pending →
             </button>
           </div>
 

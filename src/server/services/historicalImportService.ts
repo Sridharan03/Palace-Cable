@@ -1220,12 +1220,14 @@ export async function executeHistoricalImportBatch(params: {
   batchId: number;
   ownerId: number;
   approved: boolean;
+  autoCreateUnmatched?: boolean;
   ipAddress?: string | null;
   forceFailAfterFirstWriteForTest?: boolean;
 }) {
   if (!params.approved) {
     throw new Error('Explicit Owner preview approval is required before importing historical records.');
   }
+  const autoCreateUnmatched = params.autoCreateUnmatched !== false;
 
   const prisma = getPrisma();
   const existingBatch = await prisma.historicalImportBatch.findUnique({
@@ -1264,6 +1266,15 @@ export async function executeHistoricalImportBatch(params: {
           return matched ? matched.id : params.ownerId;
         };
 
+        const settings = await tx.businessSettings.findUnique({ where: { id: 1 } });
+        const idPrefix = settings?.customerIdPrefix || 'CN-';
+        let nextSeq = (await tx.customer.count()) + 1;
+        const existingCodes = new Set(
+          (await tx.customer.findMany({ select: { customerCode: true } })).map((c) => c.customerCode.toUpperCase())
+        );
+        const autoCreatedByRow = new Map<number, number>();
+        const autoCreatedKeys = new Map<string, number>();
+
         let importedCount = 0;
         let skippedDuplicateCount = 0;
         let skippedManualCount = 0;
@@ -1292,15 +1303,6 @@ export async function executeHistoricalImportBatch(params: {
             continue;
           }
 
-          if (!entry.matchedCustomerId || entry.matchStatus === 'UNMATCHED' || entry.matchStatus === 'DUPLICATE_CANDIDATE') {
-            await tx.historicalImportEntry.update({
-              where: { id: entry.id },
-              data: { importOutcome: 'SKIPPED_UNMATCHED' },
-            });
-            skippedManualCount++;
-            continue;
-          }
-
           if (entry.needsManualReview) {
             await tx.historicalImportEntry.update({
               where: { id: entry.id },
@@ -1310,10 +1312,72 @@ export async function executeHistoricalImportBatch(params: {
             continue;
           }
 
+          let targetCustomerId = entry.matchedCustomerId;
+
+          if (!targetCustomerId || entry.matchStatus === 'UNMATCHED' || entry.matchStatus === 'DUPLICATE_CANDIDATE') {
+            if (!autoCreateUnmatched || entry.matchStatus === 'DUPLICATE_CANDIDATE') {
+              await tx.historicalImportEntry.update({
+                where: { id: entry.id },
+                data: { importOutcome: 'SKIPPED_UNMATCHED' },
+              });
+              skippedManualCount++;
+              continue;
+            }
+
+            // Reuse customer auto-created earlier in this same batch row (or matching name/area/box)
+            const dedupKey = `${normalizeText(entry.rawCustomerName)}::${normalizeBoxNo(entry.rawBoxNo)}::${normalizePhone(entry.rawPhone)}`;
+            let createdId = autoCreatedByRow.get(entry.rowNumber) ?? autoCreatedKeys.get(dedupKey);
+            if (!createdId) {
+              const rowSiblings = entries.filter((s) => s.rowNumber === entry.rowNumber);
+              const maxBillPaise = rowSiblings.reduce((m, s) => Math.max(m, s.originalBillPaise), 0);
+              const defaultCharge =
+                serviceType === 'CABLE'
+                  ? maxBillPaise || settings?.defaultCableChargePaise || 25000
+                  : maxBillPaise || settings?.defaultInternetChargePaise || 50000;
+              const allDeactivated = rowSiblings.every((s) => s.isDeactivated || s.interpretedStatus === 'DEACTIVATED');
+              const phoneNorm = normalizePhone(entry.rawPhone);
+              while (existingCodes.has(`${idPrefix}${String(nextSeq).padStart(4, '0')}`.toUpperCase())) {
+                nextSeq++;
+              }
+              const newCode = `${idPrefix}${String(nextSeq++).padStart(4, '0')}`;
+              existingCodes.add(newCode.toUpperCase());
+
+              const newCust = await tx.customer.create({
+                data: {
+                  customerCode: newCode,
+                  name: entry.rawCustomerName.trim(),
+                  mobile: phoneNorm || 'Not Provided',
+                  address: entry.sectionArea ? `${entry.sectionArea} Area` : 'Address Not Provided',
+                  area: entry.sectionArea?.trim() || 'General',
+                  status: allDeactivated ? 'DISCONNECTED' : 'ACTIVE',
+                  cableEnabled: serviceType === 'CABLE',
+                  cableChargePaise: serviceType === 'CABLE' ? defaultCharge : 0,
+                  setTopBoxNo: serviceType === 'CABLE' && entry.rawBoxNo ? entry.rawBoxNo.trim() : null,
+                  internetEnabled: serviceType === 'INTERNET',
+                  internetChargePaise: serviceType === 'INTERNET' ? defaultCharge : 0,
+                  openingBalancePaise: 0,
+                },
+              });
+              createdId = newCust.id;
+              autoCreatedByRow.set(entry.rowNumber, createdId);
+              autoCreatedKeys.set(dedupKey, createdId);
+            }
+
+            targetCustomerId = createdId;
+            await tx.historicalImportEntry.update({
+              where: { id: entry.id },
+              data: {
+                matchedCustomerId: targetCustomerId,
+                matchStatus: 'MANUAL_MATCHED',
+                matchMethod: 'AUTO_CREATED_ON_IMPORT',
+              },
+            });
+          }
+
           // Duplicate historical bill prevention by (customerId, accountingMonth, serviceScope)
           const existingInv = await tx.invoice.findFirst({
             where: {
-              customerId: entry.matchedCustomerId,
+              customerId: targetCustomerId,
               accountingMonth: entry.accountingMonth,
               serviceScope: { in: [serviceType, 'COMBINED'] },
             },
@@ -1328,7 +1392,7 @@ export async function executeHistoricalImportBatch(params: {
             continue;
           }
 
-          const customer = await tx.customer.findUnique({ where: { id: entry.matchedCustomerId } });
+          const customer = await tx.customer.findUnique({ where: { id: targetCustomerId } });
           if (!customer || customer.isDeleted) {
             await tx.historicalImportEntry.update({
               where: { id: entry.id },

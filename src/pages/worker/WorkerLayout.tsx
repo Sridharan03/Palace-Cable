@@ -24,7 +24,7 @@ export const WORKER_NAV_ITEMS = [
   { path: '/worker/collect', label: 'Record Collection', Icon: IndianRupee },
   { path: '/worker/today', label: "Today's Collections", Icon: CalendarCheck },
   { path: '/worker/history', label: 'Payment History', Icon: History },
-  { path: '/worker/pending', label: 'Pending Collections', Icon: AlertCircle },
+  { path: '/worker/pending', label: 'Pending Balances', Icon: AlertCircle },
   { path: '/worker/notifications', label: 'Notifications', Icon: Bell },
   { path: '/worker/profile', label: 'My Profile', Icon: User },
 ];

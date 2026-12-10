@@ -170,6 +170,7 @@ router.post('/batches/:id/approve', async (req: AuthedRequest, res) => {
       batchId,
       ownerId: req.authUser!.id,
       approved: true,
+      autoCreateUnmatched: req.body?.autoCreateUnmatched !== false,
       ipAddress: req.ip,
     });
     return res.json(result);

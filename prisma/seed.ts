@@ -5,7 +5,13 @@ import crypto from 'crypto';
 import { formatMonthLabel, getISTParts, shiftYearMonth } from '../src/shared/date.ts';
 import { INTERNET_CUSTOMER_DATASET, PDF_CUSTOMER_DATASET } from './customerDataset.ts';
 
-const prisma = getPrisma();
+const prisma = new Proxy({} as ReturnType<typeof getPrisma>, {
+  get: (_target, prop) => {
+    const client = getPrisma() as unknown as Record<string | symbol, unknown>;
+    const val = client[prop];
+    return typeof val === 'function' ? val.bind(client) : val;
+  },
+});
 
 export async function runSeed(force = false) {
   if (process.env.NODE_ENV === 'production' && process.env.ALLOW_PRODUCTION_SEED !== 'true') {

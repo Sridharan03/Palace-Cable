@@ -4,8 +4,13 @@ import { z } from 'zod';
 import { ciContains, getPrisma } from '../db.ts';
 import { requireAuth, requireRole, type AuthedRequest } from '../auth.ts';
 import { writeAuditLog } from '../audit.ts';
-import { getISTParts, rupeesToPaise } from '../../shared/date.ts';
-import { computeInvoiceStatus, ensureMonthlyInvoiceForCustomer, getCustomerCurrentBalance } from '../services/ledgerService.ts';
+import { formatMonthLabel, getISTParts, rupeesToPaise, shiftYearMonth } from '../../shared/date.ts';
+import {
+  buildPendingMonthsList,
+  computeInvoiceStatus,
+  ensureMonthlyInvoiceForCustomer,
+  getCustomerCurrentBalance,
+} from '../services/ledgerService.ts';
 import {
   generateCustomerImportTemplate,
   generateCustomerMasterExport,
@@ -134,7 +139,11 @@ async function syncCurrentMonthInvoiceAndSubscriptionsTx(
   const isActive = customer.status === 'ACTIVE';
   const cableChargePaise = isActive && customer.cableEnabled ? customer.cableChargePaise : 0;
   const internetChargePaise = isActive && customer.internetEnabled ? customer.internetChargePaise : 0;
-  const openingBalancePaise = priorInv ? 0 : customer.openingBalancePaise;
+  const openingBalancePaise = priorInv
+    ? customer.openingBalancePaise === 0
+      ? 0
+      : inv.openingBalancePaise
+    : customer.openingBalancePaise;
   const currentBillPaise = cableChargePaise + internetChargePaise + inv.adjustmentPaise;
   const totalPayablePaise = openingBalancePaise + currentBillPaise;
   const remainingDuePaise = Math.max(0, totalPayablePaise - inv.paidAmountPaise - inv.creditAppliedPaise);
@@ -253,9 +262,19 @@ router.post('/import/validate', requireAuth, requireRole('OWNER'), async (req, r
   const { mapping, rows, importServiceMode } = parsed.data;
   const existing = await prisma.customer.findMany({
     where: { isDeleted: false },
-    select: { customerCode: true, mobile: true },
+    select: { id: true, customerCode: true, name: true, mobile: true, setTopBoxNo: true, internetUsername: true },
   });
-  const existingCodes = new Set(existing.map((e) => e.customerCode.toUpperCase()));
+  const existingByCode = new Map(existing.map((e) => [e.customerCode.toUpperCase(), e]));
+  const existingByBox = new Map(
+    existing
+      .filter((e) => e.setTopBoxNo && e.setTopBoxNo.trim())
+      .map((e) => [e.setTopBoxNo!.trim().toUpperCase(), e])
+  );
+  const existingByNetUser = new Map(
+    existing
+      .filter((e) => e.internetUsername && e.internetUsername.trim())
+      .map((e) => [e.internetUsername!.trim().toLowerCase(), e])
+  );
   const existingMobiles = new Set(existing.map((e) => e.mobile.replace(/\D/g, '').slice(-10)).filter((m) => m.length === 10));
   const seenCodes = new Set<string>();
   const seenMobiles = new Set<string>();
@@ -271,6 +290,15 @@ router.post('/import/validate', requireAuth, requireRole('OWNER'), async (req, r
     if (!cleaned) return 0;
     const n = Number(cleaned);
     return Number.isFinite(n) ? n : NaN;
+  };
+
+  const parsePendingMonths = (raw: string): number => {
+    const cleaned = raw.trim();
+    if (!cleaned) return 0;
+    const m = cleaned.match(/\d+/);
+    if (!m) return 0;
+    const n = Number(m[0]);
+    return Number.isFinite(n) ? Math.min(24, Math.max(0, Math.floor(n))) : 0;
   };
 
   const validatedRows = rows.map((row, idx) => {
@@ -313,7 +341,11 @@ router.post('/import/validate', requireAuth, requireRole('OWNER'), async (req, r
       cableEnabled = true;
     }
 
+    const setTopBoxNo = importServiceMode === 'INTERNET' ? '' : getField(row, 'setTopBoxNo');
+    const internetUsername = importServiceMode === 'CABLE' ? '' : getField(row, 'internetUsername');
+
     const openingNum = parseRupeeAmount(getField(row, 'openingBalance'));
+    const pendingMonths = parsePendingMonths(getField(row, 'pendingMonths'));
     const consentRaw = getField(row, 'whatsappConsent').toUpperCase();
     const whatsappConsent = consentRaw === 'YES' || consentRaw === 'TRUE' || consentRaw === '1' || consentRaw === 'OPTED_IN';
 
@@ -331,18 +363,35 @@ router.post('/import/validate', requireAuth, requireRole('OWNER'), async (req, r
     }
     if (!Number.isFinite(cableChargeNum) || cableChargeNum < 0) errors.push('Invalid cable charge');
     if (!Number.isFinite(internetChargeNum) || internetChargeNum < 0) errors.push('Invalid internet charge');
-    if (!Number.isFinite(openingNum) || openingNum < 0) errors.push('Invalid opening balance');
+    if (!Number.isFinite(openingNum) || openingNum < 0) errors.push('Invalid pending/opening balance');
+
+    // Detect match with existing DB customer so we can permanently attach pending balances instead of silently failing
+    let matchedExisting =
+      (customerCode ? existingByCode.get(customerCode) : undefined) ||
+      (setTopBoxNo ? existingByBox.get(setTopBoxNo.toUpperCase()) : undefined) ||
+      (internetUsername ? existingByNetUser.get(internetUsername.toLowerCase()) : undefined);
+
+    if (!matchedExisting && normalizedName && mobile.length === 10) {
+      matchedExisting = existing.find(
+        (e) =>
+          e.name.replace(/\s+/g, ' ').trim().toUpperCase() === normalizedName &&
+          e.mobile.replace(/\D/g, '').slice(-10) === mobile
+      );
+    }
 
     let isDuplicate = false;
     if (customerCode) {
-      if (existingCodes.has(customerCode) || seenCodes.has(customerCode)) {
+      if (seenCodes.has(customerCode)) {
         isDuplicate = true;
-        errors.push(`Duplicate Customer ID: ${customerCode}`);
+        errors.push(`Duplicate Customer ID in file: ${customerCode}`);
       }
       seenCodes.add(customerCode);
     }
 
-    if (mobile.length === 10) {
+    if (matchedExisting) {
+      isDuplicate = true;
+      warnings.push(`Matches existing customer ${matchedExisting.customerCode} (${matchedExisting.name}) — will permanently save pending dues`);
+    } else if (mobile.length === 10) {
       if (existingMobiles.has(mobile) || seenMobiles.has(mobile)) {
         warnings.push(`Possible duplicate mobile: ${mobile}`);
       }
@@ -352,6 +401,8 @@ router.post('/import/validate', requireAuth, requireRole('OWNER'), async (req, r
     return {
       rowIndex: idx + 1,
       customerCode,
+      existingCustomerId: matchedExisting?.id ?? null,
+      existingCustomerCode: matchedExisting?.customerCode ?? null,
       name,
       mobile,
       alternateMobile,
@@ -361,13 +412,14 @@ router.post('/import/validate', requireAuth, requireRole('OWNER'), async (req, r
       cableEnabled,
       cableChargeRupees: Number.isFinite(cableChargeNum) ? cableChargeNum : 0,
       cableConnectionNo: importServiceMode === 'INTERNET' ? '' : getField(row, 'cableConnectionNo'),
-      setTopBoxNo: importServiceMode === 'INTERNET' ? '' : getField(row, 'setTopBoxNo'),
+      setTopBoxNo,
       internetEnabled,
       internetChargeRupees: Number.isFinite(internetChargeNum) ? internetChargeNum : 0,
-      internetUsername: importServiceMode === 'CABLE' ? '' : getField(row, 'internetUsername'),
+      internetUsername,
       internetPlanName: importServiceMode === 'CABLE' ? '' : getField(row, 'internetPlanName'),
       internetSpeed: importServiceMode === 'CABLE' ? '' : getField(row, 'internetSpeed'),
       openingBalanceRupees: Number.isFinite(openingNum) ? openingNum : 0,
+      pendingMonths,
       whatsappConsent,
       remarks: getField(row, 'remarks'),
       errors,
@@ -386,6 +438,7 @@ router.post('/import/commit', requireAuth, requireRole('OWNER'), async (req: Aut
   const importServiceModeRaw = String(req.body?.importServiceMode || 'AUTO').toUpperCase();
   const importServiceMode =
     importServiceModeRaw === 'CABLE' || importServiceModeRaw === 'INTERNET' ? importServiceModeRaw : 'AUTO';
+  const updateExistingPending = req.body?.updateExistingPending !== false;
 
   const settings = await prisma.businessSettings.findUnique({ where: { id: 1 } });
   const prefix = settings?.customerIdPrefix || 'CN-';
@@ -393,13 +446,127 @@ router.post('/import/commit', requireAuth, requireRole('OWNER'), async (req: Aut
   const currMonth = getISTParts().yearMonth;
 
   let imported = 0;
+  let updatedExisting = 0;
   let skipped = 0;
   let duplicates = 0;
   let invalid = 0;
 
-  const existingCodes = new Set(
-    (await prisma.customer.findMany({ select: { customerCode: true } })).map((c) => c.customerCode.toUpperCase())
-  );
+  const existingAll = await prisma.customer.findMany({
+    where: { isDeleted: false },
+    select: { id: true, customerCode: true },
+  });
+  const existingCodes = new Map(existingAll.map((c) => [c.customerCode.toUpperCase(), c.id]));
+
+  const applyPendingImportToCustomerTx = async (
+    tx: Parameters<Parameters<typeof prisma.$transaction>[0]>[0],
+    customerId: number,
+    monthlyRatePaise: number,
+    pendingAmountPaise: number,
+    pendingMonths: number,
+    scopeLabel: 'CABLE' | 'INTERNET' | 'COMBINED'
+  ) => {
+    const currInv = await ensureMonthlyInvoiceForCustomer(tx, customerId, currMonth);
+
+    if (pendingMonths > 1) {
+      const priorMonthsCount = Math.min(23, pendingMonths - 1);
+      const currDuePaise = currInv.remainingDuePaise;
+      // Determine how much balance goes to prior months
+      let priorTotalPaise = 0;
+      if (pendingAmountPaise > currDuePaise && currDuePaise > 0) {
+        priorTotalPaise = pendingAmountPaise - currDuePaise;
+      } else if (pendingAmountPaise > 0) {
+        priorTotalPaise = pendingAmountPaise;
+      } else if (monthlyRatePaise > 0) {
+        priorTotalPaise = priorMonthsCount * monthlyRatePaise;
+      }
+
+      if (priorTotalPaise > 0) {
+        const basePerMonth = Math.floor(priorTotalPaise / priorMonthsCount);
+        let remainder = priorTotalPaise - basePerMonth * priorMonthsCount;
+
+        for (let offset = priorMonthsCount; offset >= 1; offset--) {
+          const targetMonth = shiftYearMonth(currMonth, -offset);
+          const monthAmountPaise = basePerMonth + (remainder > 0 ? remainder : 0);
+          remainder = 0;
+          if (monthAmountPaise <= 0) continue;
+
+          const existingMonthInv = await tx.invoice.findFirst({
+            where: {
+              customerId,
+              accountingMonth: targetMonth,
+              serviceScope: { in: [scopeLabel, 'COMBINED'] },
+            },
+          });
+
+          if (!existingMonthInv) {
+            const monthTag = targetMonth.replace('-', '');
+            const billingDate = new Date(`${targetMonth}-01T09:00:00.000+05:30`);
+            const dueDate = new Date(`${targetMonth}-10T23:59:59.000+05:30`);
+            await tx.invoice.create({
+              data: {
+                invoiceNumber: `IMP-${monthTag}-${scopeLabel.slice(0, 3)}-${String(customerId).padStart(4, '0')}`,
+                customerId,
+                accountingMonth: targetMonth,
+                billingDate,
+                dueDate,
+                openingBalancePaise: 0,
+                cableChargePaise: scopeLabel === 'INTERNET' ? 0 : monthAmountPaise,
+                internetChargePaise: scopeLabel === 'INTERNET' ? monthAmountPaise : 0,
+                adjustmentPaise: 0,
+                currentBillPaise: monthAmountPaise,
+                totalPayablePaise: monthAmountPaise,
+                paidAmountPaise: 0,
+                creditAppliedPaise: 0,
+                remainingDuePaise: monthAmountPaise,
+                status: 'OVERDUE',
+                isFinalized: false,
+                serviceScope: scopeLabel,
+                isHistorical: true,
+                historicalServiceType: scopeLabel === 'COMBINED' ? null : scopeLabel,
+                historicalSource: 'EXCEL_PENDING_IMPORT',
+                amountSource: 'EXCEL_PENDING_IMPORT',
+                historicalImportedAt: new Date(),
+                lines: {
+                  create: [
+                    {
+                      serviceType: scopeLabel === 'COMBINED' ? 'CABLE' : scopeLabel,
+                      description: `Imported Pending Balance — ${formatMonthLabel(targetMonth)}`,
+                      amountPaise: monthAmountPaise,
+                    },
+                  ],
+                },
+              },
+            });
+          }
+        }
+      }
+      return;
+    }
+
+    // Single-month / lump-sum pending amount: permanently save on current month invoice if not yet added
+    if (pendingAmountPaise > 0 && currInv.openingBalancePaise === 0 && currInv.paidAmountPaise === 0) {
+      const newOpening = pendingAmountPaise;
+      const newTotal = newOpening + currInv.currentBillPaise;
+      const newRem = Math.max(0, newTotal - currInv.paidAmountPaise - currInv.creditAppliedPaise);
+      await tx.invoice.update({
+        where: { id: currInv.id },
+        data: {
+          openingBalancePaise: newOpening,
+          totalPayablePaise: newTotal,
+          remainingDuePaise: newRem,
+          status: computeInvoiceStatus(newRem, currInv.paidAmountPaise, currInv.creditAppliedPaise, currInv.dueDate),
+        },
+      });
+      await tx.invoiceLine.create({
+        data: {
+          invoiceId: currInv.id,
+          serviceType: 'OPENING',
+          description: 'Imported Pending Balance',
+          amountPaise: newOpening,
+        },
+      });
+    }
+  };
 
   await prisma.$transaction(async (tx) => {
     for (const r of rows) {
@@ -423,50 +590,88 @@ router.post('/import/commit', requireAuth, requireRole('OWNER'), async (req: Aut
         continue;
       }
 
+      const cableEnabled =
+        importServiceMode === 'INTERNET' ? false : importServiceMode === 'CABLE' ? true : Boolean(r.cableEnabled);
+      const internetEnabled =
+        importServiceMode === 'CABLE' ? false : importServiceMode === 'INTERNET' ? true : Boolean(r.internetEnabled);
+      const cableChargePaise = cableEnabled ? rupeesToPaise(r.cableChargeRupees || 0) : 0;
+      const internetChargePaise = internetEnabled ? rupeesToPaise(r.internetChargeRupees || 0) : 0;
+      const pendingPaise = rupeesToPaise(r.openingBalanceRupees || 0);
+      const pendingMonths = Math.min(24, Math.max(0, Math.floor(Number(r.pendingMonths || 0))));
+      const scopeLabel: 'CABLE' | 'INTERNET' | 'COMBINED' =
+        importServiceMode === 'CABLE' ? 'CABLE' : importServiceMode === 'INTERNET' ? 'INTERNET' : 'COMBINED';
+
       let code = String(r.customerCode || '').trim().toUpperCase();
+      const matchedExistingId: number | null =
+        typeof r.existingCustomerId === 'number' && r.existingCustomerId > 0
+          ? r.existingCustomerId
+          : code && existingCodes.has(code)
+          ? existingCodes.get(code)!
+          : null;
+
+      if (matchedExistingId) {
+        if (!updateExistingPending) {
+          duplicates++;
+          continue;
+        }
+        const existingCust = await tx.customer.findUnique({ where: { id: matchedExistingId } });
+        if (!existingCust || existingCust.isDeleted) {
+          invalid++;
+          continue;
+        }
+        const monthlyRate =
+          (existingCust.cableEnabled ? existingCust.cableChargePaise : 0) +
+          (existingCust.internetEnabled ? existingCust.internetChargePaise : 0);
+        await applyPendingImportToCustomerTx(
+          tx,
+          existingCust.id,
+          monthlyRate || cableChargePaise + internetChargePaise,
+          pendingPaise,
+          pendingMonths,
+          scopeLabel
+        );
+        updatedExisting++;
+        continue;
+      }
+
       if (!code) {
         while (existingCodes.has(`${prefix}${String(nextSeq).padStart(4, '0')}`.toUpperCase())) {
           nextSeq++;
         }
         code = `${prefix}${String(nextSeq++).padStart(4, '0')}`;
-      } else if (existingCodes.has(code)) {
-        duplicates++;
-        continue;
       }
-      existingCodes.add(code);
-
-      const cableEnabled =
-        importServiceMode === 'INTERNET' ? false : importServiceMode === 'CABLE' ? true : Boolean(r.cableEnabled);
-      const internetEnabled =
-        importServiceMode === 'CABLE' ? false : importServiceMode === 'INTERNET' ? true : Boolean(r.internetEnabled);
+      existingCodes.set(code, -1);
 
       const consented = Boolean(r.whatsappConsent);
       const consentNow = new Date();
+      // If multiple pending months were imported as prior-month invoices, keep customer openingBalancePaise=0 so currMonth isn't double counted
+      const customerOpeningPaise = pendingMonths > 1 ? 0 : pendingPaise;
       const created = await tx.customer.create({
         data: {
           customerCode: code,
-          name: String(r.name).trim(),
+          name: cleanName,
           mobile: mobileVal,
           alternateMobile: r.alternateMobile ? String(r.alternateMobile).trim() : null,
           address: String(r.address || 'Address Not Provided').trim(),
           area: String(r.area || 'General').trim(),
           status: ['ACTIVE', 'INACTIVE', 'SUSPENDED', 'DISCONNECTED'].includes(r.status) ? r.status : 'ACTIVE',
           cableEnabled,
-          cableChargePaise: cableEnabled ? rupeesToPaise(r.cableChargeRupees || 0) : 0,
+          cableChargePaise,
           cableConnectionNo: cableEnabled ? r.cableConnectionNo || null : null,
           setTopBoxNo: cableEnabled ? r.setTopBoxNo || null : null,
           internetEnabled,
-          internetChargePaise: internetEnabled ? rupeesToPaise(r.internetChargeRupees || 0) : 0,
+          internetChargePaise,
           internetUsername: internetEnabled ? r.internetUsername || null : null,
           internetPlanName: internetEnabled ? r.internetPlanName || null : null,
           internetSpeed: internetEnabled ? r.internetSpeed || null : null,
-          openingBalancePaise: rupeesToPaise(r.openingBalanceRupees || 0),
+          openingBalancePaise: customerOpeningPaise,
           whatsappConsent: consented,
           whatsappConsentAt: consented ? consentNow : null,
           whatsappConsentSource: consented ? 'EXCEL_IMPORT' : null,
           remarks: r.remarks || null,
         },
       });
+      existingCodes.set(code, created.id);
 
       if (consented) {
         await recordCustomerConsentChange(tx, {
@@ -478,7 +683,14 @@ router.post('/import/commit', requireAuth, requireRole('OWNER'), async (req: Aut
         });
       }
 
-      await ensureMonthlyInvoiceForCustomer(tx, created.id, currMonth);
+      await applyPendingImportToCustomerTx(
+        tx,
+        created.id,
+        cableChargePaise + internetChargePaise,
+        pendingPaise,
+        pendingMonths,
+        scopeLabel
+      );
       imported++;
     }
 
@@ -489,19 +701,19 @@ router.post('/import/commit', requireAuth, requireRole('OWNER'), async (req: Aut
         actionType: 'CUSTOMERS_IMPORTED',
         entityType: 'Customer',
         entityId: 'BULK_IMPORT',
-        newData: { total: rows.length, imported, skipped, duplicates, invalid },
+        newData: { total: rows.length, imported, updatedExisting, skipped, duplicates, invalid },
         ipAddress: req.ip,
       },
       tx as unknown as ReturnType<typeof getPrisma>
     );
   });
 
-  if (imported > 0) {
+  if (imported > 0 || updatedExisting > 0) {
     await enqueueGoogleSheetsSync({
       eventType: 'FULL_SYNC',
       entityType: 'Customer',
       entityId: 'BULK_IMPORT',
-      reason: `Bulk imported ${imported} customers`,
+      reason: `Bulk imported ${imported} new and updated ${updatedExisting} customers`,
     });
   }
 
@@ -509,6 +721,7 @@ router.post('/import/commit', requireAuth, requireRole('OWNER'), async (req: Aut
     summary: {
       totalRows: rows.length,
       imported,
+      updatedExisting,
       skipped,
       duplicates,
       invalid,
@@ -523,7 +736,7 @@ router.get('/', requireAuth, async (req, res) => {
   const area = String(req.query.area || 'ALL');
   const status = String(req.query.status || 'ALL');
   const page = Math.max(1, Number(req.query.page || 1));
-  const pageSize = Math.min(250, Math.max(10, Number(req.query.pageSize || 25)));
+  const pageSize = Math.min(1000, Math.max(10, Number(req.query.pageSize || 25)));
   const currMonth = getISTParts().yearMonth;
 
   const baseWhere: Record<string, unknown> = { isDeleted: false };
@@ -603,7 +816,11 @@ router.get('/', requireAuth, async (req, res) => {
           select: {
             customerId: true,
             accountingMonth: true,
+            totalPayablePaise: true,
+            paidAmountPaise: true,
+            creditAppliedPaise: true,
             remainingDuePaise: true,
+            status: true,
           },
         }),
       ])
@@ -620,6 +837,7 @@ router.get('/', requireAuth, async (req, res) => {
   const enriched = customers.map((c) => {
     const inv = c.invoices[0];
     const custUnpaid = unpaidByCust.get(c.id) || [];
+    const pendingMonthsList = buildPendingMonthsList(custUnpaid);
     const creditPaise = c.credits.reduce((s, cr) => s + cr.remainingPaise, 0);
     const monthlyBillPaise = (c.cableEnabled ? c.cableChargePaise : 0) + (c.internetEnabled ? c.internetChargePaise : 0);
     const currentMonthDuePaise = inv ? inv.remainingDuePaise : monthlyBillPaise + c.openingBalancePaise;
@@ -629,6 +847,18 @@ router.get('/', requireAuth, async (req, res) => {
         : inv
         ? inv.remainingDuePaise
         : monthlyBillPaise + c.openingBalancePaise;
+
+    if (!inv && custUnpaid.length === 0 && cumulativeOutstandingPaise > 0) {
+      pendingMonthsList.push({
+        accountingMonth: currMonth,
+        monthLabel: formatMonthLabel(currMonth),
+        totalPayablePaise: cumulativeOutstandingPaise,
+        paidAmountPaise: 0,
+        remainingDuePaise: cumulativeOutstandingPaise,
+        status: 'UNPAID',
+      });
+    }
+
     const paidAmountPaise = inv ? inv.paidAmountPaise : 0;
     const totalPayablePaise = inv ? inv.totalPayablePaise : monthlyBillPaise + c.openingBalancePaise;
     const prevPay = latestPayMap.get(c.id);
@@ -642,11 +872,12 @@ router.get('/', requireAuth, async (req, res) => {
       paidAmountPaise,
       currentMonthDuePaise,
       remainingDuePaise: cumulativeOutstandingPaise,
-      pendingMonthsCount: custUnpaid.length,
-      oldestUnpaidMonth: custUnpaid[0]?.accountingMonth ?? null,
+      pendingMonthsCount: pendingMonthsList.length,
+      pendingMonthsList,
+      oldestUnpaidMonth: pendingMonthsList[0]?.accountingMonth ?? null,
       creditPaise,
       invoiceStatus:
-        custUnpaid.length > 1 && cumulativeOutstandingPaise > 0
+        pendingMonthsList.length > 1 && cumulativeOutstandingPaise > 0
           ? 'OVERDUE'
           : inv?.status || (cumulativeOutstandingPaise === 0 ? 'PAID' : 'UNPAID'),
       previousPayment: prevPay
