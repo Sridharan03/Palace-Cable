@@ -42,7 +42,15 @@ router.get('/monthly', requireAuth, requireRole('OWNER'), async (req, res) => {
     }),
   ]);
 
-  const invMap = new Map(invoices.map((i) => [i.customerId, i]));
+  const currentIstMonth = getISTParts().yearMonth;
+  const isPastMonth = month < currentIstMonth;
+
+  const invListMap = new Map<number, typeof invoices>();
+  for (const inv of invoices) {
+    const arr = invListMap.get(inv.customerId) || [];
+    arr.push(inv);
+    invListMap.set(inv.customerId, arr);
+  }
   const allInvMap = new Map<number, typeof allInvoicesUpToMonth>();
   for (const i of allInvoicesUpToMonth) {
     const arr = allInvMap.get(i.customerId) || [];
@@ -51,9 +59,21 @@ router.get('/monthly', requireAuth, requireRole('OWNER'), async (req, res) => {
   }
   const creditMap = new Map(credits.map((c) => [c.customerId, c._sum.remainingPaise || 0]));
 
+  const matchesInvoiceScope = (inv: (typeof invoices)[number], svc: 'ALL' | 'CABLE' | 'INTERNET') => {
+    if (svc === 'ALL') return true;
+    const explicit = inv.historicalServiceType || (inv.serviceScope !== 'COMBINED' ? inv.serviceScope : null);
+    if (explicit) return explicit === svc;
+    return true;
+  };
+
   let rows = customers.map((c) => {
-    const inv = invMap.get(c.id);
-    const custAll = allInvMap.get(c.id) || [];
+    const custMonthAll = invListMap.get(c.id) || [];
+    const custMonthScoped = custMonthAll.filter((inv) => matchesInvoiceScope(inv, service));
+    const custAllRaw = allInvMap.get(c.id) || [];
+    const custAll = custAllRaw.filter((inv) => matchesInvoiceScope(inv, service));
+    const hasMonthInv = custMonthScoped.length > 0;
+    const primaryInv = custMonthScoped[0];
+
     const priorUnpaidPaise = custAll
       .filter((i) => i.accountingMonth < month && i.remainingDuePaise > 0)
       .reduce((s, i) => s + i.remainingDuePaise, 0);
@@ -61,16 +81,45 @@ router.get('/monthly', requireAuth, requireRole('OWNER'), async (req, res) => {
       .filter((i) => i.remainingDuePaise > 0)
       .reduce((s, i) => s + i.remainingDuePaise, 0);
     const creditBalancePaise = creditMap.get(c.id) || 0;
-    const cable = inv ? inv.cableChargePaise : (c.status === 'ACTIVE' && c.cableEnabled ? c.cableChargePaise : 0);
-    const internet = inv ? inv.internetChargePaise : (c.status === 'ACTIVE' && c.internetEnabled ? c.internetChargePaise : 0);
-    const opening = priorUnpaidPaise + (inv ? inv.openingBalancePaise : custAll.length === 0 ? c.openingBalancePaise : 0);
-    const adj = inv ? inv.adjustmentPaise : 0;
-    const currentBill = inv ? inv.currentBillPaise : cable + internet;
+
+    const cable = hasMonthInv
+      ? custMonthScoped.reduce((s, i) => s + i.cableChargePaise, 0)
+      : !isPastMonth && c.status === 'ACTIVE' && c.cableEnabled
+      ? c.cableChargePaise
+      : 0;
+    const internet = hasMonthInv
+      ? custMonthScoped.reduce((s, i) => s + i.internetChargePaise, 0)
+      : !isPastMonth && c.status === 'ACTIVE' && c.internetEnabled
+      ? c.internetChargePaise
+      : 0;
+    const opening =
+      priorUnpaidPaise +
+      (hasMonthInv
+        ? custMonthScoped.reduce((s, i) => s + i.openingBalancePaise, 0)
+        : !isPastMonth && custAll.length === 0
+        ? c.openingBalancePaise
+        : 0);
+    const adj = hasMonthInv ? custMonthScoped.reduce((s, i) => s + i.adjustmentPaise, 0) : 0;
+    const currentBill = hasMonthInv
+      ? custMonthScoped.reduce((s, i) => s + i.currentBillPaise, 0)
+      : cable + internet;
     const totalPayable = opening + currentBill;
-    const totalPaid = inv ? inv.paidAmountPaise + inv.creditAppliedPaise : 0;
-    const remainingDue = inv || custAll.length > 0 ? cumulativeDuePaise : totalPayable;
-    const status = inv
-      ? computeInvoiceStatus(remainingDue, totalPaid, inv.creditAppliedPaise, inv.dueDate, creditBalancePaise > 0)
+    const totalPaid = hasMonthInv
+      ? custMonthScoped.reduce((s, i) => s + i.paidAmountPaise + i.creditAppliedPaise, 0)
+      : 0;
+    const totalCreditApplied = hasMonthInv
+      ? custMonthScoped.reduce((s, i) => s + i.creditAppliedPaise, 0)
+      : 0;
+    const currentMonthDue = hasMonthInv
+      ? custMonthScoped.reduce((s, i) => s + i.remainingDuePaise, 0)
+      : currentBill;
+    const remainingDue = hasMonthInv || custAll.length > 0 ? cumulativeDuePaise : totalPayable;
+
+    const allDeactivated = hasMonthInv && custMonthScoped.every((i) => i.isDeactivatedInHistory);
+    const status = allDeactivated
+      ? 'DEACTIVATED'
+      : hasMonthInv
+      ? computeInvoiceStatus(remainingDue, totalPaid, totalCreditApplied, primaryInv.dueDate, creditBalancePaise > 0)
       : remainingDue === 0
       ? 'PAID'
       : 'UNPAID';
@@ -87,8 +136,11 @@ router.get('/monthly', requireAuth, requireRole('OWNER'), async (req, res) => {
       setTopBoxNo: c.setTopBoxNo,
       internetPlanName: c.internetPlanName,
       internetUsername: c.internetUsername,
-      invoiceId: inv?.id ?? null,
-      invoiceNumber: inv?.invoiceNumber ?? null,
+      invoiceId: primaryInv?.id ?? null,
+      invoiceNumber:
+        custMonthScoped.length > 1
+          ? custMonthScoped.map((i) => i.invoiceNumber).join(' + ')
+          : primaryInv?.invoiceNumber ?? null,
       openingBalancePaise: opening,
       priorUnpaidPaise,
       cableChargePaise: cable,
@@ -97,12 +149,12 @@ router.get('/monthly', requireAuth, requireRole('OWNER'), async (req, res) => {
       currentBillPaise: currentBill,
       totalPayablePaise: totalPayable,
       totalPaidPaise: totalPaid,
-      currentMonthDuePaise: inv?.remainingDuePaise ?? currentBill,
+      currentMonthDuePaise: currentMonthDue,
       remainingDuePaise: remainingDue,
       pendingMonthsCount: custAll.filter((i) => i.remainingDuePaise > 0).length,
       creditBalancePaise,
       status,
-      isFinalized: inv?.isFinalized ?? false,
+      isFinalized: hasMonthInv && custMonthScoped.every((i) => i.isFinalized),
     };
   });
 
@@ -123,14 +175,14 @@ router.get('/monthly', requireAuth, requireRole('OWNER'), async (req, res) => {
 
   const counts = {
     all: rows.length,
-    cable: rows.filter((r) => r.cableEnabled).length,
-    internet: rows.filter((r) => r.internetEnabled).length,
+    cable: rows.filter((r) => r.cableEnabled || r.cableChargePaise > 0).length,
+    internet: rows.filter((r) => r.internetEnabled || r.internetChargePaise > 0).length,
   };
 
   if (service === 'CABLE') {
-    rows = rows.filter((r) => r.cableEnabled);
+    rows = rows.filter((r) => r.cableEnabled || r.cableChargePaise > 0);
   } else if (service === 'INTERNET') {
-    rows = rows.filter((r) => r.internetEnabled);
+    rows = rows.filter((r) => r.internetEnabled || r.internetChargePaise > 0);
   }
 
   return res.json({
@@ -149,6 +201,282 @@ router.get('/monthly', requireAuth, requireRole('OWNER'), async (req, res) => {
       remainingPaise: rows.reduce((s, r) => s + r.remainingDuePaise, 0),
       creditPaise: rows.reduce((s, r) => s + r.creditBalancePaise, 0),
     },
+  });
+});
+
+router.get('/previous-months', requireAuth, requireRole('OWNER'), async (req, res) => {
+  const prisma = getPrisma();
+  const currMonth = getISTParts().yearMonth;
+  const monthFilter = String(req.query.month || 'ALL').trim();
+  const serviceRaw = String(req.query.service || 'ALL').toUpperCase();
+  const service = serviceRaw === 'CABLE' || serviceRaw === 'INTERNET' ? serviceRaw : 'ALL';
+  const statusFilter = String(req.query.status || 'ALL').toUpperCase();
+  const collectorFilter = String(req.query.collector || 'ALL').toUpperCase();
+  const search = String(req.query.search || '').trim().toLowerCase();
+
+  const [invoices, batches] = await Promise.all([
+    prisma.invoice.findMany({
+      where: {
+        accountingMonth: { lt: currMonth },
+        customer: { isDeleted: false },
+      },
+      include: {
+        customer: {
+          select: {
+            id: true,
+            customerCode: true,
+            name: true,
+            mobile: true,
+            area: true,
+            status: true,
+            cableEnabled: true,
+            internetEnabled: true,
+            setTopBoxNo: true,
+            internetPlanName: true,
+            internetUsername: true,
+          },
+        },
+        historicalBatch: {
+          select: {
+            id: true,
+            batchCode: true,
+            sourceType: true,
+          },
+        },
+      },
+      orderBy: [{ accountingMonth: 'asc' }, { customer: { customerCode: 'asc' } }],
+    }),
+    prisma.historicalImportBatch.findMany({
+      orderBy: { createdAt: 'desc' },
+      take: 20,
+      select: {
+        id: true,
+        batchCode: true,
+        sourceType: true,
+        serviceType: true,
+        status: true,
+        totalCustomerRows: true,
+        matchedCustomers: true,
+        unmatchedCustomers: true,
+        manualReviewCount: true,
+        importedCount: true,
+        totalImportedPaise: true,
+        totalOutstandingPaise: true,
+        createdAt: true,
+        approvedAt: true,
+      },
+    }),
+  ]);
+
+  const DEFAULT_PREV_MONTHS = ['2026-06', '2026-07', '2026-08', '2026-09', '2026-10', '2026-11'];
+  const monthSet = new Set<string>(DEFAULT_PREV_MONTHS.filter((m) => m < currMonth));
+  for (const inv of invoices) {
+    monthSet.add(inv.accountingMonth);
+  }
+  const orderedMonths = Array.from(monthSet).sort();
+
+  const getInvServiceType = (inv: (typeof invoices)[number]): 'CABLE' | 'INTERNET' | 'COMBINED' => {
+    if (inv.historicalServiceType === 'CABLE' || inv.serviceScope === 'CABLE') return 'CABLE';
+    if (inv.historicalServiceType === 'INTERNET' || inv.serviceScope === 'INTERNET') return 'INTERNET';
+    if (inv.cableChargePaise > 0 && inv.internetChargePaise === 0) return 'CABLE';
+    if (inv.internetChargePaise > 0 && inv.cableChargePaise === 0) return 'INTERNET';
+    return 'COMBINED';
+  };
+
+  const monthsSummary = orderedMonths.map((m) => {
+    const mInvs = invoices.filter((i) => i.accountingMonth === m);
+    let cablePaidPaise = 0;
+    let cableUnpaidPaise = 0;
+    let cableBilledPaise = 0;
+    let cablePaidCount = 0;
+    let cableUnpaidCount = 0;
+    let internetPaidPaise = 0;
+    let internetUnpaidPaise = 0;
+    let internetBilledPaise = 0;
+    let internetPaidCount = 0;
+    let internetUnpaidCount = 0;
+    let paidCount = 0;
+    let unpaidCount = 0;
+    let partialCount = 0;
+    let deactivatedCount = 0;
+    let balajiPaidPaise = 0;
+    let nitheeshPaidPaise = 0;
+
+    for (const inv of mInvs) {
+      const svc = getInvServiceType(inv);
+      const paid = inv.paidAmountPaise + inv.creditAppliedPaise;
+      const due = inv.remainingDuePaise;
+
+      if (inv.isDeactivatedInHistory) {
+        deactivatedCount += 1;
+      } else if (due === 0 && paid > 0) {
+        paidCount += 1;
+      } else if (paid > 0 && due > 0) {
+        partialCount += 1;
+        unpaidCount += 1;
+      } else if (due > 0) {
+        unpaidCount += 1;
+      }
+
+      if (inv.collectorTag === 'B') balajiPaidPaise += paid;
+      else if (inv.collectorTag === 'N') nitheeshPaidPaise += paid;
+
+      if (svc === 'CABLE') {
+        cableBilledPaise += inv.currentBillPaise;
+        cablePaidPaise += paid;
+        cableUnpaidPaise += due;
+        if (!inv.isDeactivatedInHistory) {
+          if (due === 0 && paid > 0) cablePaidCount += 1;
+          else if (due > 0) cableUnpaidCount += 1;
+        }
+      } else if (svc === 'INTERNET') {
+        internetBilledPaise += inv.currentBillPaise;
+        internetPaidPaise += paid;
+        internetUnpaidPaise += due;
+        if (!inv.isDeactivatedInHistory) {
+          if (due === 0 && paid > 0) internetPaidCount += 1;
+          else if (due > 0) internetUnpaidCount += 1;
+        }
+      } else {
+        // COMBINED fallback split proportionally
+        const totSub = inv.cableChargePaise + inv.internetChargePaise;
+        cableBilledPaise += inv.cableChargePaise;
+        internetBilledPaise += inv.internetChargePaise;
+        const cPaid = totSub > 0 ? Math.round((paid * inv.cableChargePaise) / totSub) : paid;
+        const cDue = totSub > 0 ? Math.round((due * inv.cableChargePaise) / totSub) : due;
+        cablePaidPaise += cPaid;
+        internetPaidPaise += paid - cPaid;
+        cableUnpaidPaise += cDue;
+        internetUnpaidPaise += due - cDue;
+      }
+    }
+
+    const totalBilledPaise = mInvs.reduce((s, i) => s + i.currentBillPaise, 0);
+    const totalPaidPaise = mInvs.reduce((s, i) => s + i.paidAmountPaise + i.creditAppliedPaise, 0);
+    const totalUnpaidPaise = mInvs.reduce((s, i) => s + i.remainingDuePaise, 0);
+    const lbl = formatMonthLabel(m);
+
+    return {
+      accountingMonth: m,
+      monthLabel: lbl,
+      shortLabel: `${lbl.split(' ')[0].slice(0, 3)} ${m.slice(0, 4)}`,
+      cableAllowed: m >= '2026-08',
+      cableBilledPaise,
+      cablePaidPaise,
+      cableUnpaidPaise,
+      cablePaidCount,
+      cableUnpaidCount,
+      internetBilledPaise,
+      internetPaidPaise,
+      internetUnpaidPaise,
+      internetPaidCount,
+      internetUnpaidCount,
+      totalBilledPaise,
+      totalPaidPaise,
+      totalUnpaidPaise,
+      paidCount,
+      unpaidCount,
+      partialCount,
+      deactivatedCount,
+      billCount: mInvs.length,
+      balajiPaidPaise,
+      nitheeshPaidPaise,
+    };
+  });
+
+  let filtered = invoices.map((inv) => {
+    const svcType = getInvServiceType(inv);
+    const paidTotal = inv.paidAmountPaise + inv.creditAppliedPaise;
+    const computedStatus = inv.isDeactivatedInHistory
+      ? 'DEACTIVATED'
+      : inv.remainingDuePaise === 0 && paidTotal > 0
+      ? 'PAID'
+      : paidTotal > 0 && inv.remainingDuePaise > 0
+      ? 'PARTIAL'
+      : inv.remainingDuePaise > 0
+      ? 'UNPAID'
+      : inv.status;
+
+    return {
+      invoiceId: inv.id,
+      invoiceNumber: inv.invoiceNumber,
+      customerId: inv.customerId,
+      customerCode: inv.customer.customerCode,
+      customerName: inv.customer.name,
+      mobile: inv.customer.mobile,
+      area: inv.customer.area,
+      setTopBoxNo: inv.customer.setTopBoxNo,
+      internetPlanName: inv.customer.internetPlanName,
+      internetUsername: inv.customer.internetUsername,
+      accountingMonth: inv.accountingMonth,
+      monthLabel: formatMonthLabel(inv.accountingMonth),
+      serviceType: svcType,
+      cableChargePaise: inv.cableChargePaise,
+      internetChargePaise: inv.internetChargePaise,
+      currentBillPaise: inv.currentBillPaise,
+      paidAmountPaise: paidTotal,
+      remainingDuePaise: inv.remainingDuePaise,
+      status: computedStatus,
+      isHistorical: inv.isHistorical,
+      isDeactivatedInHistory: inv.isDeactivatedInHistory,
+      collectorTag: inv.collectorTag,
+      collectorName: inv.collectorName,
+      amountSource: inv.amountSource,
+      historicalSource: inv.historicalSource,
+      batchCode: inv.historicalBatch?.batchCode ?? null,
+      historicalImportedAt: inv.historicalImportedAt,
+    };
+  });
+
+  if (monthFilter !== 'ALL' && /^\d{4}-\d{2}$/.test(monthFilter)) {
+    filtered = filtered.filter((r) => r.accountingMonth === monthFilter);
+  }
+  if (service !== 'ALL') {
+    filtered = filtered.filter((r) => r.serviceType === service || (r.serviceType === 'COMBINED' && (service === 'CABLE' ? r.cableChargePaise > 0 : r.internetChargePaise > 0)));
+  }
+  if (statusFilter !== 'ALL') {
+    filtered = filtered.filter((r) => r.status === statusFilter);
+  }
+  if (collectorFilter === 'B' || collectorFilter === 'N') {
+    filtered = filtered.filter((r) => r.collectorTag === collectorFilter);
+  } else if (collectorFilter === 'UNASSIGNED') {
+    filtered = filtered.filter((r) => !r.collectorTag);
+  }
+  if (search) {
+    filtered = filtered.filter(
+      (r) =>
+        r.customerName.toLowerCase().includes(search) ||
+        r.customerCode.toLowerCase().includes(search) ||
+        r.mobile.includes(search) ||
+        r.area.toLowerCase().includes(search) ||
+        r.invoiceNumber.toLowerCase().includes(search) ||
+        (r.setTopBoxNo || '').toLowerCase().includes(search) ||
+        (r.internetUsername || '').toLowerCase().includes(search)
+    );
+  }
+
+  const totals = {
+    rowCount: filtered.length,
+    billedPaise: filtered.reduce((s, r) => s + r.currentBillPaise, 0),
+    paidPaise: filtered.reduce((s, r) => s + r.paidAmountPaise, 0),
+    remainingPaise: filtered.reduce((s, r) => s + r.remainingDuePaise, 0),
+    cablePaidPaise: filtered.filter((r) => r.serviceType === 'CABLE').reduce((s, r) => s + r.paidAmountPaise, 0),
+    cableDuePaise: filtered.filter((r) => r.serviceType === 'CABLE').reduce((s, r) => s + r.remainingDuePaise, 0),
+    internetPaidPaise: filtered.filter((r) => r.serviceType === 'INTERNET').reduce((s, r) => s + r.paidAmountPaise, 0),
+    internetDuePaise: filtered.filter((r) => r.serviceType === 'INTERNET').reduce((s, r) => s + r.remainingDuePaise, 0),
+    balajiPaidPaise: filtered.filter((r) => r.collectorTag === 'B').reduce((s, r) => s + r.paidAmountPaise, 0),
+    nitheeshPaidPaise: filtered.filter((r) => r.collectorTag === 'N').reduce((s, r) => s + r.paidAmountPaise, 0),
+    paidCount: filtered.filter((r) => r.status === 'PAID').length,
+    unpaidCount: filtered.filter((r) => r.status === 'UNPAID' || r.status === 'PARTIAL').length,
+    deactivatedCount: filtered.filter((r) => r.status === 'DEACTIVATED').length,
+  };
+
+  return res.json({
+    currentMonth: currMonth,
+    monthsSummary,
+    rows: filtered,
+    totals,
+    batches,
   });
 });
 

@@ -427,14 +427,23 @@ export const HistoricalImportPage: React.FC<{ onNavigate: (route: string) => voi
             Read-only Google Sheets sync &amp; Excel/CSV preview before importing historical Cable (Aug–Nov) &amp; Internet (Jun–Nov) accounts.
           </p>
         </div>
-        <button
-          type="button"
-          onClick={() => onNavigate('/owner/reports')}
-          className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer"
-        >
-          <FileSpreadsheet className="w-4 h-4 text-emerald-700" />
-          Open Historical Reports &amp; Excel
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => onNavigate('/owner/previous-monthly-accounts')}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-blue-700 bg-blue-50 border border-blue-200 rounded-lg hover:bg-blue-100 cursor-pointer"
+          >
+            Open Previous Monthly Accounts
+          </button>
+          <button
+            type="button"
+            onClick={() => onNavigate('/owner/reports')}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer"
+          >
+            <FileSpreadsheet className="w-4 h-4 text-emerald-700" />
+            Open Historical Reports &amp; Excel
+          </button>
+        </div>
       </div>
 
       {/* Google Service Account Status Banner */}
@@ -443,20 +452,20 @@ export const HistoricalImportPage: React.FC<{ onNavigate: (route: string) => voi
           className={`rounded-xl border px-4 py-3 text-xs flex flex-wrap items-center justify-between gap-3 ${
             sourcesInfo.googleAuth.configured
               ? 'bg-emerald-50/70 border-emerald-200 text-emerald-900'
-              : 'bg-amber-50/80 border-amber-200 text-amber-950'
+              : 'bg-blue-50/70 border-blue-200 text-slate-800'
           }`}
         >
           <div className="space-y-0.5">
             <p className="font-semibold flex items-center gap-1.5">
-              <ShieldCheck className="w-4 h-4" />
+              <ShieldCheck className="w-4 h-4 text-blue-700" />
               {sourcesInfo.googleAuth.configured
                 ? `Google Sheets Service Account Connected (${sourcesInfo.googleAuth.authMethod}) · Read-Only Scope`
-                : 'Google Sheets Service Account Credentials Not Configured on Server'}
+                : 'Google Sheets Read-Only Link Mode Active (Public Link / Upload Supported)'}
             </p>
             <p className="text-[11px] opacity-90">
               {sourcesInfo.googleAuth.configured
                 ? `Using read-only access (${sourcesInfo.googleAuth.readOnlyScope}). Share both Google Sheets as Viewer with ${sourcesInfo.googleAuth.serviceAccountEmail || 'the service account email'}. Source sheets are never modified.`
-                : 'Set GOOGLE_SERVICE_ACCOUNT_EMAIL & GOOGLE_PRIVATE_KEY (or GOOGLE_APPLICATION_CREDENTIALS JSON file path) in Render/server .env to fetch directly from Google Sheets, or upload exported .xlsx / .csv files below.'}
+                : 'Sheets shared as "Anyone with the link → Viewer" load directly via Refresh & Preview below. For private sheets, configure GOOGLE_SERVICE_ACCOUNT_EMAIL & GOOGLE_PRIVATE_KEY on the server or upload exported .xlsx / .csv files.'}
             </p>
           </div>
           <span className="font-mono text-[11px] font-semibold">Read-Only Preview Mode</span>

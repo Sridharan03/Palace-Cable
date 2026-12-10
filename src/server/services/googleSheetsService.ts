@@ -114,6 +114,96 @@ export interface HistoricalSheetReadResult {
   readOnly: true;
 }
 
+function parseCsvTextToGrid(csvText: string): string[][] {
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let cell = '';
+  let inQuotes = false;
+  const text = csvText.replace(/^\uFEFF/, '');
+
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (text[i + 1] === '"') {
+          cell += '"';
+          i++;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        cell += ch;
+      }
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ',') {
+      row.push(cell.trim());
+      cell = '';
+    } else if (ch === '\r') {
+      if (text[i + 1] === '\n') i++;
+      row.push(cell.trim());
+      if (row.some((c) => c.length > 0)) rows.push(row);
+      row = [];
+      cell = '';
+    } else if (ch === '\n') {
+      row.push(cell.trim());
+      if (row.some((c) => c.length > 0)) rows.push(row);
+      row = [];
+      cell = '';
+    } else {
+      cell += ch;
+    }
+  }
+  row.push(cell.trim());
+  if (row.some((c) => c.length > 0)) rows.push(row);
+  return rows;
+}
+
+async function fetchPublicGoogleSheetReadOnly(
+  cleanId: string,
+  sheetTabName?: string
+): Promise<HistoricalSheetReadResult> {
+  const url = sheetTabName
+    ? `https://docs.google.com/spreadsheets/d/${encodeURIComponent(cleanId)}/gviz/tq?tqx=out:csv&sheet=${encodeURIComponent(sheetTabName)}`
+    : `https://docs.google.com/spreadsheets/d/${encodeURIComponent(cleanId)}/export?format=csv`;
+
+  const resp = await fetch(url, {
+    method: 'GET',
+    redirect: 'follow',
+    headers: { Accept: 'text/csv,text/plain;q=0.9,*/*;q=0.8' },
+    signal: AbortSignal.timeout(15000),
+  });
+
+  const finalUrl = resp.url || '';
+  const contentType = (resp.headers.get('content-type') || '').toLowerCase();
+  const bodyText = await resp.text();
+
+  const redirectedToLogin =
+    finalUrl.includes('accounts.google.com') ||
+    contentType.includes('text/html') ||
+    /<!doctype html|<html/i.test(bodyText.slice(0, 300));
+
+  if (!resp.ok || redirectedToLogin) {
+    throw new Error(
+      `Google Sheet (${cleanId}) is private or requires service account credentials. Either share the sheet as "Anyone with the link → Viewer" for read-only import, set GOOGLE_SERVICE_ACCOUNT_EMAIL & GOOGLE_PRIVATE_KEY (or GOOGLE_APPLICATION_CREDENTIALS) in .env, or upload the exported .xlsx / .csv file directly.`
+    );
+  }
+
+  const values = parseCsvTextToGrid(bodyText);
+  if (values.length === 0) {
+    throw new Error(`Google Sheet (${cleanId}) returned empty CSV data.`);
+  }
+
+  return {
+    spreadsheetId: cleanId,
+    spreadsheetTitle: `Google Sheet (${cleanId.slice(0, 8)}…)`,
+    sheetTitles: [sheetTabName || 'Sheet1'],
+    selectedTab: sheetTabName || 'Sheet1',
+    values,
+    readOnly: true,
+  };
+}
+
 export async function readHistoricalGoogleSheet(params: {
   spreadsheetId: string;
   sheetTabName?: string;
@@ -146,9 +236,7 @@ export async function readHistoricalGoogleSheet(params: {
   const hasKey = privateKey.length > 50 && privateKey.includes('BEGIN') && privateKey.includes('PRIVATE KEY');
 
   if (!hasEmail || !hasKey) {
-    throw new Error(
-      'Google Sheets service account credentials are not configured on the server. Set GOOGLE_SERVICE_ACCOUNT_EMAIL and GOOGLE_PRIVATE_KEY (or GOOGLE_APPLICATION_CREDENTIALS) in server environment variables, then share both Google Sheets with that service account as Viewer.'
-    );
+    return fetchPublicGoogleSheetReadOnly(cleanId, params.sheetTabName);
   }
 
   const auth = new google.auth.JWT({

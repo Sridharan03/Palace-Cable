@@ -16,7 +16,7 @@ import { ExcelImportWizard } from './pages/owner/ExcelImportWizard.tsx';
 import { HistoricalImportPage } from './pages/owner/HistoricalImportPage.tsx';
 import { ServicePlansPage } from './pages/owner/ServicePlansPage.tsx';
 import { PaymentsRegisterPage } from './pages/owner/PaymentsPages.tsx';
-import { MonthlyAccountsPage, OutstandingPaymentsPage } from './pages/owner/LedgerPages.tsx';
+import { MonthlyAccountsPage, OutstandingPaymentsPage, PreviousMonthlyAccountsPage } from './pages/owner/LedgerPages.tsx';
 import { WorkerMonitoringPage } from './pages/owner/WorkerMonitoringPage.tsx';
 import { ClosingAndReportsPage } from './pages/owner/ClosingAndReportsPage.tsx';
 import { IndianCalendarPage } from './pages/owner/IndianCalendarPage.tsx';
@@ -252,6 +252,20 @@ export default function App() {
       if (pathname === '/owner/monthly-accounts') {
         return (
           <MonthlyAccountsPage
+            initialMonth={searchParams.get('month') || undefined}
+            onNavigate={navigate}
+            onOpenStatement={(customerId, month) =>
+              navigate(`/owner/statement/${customerId}?month=${encodeURIComponent(month)}`)
+            }
+          />
+        );
+      }
+
+      if (pathname === '/owner/previous-monthly-accounts') {
+        return (
+          <PreviousMonthlyAccountsPage
+            initialMonth={searchParams.get('month') || 'ALL'}
+            onNavigate={navigate}
             onOpenStatement={(customerId, month) =>
               navigate(`/owner/statement/${customerId}?month=${encodeURIComponent(month)}`)
             }

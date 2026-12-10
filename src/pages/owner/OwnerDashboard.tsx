@@ -15,7 +15,10 @@ import {
   YAxis,
 } from 'recharts';
 import {
+  AlertTriangle,
+  ArrowRight,
   Calendar,
+  CalendarRange,
   CheckCircle2,
   Clock,
   Database,
@@ -203,6 +206,46 @@ interface OwnerDashboardData {
     m4Plus: number;
     totalOutstandingPaise: number;
   };
+  previousMonthsSummary?: {
+    months: Array<{
+      accountingMonth: string;
+      monthLabel: string;
+      shortLabel: string;
+      cableAllowed: boolean;
+      cableBilledPaise: number;
+      cablePaidPaise: number;
+      cableUnpaidPaise: number;
+      internetBilledPaise: number;
+      internetPaidPaise: number;
+      internetUnpaidPaise: number;
+      totalBilledPaise: number;
+      totalPaidPaise: number;
+      totalUnpaidPaise: number;
+      paidCount: number;
+      unpaidCount: number;
+      partialCount: number;
+      deactivatedCount: number;
+      billsCount: number;
+      balajiPaidPaise: number;
+      nitheeshPaidPaise: number;
+    }>;
+    totalBilledPaise: number;
+    totalPaidPaise: number;
+    totalUnpaidPaise: number;
+    cablePaidPaise: number;
+    cableUnpaidPaise: number;
+    internetPaidPaise: number;
+    internetUnpaidPaise: number;
+    balajiPaidPaise: number;
+    nitheeshPaidPaise: number;
+    paidCount: number;
+    unpaidCount: number;
+    deactivatedCount: number;
+    importedBillsCount: number;
+    pendingBatchesCount: number;
+    completedBatchesCount: number;
+    latestPreviewBatchId: number | null;
+  };
   recentRegistrations: Array<{
     id: number;
     customerCode: string;
@@ -370,6 +413,7 @@ export const OwnerDashboard: React.FC<{
   });
   const upcomingRenewals = data.upcomingRenewals ?? [];
   const recentRegistrations = data.recentRegistrations ?? [];
+  const previousMonthsSummary = data.previousMonthsSummary;
 
   const cableSummary = serviceBreakdown?.cable;
   const internetSummary = serviceBreakdown?.internet;
@@ -1273,6 +1317,194 @@ export const OwnerDashboard: React.FC<{
             </div>
           </div>
         </>
+      )}
+
+      {/* Previous Monthly Accounts (June–November 2026) Dashboard Section */}
+      {previousMonthsSummary && (
+        <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+          <div className="px-5 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-start gap-2.5">
+              <div className="w-8 h-8 rounded-lg bg-blue-50 text-blue-700 flex items-center justify-center shrink-0 mt-0.5">
+                <CalendarRange className="w-4 h-4" />
+              </div>
+              <div>
+                <h2 className="text-sm font-bold text-slate-900">
+                  Previous Monthly Accounts — June–November 2026 ({sectionLabel})
+                </h2>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Cable TV (Aug–Nov 2026) &amp; Internet (Jun–Nov 2026) · {previousMonthsSummary.importedBillsCount} imported bill records ·{' '}
+                  {previousMonthsSummary.completedBatchesCount} completed batch(es)
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => onNavigate('/owner/historical-import')}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer"
+              >
+                <Upload className="w-3.5 h-3.5" />
+                Sync / Import Sheets
+              </button>
+              <button
+                type="button"
+                onClick={() => onNavigate('/owner/previous-monthly-accounts')}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-blue-700 rounded-lg hover:bg-blue-800 cursor-pointer"
+              >
+                Open Previous Monthly Accounts
+                <ArrowRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+
+          {previousMonthsSummary.pendingBatchesCount > 0 && (
+            <div className="mx-5 mt-4 rounded-lg border border-blue-200 bg-blue-50 px-4 py-2.5 text-xs text-slate-800 flex flex-wrap items-center justify-between gap-2">
+              <span>
+                <strong>{previousMonthsSummary.pendingBatchesCount} preview batch(es)</strong> awaiting Owner approval in Historical Import before posting into June–November 2026 accounts.
+              </span>
+              <button
+                type="button"
+                onClick={() => onNavigate('/owner/historical-import')}
+                className="font-semibold text-blue-700 hover:underline cursor-pointer"
+              >
+                Review &amp; Approve →
+              </button>
+            </div>
+          )}
+
+          {previousMonthsSummary.importedBillsCount === 0 && previousMonthsSummary.pendingBatchesCount === 0 && (
+            <div className="mx-5 mt-4 rounded-lg border border-amber-200 bg-amber-50/70 px-4 py-3 text-xs text-amber-950 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                <span>
+                  No June–November 2026 accounts imported yet. Open <strong>Sync / Import Sheets</strong>, click{' '}
+                  <strong>Refresh &amp; Preview Cable Sheet</strong> (or upload Internet/Cable sheets), and approve the preview to populate all 6 previous months here.
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => onNavigate('/owner/historical-import')}
+                className="px-3 py-1.5 text-xs font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 cursor-pointer shrink-0"
+              >
+                Import Google Sheets →
+              </button>
+            </div>
+          )}
+
+          <div className="p-5 space-y-4">
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+              <div className="rounded-lg bg-slate-50 border border-slate-200 p-3">
+                <p className="text-[11px] font-medium text-slate-500">Total Billed (Jun–Nov)</p>
+                <p className="mt-1 text-base font-bold font-mono text-slate-900 tabular-nums">
+                  {formatINR(previousMonthsSummary.totalBilledPaise)}
+                </p>
+              </div>
+              <div className="rounded-lg bg-emerald-50/60 border border-emerald-200 p-3">
+                <p className="text-[11px] font-medium text-emerald-800">Total Collected</p>
+                <p className="mt-1 text-base font-bold font-mono text-emerald-700 tabular-nums">
+                  {formatINR(previousMonthsSummary.totalPaidPaise)}
+                </p>
+              </div>
+              <div className="rounded-lg bg-red-50/60 border border-red-200 p-3">
+                <p className="text-[11px] font-medium text-red-800">Unpaid Carried Forward</p>
+                <p className="mt-1 text-base font-bold font-mono text-red-700 tabular-nums">
+                  {formatINR(previousMonthsSummary.totalUnpaidPaise)}
+                </p>
+              </div>
+              <div className="rounded-lg bg-slate-50 border border-slate-200 p-3">
+                <p className="text-[11px] font-medium text-slate-500">Cable (Aug–Nov)</p>
+                <p className="mt-1 text-xs font-bold font-mono text-slate-900 tabular-nums">
+                  Paid {formatINR(previousMonthsSummary.cablePaidPaise)}
+                </p>
+                <p className="text-[11px] font-mono text-red-700 tabular-nums">
+                  Due {formatINR(previousMonthsSummary.cableUnpaidPaise)}
+                </p>
+              </div>
+              <div className="rounded-lg bg-blue-50/60 border border-blue-200 p-3">
+                <p className="text-[11px] font-medium text-blue-900">Internet (Jun–Nov)</p>
+                <p className="mt-1 text-xs font-bold font-mono text-blue-900 tabular-nums">
+                  Paid {formatINR(previousMonthsSummary.internetPaidPaise)}
+                </p>
+                <p className="text-[11px] font-mono text-red-700 tabular-nums">
+                  Due {formatINR(previousMonthsSummary.internetUnpaidPaise)}
+                </p>
+              </div>
+              <div className="rounded-lg bg-slate-50 border border-slate-200 p-3">
+                <p className="text-[11px] font-medium text-slate-500">Collectors &amp; DA</p>
+                <p className="mt-1 text-[11px] font-mono text-slate-800 tabular-nums">
+                  B: {formatINR(previousMonthsSummary.balajiPaidPaise)}
+                </p>
+                <p className="text-[11px] font-mono text-slate-800 tabular-nums">
+                  N: {formatINR(previousMonthsSummary.nitheeshPaidPaise)} · DA: {previousMonthsSummary.deactivatedCount}
+                </p>
+              </div>
+            </div>
+
+            <div className="overflow-x-auto border border-slate-200 rounded-xl">
+              <table className="w-full text-left text-xs">
+                <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                  <tr>
+                    <th className="px-4 py-2.5 font-semibold">Month</th>
+                    <th className="px-4 py-2.5 font-semibold text-right">Cable Paid / Due</th>
+                    <th className="px-4 py-2.5 font-semibold text-right">Internet Paid / Due</th>
+                    <th className="px-4 py-2.5 font-semibold text-right">Total Collected</th>
+                    <th className="px-4 py-2.5 font-semibold text-right">Unpaid Due</th>
+                    <th className="px-4 py-2.5 font-semibold text-right">Bills (Paid / Unpaid / DA)</th>
+                    <th className="px-4 py-2.5 font-semibold text-right">Drill-Down</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {previousMonthsSummary.months.map((m) => (
+                    <tr
+                      key={m.accountingMonth}
+                      onClick={() => onNavigate(`/owner/previous-monthly-accounts?month=${encodeURIComponent(m.accountingMonth)}`)}
+                      className="hover:bg-slate-50 cursor-pointer"
+                    >
+                      <td className="px-4 py-2.5 font-semibold text-slate-900">{m.monthLabel}</td>
+                      <td className="px-4 py-2.5 text-right font-mono tabular-nums">
+                        {!m.cableAllowed ? (
+                          <span className="text-slate-400">Not included (Aug–Nov)</span>
+                        ) : (
+                          <span>
+                            <span className="text-emerald-700">{formatINR(m.cablePaidPaise)}</span>
+                            <span className="text-slate-400"> / </span>
+                            <span className="text-red-700">{formatINR(m.cableUnpaidPaise)}</span>
+                          </span>
+                        )}
+                      </td>
+                      <td className="px-4 py-2.5 text-right font-mono tabular-nums">
+                        <span className="text-emerald-700">{formatINR(m.internetPaidPaise)}</span>
+                        <span className="text-slate-400"> / </span>
+                        <span className="text-red-700">{formatINR(m.internetUnpaidPaise)}</span>
+                      </td>
+                      <td className="px-4 py-2.5 text-right font-mono font-semibold text-emerald-700 tabular-nums">
+                        {formatINR(m.totalPaidPaise)}
+                      </td>
+                      <td className="px-4 py-2.5 text-right font-mono font-bold text-red-700 tabular-nums">
+                        {formatINR(m.totalUnpaidPaise)}
+                      </td>
+                      <td className="px-4 py-2.5 text-right font-mono text-slate-600 tabular-nums">
+                        {m.billsCount} ({m.paidCount}P / {m.unpaidCount}U / {m.deactivatedCount}DA)
+                      </td>
+                      <td className="px-4 py-2.5 text-right" onClick={(e) => e.stopPropagation()}>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onNavigate(`/owner/previous-monthly-accounts?month=${encodeURIComponent(m.accountingMonth)}`)
+                          }
+                          className="px-2.5 py-1 text-xs font-medium text-blue-700 border border-slate-300 rounded hover:bg-slate-50 cursor-pointer"
+                        >
+                          View Month →
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </section>
       )}
 
       {/* Overdue Customers Section with Pending Month Filters (1 / 2 / 3 / 4+ months) */}

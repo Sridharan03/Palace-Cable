@@ -213,6 +213,8 @@ router.get('/owner', requireAuth, requireRole('OWNER'), async (req: AuthedReques
       sheetsState,
       sheetsPendingCount,
       sheetsFailedCount,
+      allHistoricalInvoices,
+      historicalBatches,
     ] = await Promise.all([
       prisma.customer.findMany({ where: { isDeleted: false } }),
       prisma.invoice.findMany({
@@ -281,6 +283,34 @@ router.get('/owner', requireAuth, requireRole('OWNER'), async (req: AuthedReques
       prisma.googleSheetSyncState.findUnique({ where: { id: 1 } }),
       prisma.googleSheetSyncJob.count({ where: { status: { in: ['PENDING', 'PROCESSING'] } } }),
       prisma.googleSheetSyncJob.count({ where: { status: 'FAILED' } }),
+      prisma.invoice.findMany({
+        where: {
+          accountingMonth: { lt: currMonth },
+          customer: { isDeleted: false },
+        },
+        include: { customer: { select: customerSummarySelect } },
+        orderBy: [{ accountingMonth: 'asc' }, { id: 'asc' }],
+      }),
+      prisma.historicalImportBatch.findMany({
+        orderBy: { createdAt: 'desc' },
+        take: 10,
+        select: {
+          id: true,
+          batchCode: true,
+          sourceType: true,
+          serviceType: true,
+          status: true,
+          totalCustomerRows: true,
+          matchedCustomers: true,
+          unmatchedCustomers: true,
+          manualReviewCount: true,
+          importedCount: true,
+          totalImportedPaise: true,
+          totalOutstandingPaise: true,
+          createdAt: true,
+          approvedAt: true,
+        },
+      }),
     ]);
     markDatabaseConnected();
 
@@ -526,11 +556,157 @@ router.get('/owner', requireAuth, requireRole('OWNER'), async (req: AuthedReques
       }
     }
 
-    // Chart 2: Monthly collections & outstanding (from closings + current month)
+    // Build Previous Monthly Accounts (Jun–Nov 2026) summary honoring active service filter
+    const getHistInvService = (inv: (typeof allHistoricalInvoices)[number]): 'CABLE' | 'INTERNET' | 'COMBINED' => {
+      if (inv.historicalServiceType === 'CABLE' || inv.serviceScope === 'CABLE') return 'CABLE';
+      if (inv.historicalServiceType === 'INTERNET' || inv.serviceScope === 'INTERNET') return 'INTERNET';
+      if (inv.cableChargePaise > 0 && inv.internetChargePaise === 0) return 'CABLE';
+      if (inv.internetChargePaise > 0 && inv.cableChargePaise === 0) return 'INTERNET';
+      return 'COMBINED';
+    };
+
+    const filteredHistInvoices = allHistoricalInvoices.filter((inv) => {
+      if (service === 'ALL') return true;
+      const svc = getHistInvService(inv);
+      if (svc === 'COMBINED') {
+        return service === 'CABLE' ? inv.cableChargePaise > 0 : inv.internetChargePaise > 0;
+      }
+      return svc === service;
+    });
+
+    const histMonthSet = new Set<string>(
+      ['2026-06', '2026-07', '2026-08', '2026-09', '2026-10', '2026-11'].filter((m) => m < currMonth)
+    );
+    for (const inv of allHistoricalInvoices) {
+      histMonthSet.add(inv.accountingMonth);
+    }
+    const orderedHistMonths = Array.from(histMonthSet).sort();
+
+    const histMonthsBreakdown = orderedHistMonths.map((m) => {
+      const mInvs = filteredHistInvoices.filter((i) => i.accountingMonth === m);
+      let cableBilledPaise = 0;
+      let cablePaidPaise = 0;
+      let cableUnpaidPaise = 0;
+      let internetBilledPaise = 0;
+      let internetPaidPaise = 0;
+      let internetUnpaidPaise = 0;
+      let paidCount = 0;
+      let unpaidCount = 0;
+      let partialCount = 0;
+      let deactivatedCount = 0;
+      let balajiPaidPaise = 0;
+      let nitheeshPaidPaise = 0;
+
+      for (const inv of mInvs) {
+        const svc = getHistInvService(inv);
+        const paid = inv.paidAmountPaise + inv.creditAppliedPaise;
+        const due = inv.remainingDuePaise;
+
+        if (inv.isDeactivatedInHistory) {
+          deactivatedCount += 1;
+        } else if (due === 0 && paid > 0) {
+          paidCount += 1;
+        } else if (paid > 0 && due > 0) {
+          partialCount += 1;
+          unpaidCount += 1;
+        } else if (due > 0) {
+          unpaidCount += 1;
+        }
+
+        if (inv.collectorTag === 'B') balajiPaidPaise += paid;
+        else if (inv.collectorTag === 'N') nitheeshPaidPaise += paid;
+
+        if (svc === 'CABLE') {
+          cableBilledPaise += inv.currentBillPaise;
+          cablePaidPaise += paid;
+          cableUnpaidPaise += due;
+        } else if (svc === 'INTERNET') {
+          internetBilledPaise += inv.currentBillPaise;
+          internetPaidPaise += paid;
+          internetUnpaidPaise += due;
+        } else {
+          const totSub = inv.cableChargePaise + inv.internetChargePaise;
+          cableBilledPaise += inv.cableChargePaise;
+          internetBilledPaise += inv.internetChargePaise;
+          const cPaid = totSub > 0 ? Math.round((paid * inv.cableChargePaise) / totSub) : paid;
+          const cDue = totSub > 0 ? Math.round((due * inv.cableChargePaise) / totSub) : due;
+          cablePaidPaise += cPaid;
+          internetPaidPaise += paid - cPaid;
+          cableUnpaidPaise += cDue;
+          internetUnpaidPaise += due - cDue;
+        }
+      }
+
+      const lbl = formatMonthLabel(m);
+      return {
+        accountingMonth: m,
+        monthLabel: lbl,
+        shortLabel: `${lbl.split(' ')[0].slice(0, 3)} ${m.slice(2, 4)}`,
+        cableAllowed: m >= '2026-08',
+        cableBilledPaise,
+        cablePaidPaise,
+        cableUnpaidPaise,
+        internetBilledPaise,
+        internetPaidPaise,
+        internetUnpaidPaise,
+        totalBilledPaise: mInvs.reduce((s, i) => s + i.currentBillPaise, 0),
+        totalPaidPaise: mInvs.reduce((s, i) => s + i.paidAmountPaise + i.creditAppliedPaise, 0),
+        totalUnpaidPaise: mInvs.reduce((s, i) => s + i.remainingDuePaise, 0),
+        paidCount,
+        unpaidCount,
+        partialCount,
+        deactivatedCount,
+        billsCount: mInvs.length,
+        balajiPaidPaise,
+        nitheeshPaidPaise,
+      };
+    });
+
+    const previousMonthsSummary = {
+      months: histMonthsBreakdown,
+      totalBilledPaise: histMonthsBreakdown.reduce((s, m) => s + m.totalBilledPaise, 0),
+      totalPaidPaise: histMonthsBreakdown.reduce((s, m) => s + m.totalPaidPaise, 0),
+      totalUnpaidPaise: histMonthsBreakdown.reduce((s, m) => s + m.totalUnpaidPaise, 0),
+      cablePaidPaise: histMonthsBreakdown.reduce((s, m) => s + m.cablePaidPaise, 0),
+      cableUnpaidPaise: histMonthsBreakdown.reduce((s, m) => s + m.cableUnpaidPaise, 0),
+      internetPaidPaise: histMonthsBreakdown.reduce((s, m) => s + m.internetPaidPaise, 0),
+      internetUnpaidPaise: histMonthsBreakdown.reduce((s, m) => s + m.internetUnpaidPaise, 0),
+      balajiPaidPaise: histMonthsBreakdown.reduce((s, m) => s + m.balajiPaidPaise, 0),
+      nitheeshPaidPaise: histMonthsBreakdown.reduce((s, m) => s + m.nitheeshPaidPaise, 0),
+      paidCount: histMonthsBreakdown.reduce((s, m) => s + m.paidCount, 0),
+      unpaidCount: histMonthsBreakdown.reduce((s, m) => s + m.unpaidCount, 0),
+      deactivatedCount: histMonthsBreakdown.reduce((s, m) => s + m.deactivatedCount, 0),
+      importedBillsCount: filteredHistInvoices.length,
+      pendingBatchesCount: historicalBatches.filter((b) => b.status === 'PREVIEWED').length,
+      completedBatchesCount: historicalBatches.filter((b) => b.status === 'COMPLETED').length,
+      latestPreviewBatchId: historicalBatches.find((b) => b.status === 'PREVIEWED')?.id ?? null,
+      batches: historicalBatches,
+    };
+
+    // Chart 2: Monthly collections & outstanding (historical imported months + closings + current month)
     const monthlyTrend: Array<{ month: string; billed: number; collected: number; outstanding: number }> = [];
+    const closingByMonth = new Map(allClosings.map((cl) => [cl.accountingMonth, cl]));
+    for (const hm of histMonthsBreakdown) {
+      const cl = service === 'ALL' ? closingByMonth.get(hm.accountingMonth) : undefined;
+      if (cl) {
+        monthlyTrend.push({
+          month: hm.shortLabel,
+          billed: Math.round(cl.totalMonthlyBillingPaise / 100),
+          collected: Math.round(cl.totalCollectionsPaise / 100),
+          outstanding: Math.round(cl.totalClosingOutstandingPaise / 100),
+        });
+      } else if (hm.billsCount > 0) {
+        monthlyTrend.push({
+          month: hm.shortLabel,
+          billed: Math.round(hm.totalBilledPaise / 100),
+          collected: Math.round(hm.totalPaidPaise / 100),
+          outstanding: Math.round(hm.totalUnpaidPaise / 100),
+        });
+      }
+    }
     if (service === 'ALL') {
       for (const cl of allClosings) {
-        if (cl.accountingMonth !== currMonth) {
+        if (cl.accountingMonth !== currMonth && !histMonthSet.has(cl.accountingMonth)) {
           monthlyTrend.push({
             month: cl.monthLabel.split(' ')[0].slice(0, 3) + ' ' + cl.accountingMonth.slice(2, 4),
             billed: Math.round(cl.totalMonthlyBillingPaise / 100),
@@ -755,6 +931,7 @@ router.get('/owner', requireAuth, requireRole('OWNER'), async (req: AuthedReques
       pendingCustomers,
       overdueCustomers,
       overdueSummary,
+      previousMonthsSummary,
       recentRegistrations,
       upcomingRenewals,
     });
