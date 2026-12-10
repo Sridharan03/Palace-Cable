@@ -6,7 +6,6 @@ import {
   Loader2,
   RotateCcw,
   Send,
-  Sparkles,
   X,
   AlertCircle,
 } from 'lucide-react';
@@ -244,22 +243,7 @@ export const AIAgentWidget: React.FC<{
 
   return (
     <>
-      {/* Floating launcher button */}
-      {!open && (
-        <button
-          type="button"
-          onClick={() => setOpen(true)}
-          className={`no-print fixed right-5 z-40 inline-flex items-center gap-2.5 px-4 py-3 rounded-xl bg-slate-900 hover:bg-slate-800 text-white shadow-lg border border-slate-700 text-xs font-semibold transition-colors cursor-pointer ${
-            user.role === 'WORKER' ? 'bottom-20 lg:bottom-5' : 'bottom-5'
-          }`}
-          aria-label="Open CableNet AI Assistant"
-        >
-          <Sparkles className="w-4 h-4 text-blue-400" />
-          <span>AI Assistant</span>
-        </button>
-      )}
-
-      {/* Slide-over Assistant Drawer */}
+      {/* Slide-over Assistant Drawer (opened from top header button) */}
       {open && (
         <div className="no-print fixed inset-0 z-50 flex justify-end">
           <div
