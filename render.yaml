@@ -3,7 +3,7 @@ services:
     name: cablenet-manager
     runtime: node
     plan: free
-    buildCommand: npm install --include=dev && npx prisma generate && npm run build
+    buildCommand: bun install --frozen-lockfile && bun run build
     startCommand: npx prisma migrate deploy && npm start
     healthCheckPath: /api/health
     envVars:

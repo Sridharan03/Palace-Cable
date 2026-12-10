@@ -2,7 +2,7 @@ import crypto from 'crypto';
 import type { Prisma } from '@prisma/client';
 import { getPrisma } from '../db.ts';
 import { createNotification, writeAuditLog } from '../audit.ts';
-import { addISTCalendarDays, formatMonthLabel, getISTParts, shiftYearMonth } from '../../shared/date.ts';
+import { addISTCalendarDays, formatMonthLabel, getISTParts } from '../../shared/date.ts';
 
 type Tx = Prisma.TransactionClient;
 
@@ -33,12 +33,12 @@ export function computeInvoiceStatus(
   if (remainingDuePaise <= 0) {
     return 'PAID';
   }
+  if (paidAmountPaise > 0 || creditAppliedPaise > 0) {
+    return 'PARTIAL';
+  }
   const now = new Date();
   if (now > dueDate) {
     return 'OVERDUE';
-  }
-  if (paidAmountPaise > 0 || creditAppliedPaise > 0) {
-    return 'PARTIAL';
   }
   return 'UNPAID';
 }
@@ -66,26 +66,14 @@ export async function ensureMonthlyInvoiceForCustomer(
   const billingDate = new Date(`${accountingMonth}-${String(billingDay).padStart(2, '0')}T09:00:00.000+05:30`);
   const dueDate = new Date(`${accountingMonth}-${String(dueDay).padStart(2, '0')}T23:59:59.000+05:30`);
 
-  // Determine opening balance from previous month invoice or snapshot or customer opening balance
-  const prevMonth = shiftYearMonth(accountingMonth, -1);
-  const prevInvoice = await tx.invoice.findUnique({
-    where: { customerId_accountingMonth: { customerId, accountingMonth: prevMonth } },
+  // Cumulative billing rule: each monthly invoice tracks ONLY that month's charges.
+  // Unpaid prior months stay in their own unpaid Invoice rows (never double-counted into openingBalancePaise).
+  // Customer-level openingBalancePaise is applied ONLY on the customer's very first invoice (when no prior invoice exists).
+  const anyPriorInvoice = await tx.invoice.findFirst({
+    where: { customerId, accountingMonth: { lt: accountingMonth } },
+    select: { id: true },
   });
-
-  let openingBalancePaise = 0;
-  if (prevInvoice) {
-    openingBalancePaise = prevInvoice.remainingDuePaise;
-  } else {
-    const anyPriorInvoice = await tx.invoice.findFirst({
-      where: { customerId, accountingMonth: { lt: accountingMonth } },
-      orderBy: { accountingMonth: 'desc' },
-    });
-    if (anyPriorInvoice) {
-      openingBalancePaise = anyPriorInvoice.remainingDuePaise;
-    } else {
-      openingBalancePaise = customer.openingBalancePaise;
-    }
-  }
+  const openingBalancePaise = anyPriorInvoice ? 0 : customer.openingBalancePaise;
 
   const isActive = customer.status === 'ACTIVE';
   const cableChargePaise = isActive && customer.cableEnabled ? customer.cableChargePaise : 0;
@@ -145,28 +133,40 @@ export async function ensureMonthlyInvoiceForCustomer(
     });
   }
 
-  return tx.invoice.create({
-    data: {
-      invoiceNumber,
-      customerId,
-      accountingMonth,
-      billingDate,
-      dueDate,
-      openingBalancePaise,
-      cableChargePaise,
-      internetChargePaise,
-      adjustmentPaise: 0,
-      currentBillPaise,
-      totalPayablePaise,
-      paidAmountPaise: 0,
-      creditAppliedPaise,
-      remainingDuePaise,
-      status,
-      isFinalized: false,
-      lines: { create: linesData },
-    },
-    include: { lines: true, allocations: true },
-  });
+  try {
+    return await tx.invoice.create({
+      data: {
+        invoiceNumber,
+        customerId,
+        accountingMonth,
+        billingDate,
+        dueDate,
+        openingBalancePaise,
+        cableChargePaise,
+        internetChargePaise,
+        adjustmentPaise: 0,
+        currentBillPaise,
+        totalPayablePaise,
+        paidAmountPaise: 0,
+        creditAppliedPaise,
+        remainingDuePaise,
+        status,
+        isFinalized: false,
+        lines: { create: linesData },
+      },
+      include: { lines: true, allocations: true },
+    });
+  } catch (err) {
+    // Handle concurrent duplicate creation attempts safely via unique (customerId, accountingMonth)
+    if (err && typeof err === 'object' && 'code' in err && (err as { code?: string }).code === 'P2002') {
+      const concurrentExisting = await tx.invoice.findUnique({
+        where: { customerId_accountingMonth: { customerId, accountingMonth } },
+        include: { lines: true, allocations: true },
+      });
+      if (concurrentExisting) return concurrentExisting;
+    }
+    throw err;
+  }
 }
 
 export async function generateMonthlyInvoicesForAllActive(accountingMonth: string) {
@@ -174,16 +174,13 @@ export async function generateMonthlyInvoicesForAllActive(accountingMonth: strin
   const customers = await prisma.customer.findMany({
     where: {
       isDeleted: false,
-      OR: [
-        { status: 'ACTIVE' },
-        { openingBalancePaise: { gt: 0 } },
-        { invoices: { some: { accountingMonth: { lt: accountingMonth }, remainingDuePaise: { gt: 0 } } } },
-      ],
+      status: 'ACTIVE',
     },
     select: { id: true },
   });
 
   let createdCount = 0;
+  let skippedDuplicateCount = 0;
   await prisma.$transaction(
     async (tx) => {
       for (const c of customers) {
@@ -193,12 +190,14 @@ export async function generateMonthlyInvoicesForAllActive(accountingMonth: strin
         if (!existing) {
           await ensureMonthlyInvoiceForCustomer(tx, c.id, accountingMonth);
           createdCount++;
+        } else {
+          skippedDuplicateCount++;
         }
       }
     },
     { maxWait: 10000, timeout: 60000 }
   );
-  return { totalChecked: customers.length, createdCount };
+  return { totalChecked: customers.length, createdCount, skippedDuplicateCount };
 }
 
 export interface RecordPaymentInput {
@@ -282,10 +281,10 @@ async function applyConfirmedPaymentAccountingTx(
     });
   }
 
-  // Allocate payment FIFO across unpaid invoices
+  // Allocate payment FIFO across ALL unpaid invoices (oldest unpaid bill first, including closed prior months)
   const openInvoices = await tx.invoice.findMany({
-    where: { customerId: customer.id, remainingDuePaise: { gt: 0 }, isFinalized: false },
-    orderBy: { accountingMonth: 'asc' },
+    where: { customerId: customer.id, remainingDuePaise: { gt: 0 } },
+    orderBy: [{ accountingMonth: 'asc' }, { id: 'asc' }],
   });
 
   let remainingToAllocate = amountPaise;
@@ -1392,10 +1391,10 @@ export async function flagOrCorrectOrVoidPaymentTx(params: {
       });
     }
 
-    // Allocate new corrected payment
+    // Allocate new corrected payment FIFO across ALL unpaid bills
     const openInvoices = await tx.invoice.findMany({
-      where: { customerId: payment.customerId, remainingDuePaise: { gt: 0 }, isFinalized: false },
-      orderBy: { accountingMonth: 'asc' },
+      where: { customerId: payment.customerId, remainingDuePaise: { gt: 0 } },
+      orderBy: [{ accountingMonth: 'asc' }, { id: 'asc' }],
     });
     let remToAlloc = newAmt;
     for (const inv of openInvoices) {
@@ -1468,22 +1467,67 @@ export async function flagOrCorrectOrVoidPaymentTx(params: {
   return result;
 }
 
-export async function getCustomerCurrentBalance(customerId: number, accountingMonth?: string) {
+export interface CustomerCumulativeSummary {
+  accountingMonth: string;
+  openingBalancePaise: number;
+  priorUnpaidPaise: number;
+  cableChargePaise: number;
+  internetChargePaise: number;
+  adjustmentPaise: number;
+  currentBillPaise: number;
+  totalPayablePaise: number;
+  paidAmountPaise: number;
+  creditAppliedPaise: number;
+  remainingDuePaise: number;
+  cumulativeOutstandingPaise: number;
+  pendingMonthsCount: number;
+  oldestUnpaidMonth: string | null;
+  latestPaymentDate: string | null;
+  totalBilledAllMonthsPaise: number;
+  totalPaidAllMonthsPaise: number;
+  creditBalancePaise: number;
+  status: string;
+}
+
+export async function getCustomerCurrentBalance(
+  customerId: number,
+  accountingMonth?: string
+): Promise<CustomerCumulativeSummary | null> {
   const prisma = getPrisma();
   const month = accountingMonth || getISTParts().yearMonth;
-  const inv = await prisma.invoice.findUnique({
-    where: { customerId_accountingMonth: { customerId, accountingMonth: month } },
-  });
-  const credits = await prisma.customerCredit.aggregate({
-    where: { customerId, remainingPaise: { gt: 0 } },
-    _sum: { remainingPaise: true },
-  });
+  const [cust, allInvoices, credits, latestPayment] = await Promise.all([
+    prisma.customer.findUnique({ where: { id: customerId } }),
+    prisma.invoice.findMany({
+      where: { customerId, accountingMonth: { lte: month } },
+      orderBy: { accountingMonth: 'asc' },
+    }),
+    prisma.customerCredit.aggregate({
+      where: { customerId, remainingPaise: { gt: 0 } },
+      _sum: { remainingPaise: true },
+    }),
+    prisma.payment.findFirst({
+      where: { customerId, status: { in: ['CONFIRMED', 'FLAGGED'] } },
+      orderBy: [{ paymentDate: 'desc' }, { id: 'desc' }],
+      select: { paymentDate: true },
+    }),
+  ]);
+  if (!cust) return null;
+
   const creditBalancePaise = credits._sum.remainingPaise || 0;
+  const inv = allInvoices.find((i) => i.accountingMonth === month);
+  const priorUnpaidInvoices = allInvoices.filter((i) => i.accountingMonth < month && i.remainingDuePaise > 0);
+  const priorUnpaidPaise = priorUnpaidInvoices.reduce((s, i) => s + i.remainingDuePaise, 0);
+  const unpaidInvoices = allInvoices.filter((i) => i.remainingDuePaise > 0);
+
+  const totalBilledAllMonthsPaise = allInvoices.reduce((s, i) => s + i.totalPayablePaise, 0);
+  const totalPaidAllMonthsPaise = allInvoices.reduce((s, i) => s + i.paidAmountPaise + i.creditAppliedPaise, 0);
 
   if (inv) {
+    const cumulativeOutstandingPaise = unpaidInvoices.reduce((s, i) => s + i.remainingDuePaise, 0);
     return {
       accountingMonth: month,
       openingBalancePaise: inv.openingBalancePaise,
+      priorUnpaidPaise,
       cableChargePaise: inv.cableChargePaise,
       internetChargePaise: inv.internetChargePaise,
       adjustmentPaise: inv.adjustmentPaise,
@@ -1491,21 +1535,34 @@ export async function getCustomerCurrentBalance(customerId: number, accountingMo
       totalPayablePaise: inv.totalPayablePaise,
       paidAmountPaise: inv.paidAmountPaise,
       creditAppliedPaise: inv.creditAppliedPaise,
-      remainingDuePaise: inv.remainingDuePaise,
+      remainingDuePaise: cumulativeOutstandingPaise,
+      cumulativeOutstandingPaise,
+      pendingMonthsCount: unpaidInvoices.length,
+      oldestUnpaidMonth: unpaidInvoices[0]?.accountingMonth ?? null,
+      latestPaymentDate: (latestPayment?.paymentDate || cust.lastPaymentDate)?.toISOString() ?? null,
+      totalBilledAllMonthsPaise,
+      totalPaidAllMonthsPaise,
       creditBalancePaise,
-      status: computeInvoiceStatus(inv.remainingDuePaise, inv.paidAmountPaise, inv.creditAppliedPaise, inv.dueDate, creditBalancePaise > 0),
+      status: computeInvoiceStatus(
+        inv.remainingDuePaise,
+        inv.paidAmountPaise,
+        inv.creditAppliedPaise,
+        inv.dueDate,
+        creditBalancePaise > 0
+      ),
     };
   }
 
-  const cust = await prisma.customer.findUnique({ where: { id: customerId } });
-  if (!cust) return null;
   const cable = cust.status === 'ACTIVE' && cust.cableEnabled ? cust.cableChargePaise : 0;
   const internet = cust.status === 'ACTIVE' && cust.internetEnabled ? cust.internetChargePaise : 0;
   const currentBill = cable + internet;
-  const totalPayable = cust.openingBalancePaise + currentBill;
+  const unbilledOpening = allInvoices.length === 0 ? cust.openingBalancePaise : 0;
+  const totalPayable = unbilledOpening + currentBill;
+  const cumulativeOutstandingPaise = priorUnpaidPaise + totalPayable;
   return {
     accountingMonth: month,
-    openingBalancePaise: cust.openingBalancePaise,
+    openingBalancePaise: unbilledOpening,
+    priorUnpaidPaise,
     cableChargePaise: cable,
     internetChargePaise: internet,
     adjustmentPaise: 0,
@@ -1513,8 +1570,14 @@ export async function getCustomerCurrentBalance(customerId: number, accountingMo
     totalPayablePaise: totalPayable,
     paidAmountPaise: 0,
     creditAppliedPaise: 0,
-    remainingDuePaise: totalPayable,
+    remainingDuePaise: cumulativeOutstandingPaise,
+    cumulativeOutstandingPaise,
+    pendingMonthsCount: unpaidInvoices.length + (totalPayable > 0 ? 1 : 0),
+    oldestUnpaidMonth: unpaidInvoices[0]?.accountingMonth ?? (totalPayable > 0 ? month : null),
+    latestPaymentDate: (latestPayment?.paymentDate || cust.lastPaymentDate)?.toISOString() ?? null,
+    totalBilledAllMonthsPaise: totalBilledAllMonthsPaise + totalPayable,
+    totalPaidAllMonthsPaise,
     creditBalancePaise,
-    status: totalPayable === 0 ? 'PAID' : 'UNPAID',
+    status: cumulativeOutstandingPaise === 0 ? 'PAID' : 'UNPAID',
   };
 }

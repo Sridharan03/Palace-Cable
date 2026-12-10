@@ -64,9 +64,30 @@ interface PendingCustomerRow {
   setTopBoxNo?: string | null;
   internetPlanName?: string | null;
   internetUsername?: string | null;
+  pendingMonths?: number;
+  oldestUnpaidMonth?: string;
+  oldestUnpaidMonthLabel?: string;
+  latestPaymentDate?: string | null;
   totalPayablePaise: number;
   paidAmountPaise: number;
   remainingDuePaise: number;
+  totalOutstandingPaise?: number;
+  status: string;
+}
+
+interface OverdueCustomerRow {
+  customerId: number;
+  customerCode: string;
+  name: string;
+  mobile: string;
+  area: string;
+  cableEnabled?: boolean;
+  internetEnabled?: boolean;
+  pendingMonths: number;
+  oldestUnpaidMonth: string;
+  oldestUnpaidMonthLabel: string;
+  latestPaymentDate: string | null;
+  totalOutstandingPaise: number;
   status: string;
 }
 
@@ -173,6 +194,15 @@ interface OwnerDashboardData {
     internetMonthPaise?: number;
   }>;
   pendingCustomers: PendingCustomerRow[];
+  overdueCustomers?: OverdueCustomerRow[];
+  overdueSummary?: {
+    all: number;
+    m1: number;
+    m2: number;
+    m3: number;
+    m4Plus: number;
+    totalOutstandingPaise: number;
+  };
   recentRegistrations: Array<{
     id: number;
     customerCode: string;
@@ -216,6 +246,7 @@ export const OwnerDashboard: React.FC<{
   const [sessionNotice, setSessionNotice] = useState('');
   const [syncingSheets, setSyncingSheets] = useState(false);
   const [sheetsNotice, setSheetsNotice] = useState('');
+  const [overdueFilter, setOverdueFilter] = useState<'ALL' | '1' | '2' | '3' | '4+'>('ALL');
 
   const apiService = viewMode === 'SEPARATED' ? 'ALL' : viewMode;
 
@@ -321,6 +352,22 @@ export const OwnerDashboard: React.FC<{
   const recentTransactions = data.recentTransactions ?? [];
   const workerActivity = data.workerActivity ?? [];
   const pendingCustomers = data.pendingCustomers ?? [];
+  const overdueCustomers = data.overdueCustomers ?? [];
+  const overdueSummary = data.overdueSummary ?? {
+    all: overdueCustomers.length,
+    m1: overdueCustomers.filter((c) => c.pendingMonths === 1).length,
+    m2: overdueCustomers.filter((c) => c.pendingMonths === 2).length,
+    m3: overdueCustomers.filter((c) => c.pendingMonths === 3).length,
+    m4Plus: overdueCustomers.filter((c) => c.pendingMonths >= 4).length,
+    totalOutstandingPaise: overdueCustomers.reduce((s, c) => s + c.totalOutstandingPaise, 0),
+  };
+  const filteredOverdueCustomers = overdueCustomers.filter((c) => {
+    if (overdueFilter === '1') return c.pendingMonths === 1;
+    if (overdueFilter === '2') return c.pendingMonths === 2;
+    if (overdueFilter === '3') return c.pendingMonths === 3;
+    if (overdueFilter === '4+') return c.pendingMonths >= 4;
+    return true;
+  });
   const upcomingRenewals = data.upcomingRenewals ?? [];
   const recentRegistrations = data.recentRegistrations ?? [];
 
@@ -652,7 +699,12 @@ export const OwnerDashboard: React.FC<{
                             </div>
                           </td>
                           <td className="px-3.5 py-2 text-right font-mono font-bold text-red-700 tabular-nums">
-                            {formatINR(pc.remainingDuePaise)}
+                            <div>{formatINR(pc.remainingDuePaise)}</div>
+                            {(pc.pendingMonths ?? 0) > 1 && (
+                              <div className="text-[10px] font-normal text-slate-500">
+                                {pc.pendingMonths} mo pending
+                              </div>
+                            )}
                           </td>
                         </tr>
                       ))
@@ -1204,7 +1256,12 @@ export const OwnerDashboard: React.FC<{
                             <td className="px-4 py-2.5 text-xs text-slate-600">{pc.area}</td>
                             <td className="px-4 py-2.5"><StatusText status={pc.status} /></td>
                             <td className="px-4 py-2.5 text-right font-mono font-bold text-red-700 tabular-nums">
-                              {formatINR(pc.remainingDuePaise)}
+                              <div>{formatINR(pc.remainingDuePaise)}</div>
+                              {(pc.pendingMonths ?? 0) > 1 && (
+                                <div className="text-[10px] font-normal text-slate-500">
+                                  {pc.pendingMonths} mo pending
+                                </div>
+                              )}
                             </td>
                           </tr>
                         );
@@ -1217,6 +1274,121 @@ export const OwnerDashboard: React.FC<{
           </div>
         </>
       )}
+
+      {/* Overdue Customers Section with Pending Month Filters (1 / 2 / 3 / 4+ months) */}
+      <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+        <div className="px-5 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-sm font-bold text-slate-900">
+              Overdue Customers — Cumulative Balances ({sectionLabel})
+            </h2>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Unpaid balances accumulate across months · Showing {filteredOverdueCustomers.length} of {overdueSummary.all} overdue accounts · Total{' '}
+              <span className="font-mono font-semibold text-red-700 tabular-nums">
+                {formatINR(filteredOverdueCustomers.reduce((s, c) => s + c.totalOutstandingPaise, 0))}
+              </span>
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="inline-flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg border border-slate-200">
+              {[
+                { id: 'ALL' as const, label: `All (${overdueSummary.all})` },
+                { id: '1' as const, label: `1 month (${overdueSummary.m1})` },
+                { id: '2' as const, label: `2 months (${overdueSummary.m2})` },
+                { id: '3' as const, label: `3 months (${overdueSummary.m3})` },
+                { id: '4+' as const, label: `4+ months (${overdueSummary.m4Plus})` },
+              ].map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setOverdueFilter(opt.id)}
+                  className={`px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+                    overdueFilter === opt.id
+                      ? 'bg-white text-slate-900 shadow-sm'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+            <button
+              type="button"
+              onClick={() => onNavigate('/owner/outstanding')}
+              className="text-xs font-semibold text-blue-700 hover:underline whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              Manage Outstanding →
+            </button>
+          </div>
+        </div>
+
+        <div className="overflow-x-auto max-h-[380px] overflow-y-auto">
+          <table className="w-full text-left text-xs">
+            <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 sticky top-0">
+              <tr>
+                <th className="px-4 py-2.5 font-semibold">Customer</th>
+                <th className="px-4 py-2.5 font-semibold">Phone Number</th>
+                <th className="px-4 py-2.5 font-semibold">Pending Months</th>
+                <th className="px-4 py-2.5 font-semibold">Oldest Unpaid Month</th>
+                <th className="px-4 py-2.5 font-semibold">Latest Payment Date</th>
+                <th className="px-4 py-2.5 font-semibold text-right">Total Outstanding</th>
+                <th className="px-4 py-2.5 font-semibold text-right">Action</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {filteredOverdueCustomers.length === 0 ? (
+                <tr>
+                  <td colSpan={7} className="px-4 py-8 text-center text-slate-500">
+                    {overdueFilter === 'ALL'
+                      ? `No overdue customers in ${sectionLabel}.`
+                      : `No customers with ${overdueFilter === '4+' ? '4 or more' : overdueFilter} pending month(s).`}
+                  </td>
+                </tr>
+              ) : (
+                filteredOverdueCustomers.slice(0, 50).map((oc) => {
+                  const svcTag = renderServiceBadge(oc.cableEnabled, oc.internetEnabled);
+                  return (
+                    <tr
+                      key={oc.customerId}
+                      onClick={() => onNavigate(`/owner/customers/${oc.customerId}`)}
+                      className="hover:bg-slate-50 cursor-pointer"
+                    >
+                      <td className="px-4 py-2.5">
+                        <div className="font-medium text-slate-900">{oc.name}</div>
+                        <div className="text-[11px] font-mono text-slate-500">
+                          {oc.customerCode} · {oc.area}
+                          {svcTag ? ` · ${svcTag}` : ''}
+                        </div>
+                      </td>
+                      <td className="px-4 py-2.5 font-mono text-slate-700 tabular-nums">{oc.mobile}</td>
+                      <td className="px-4 py-2.5 font-mono font-semibold text-slate-900 tabular-nums">
+                        {oc.pendingMonths} {oc.pendingMonths === 1 ? 'month' : 'months'}
+                      </td>
+                      <td className="px-4 py-2.5 text-slate-700">{oc.oldestUnpaidMonthLabel}</td>
+                      <td className="px-4 py-2.5 font-mono text-slate-600 tabular-nums">
+                        {oc.latestPaymentDate ? formatDateTimeIST(oc.latestPaymentDate).split(',')[0] : 'No payments yet'}
+                      </td>
+                      <td className="px-4 py-2.5 text-right font-mono font-bold text-red-700 tabular-nums">
+                        {formatINR(oc.totalOutstandingPaise)}
+                      </td>
+                      <td className="px-4 py-2.5 text-right" onClick={(e) => e.stopPropagation()}>
+                        <button
+                          type="button"
+                          onClick={() => onNavigate(`/owner/customers/${oc.customerId}`)}
+                          className="px-2.5 py-1 text-xs font-medium text-blue-700 border border-slate-300 rounded hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer"
+                        >
+                          Profile
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
+        </div>
+      </section>
 
       {/* Charts Row: Cable vs Internet Comparison + Daily Collections */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">

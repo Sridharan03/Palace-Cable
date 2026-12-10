@@ -184,6 +184,8 @@ router.get('/owner', requireAuth, requireRole('OWNER'), async (req: AuthedReques
     const [
       allCustomers,
       allCurrInvoices,
+      allUnpaidInvoices,
+      allLatestValidPayments,
       allPeriodPayments,
       allTodayPayments,
       allMonthPayments,
@@ -200,6 +202,24 @@ router.get('/owner', requireAuth, requireRole('OWNER'), async (req: AuthedReques
       prisma.invoice.findMany({
         where: { accountingMonth: currMonth, customer: { isDeleted: false } },
         include: { customer: { select: customerSummarySelect } },
+      }),
+      prisma.invoice.findMany({
+        where: {
+          accountingMonth: { lte: currMonth },
+          remainingDuePaise: { gt: 0 },
+          customer: { isDeleted: false },
+        },
+        include: { customer: { select: customerSummarySelect } },
+        orderBy: [{ accountingMonth: 'asc' }, { id: 'asc' }],
+      }),
+      prisma.payment.findMany({
+        where: {
+          status: { in: ['CONFIRMED', 'FLAGGED'] },
+          customer: { isDeleted: false },
+        },
+        orderBy: [{ paymentDate: 'desc' }, { id: 'desc' }],
+        distinct: ['customerId'],
+        select: { customerId: true, paymentDate: true },
       }),
       prisma.payment.findMany({
         where: {
@@ -250,11 +270,90 @@ router.get('/owner', requireAuth, requireRole('OWNER'), async (req: AuthedReques
 
     const nowDate = new Date();
     const in15Days = new Date(Date.now() + 15 * 86400000);
+    const latestPayMap = new Map(allLatestValidPayments.map((p) => [p.customerId, p.paymentDate]));
+    const customerMap = new Map(allCustomers.map((c) => [c.id, c]));
+
+    const buildCumulativePendingList = (svc: ServiceFilter) => {
+      const byCust = new Map<
+        number,
+        {
+          customer: (typeof allUnpaidInvoices)[number]['customer'];
+          pendingMonths: number;
+          totalOutstandingPaise: number;
+          totalPayablePaise: number;
+          paidAmountPaise: number;
+          oldestUnpaidMonth: string;
+          hasOverdueDueDate: boolean;
+          hasPartialPayment: boolean;
+        }
+      >();
+
+      for (const inv of allUnpaidInvoices) {
+        if (!matchesService(inv.customer, svc)) continue;
+        const metrics = getInvoiceMetricsForService(inv, svc);
+        if (metrics.remainingPaise <= 0) continue;
+
+        const existing = byCust.get(inv.customerId);
+        const isPastDue = nowDate > inv.dueDate;
+        const isPartial = inv.paidAmountPaise > 0 || inv.creditAppliedPaise > 0;
+        if (!existing) {
+          byCust.set(inv.customerId, {
+            customer: inv.customer,
+            pendingMonths: 1,
+            totalOutstandingPaise: metrics.remainingPaise,
+            totalPayablePaise: inv.totalPayablePaise,
+            paidAmountPaise: inv.paidAmountPaise,
+            oldestUnpaidMonth: inv.accountingMonth,
+            hasOverdueDueDate: isPastDue,
+            hasPartialPayment: isPartial,
+          });
+        } else {
+          existing.pendingMonths += 1;
+          existing.totalOutstandingPaise += metrics.remainingPaise;
+          existing.totalPayablePaise += inv.totalPayablePaise;
+          existing.paidAmountPaise += inv.paidAmountPaise;
+          if (inv.accountingMonth < existing.oldestUnpaidMonth) {
+            existing.oldestUnpaidMonth = inv.accountingMonth;
+          }
+          if (isPastDue) existing.hasOverdueDueDate = true;
+          if (isPartial) existing.hasPartialPayment = true;
+        }
+      }
+
+      return Array.from(byCust.values()).map((entry) => {
+        const fullCust = customerMap.get(entry.customer.id);
+        const latestPayDt = latestPayMap.get(entry.customer.id) || fullCust?.lastPaymentDate || null;
+        return {
+          customerId: entry.customer.id,
+          customerCode: entry.customer.customerCode,
+          name: entry.customer.name,
+          mobile: entry.customer.mobile,
+          area: entry.customer.area,
+          cableEnabled: entry.customer.cableEnabled,
+          internetEnabled: entry.customer.internetEnabled,
+          setTopBoxNo: entry.customer.setTopBoxNo,
+          internetPlanName: entry.customer.internetPlanName,
+          internetUsername: entry.customer.internetUsername,
+          pendingMonths: entry.pendingMonths,
+          oldestUnpaidMonth: entry.oldestUnpaidMonth,
+          oldestUnpaidMonthLabel: formatMonthLabel(entry.oldestUnpaidMonth),
+          latestPaymentDate: latestPayDt ? latestPayDt.toISOString() : null,
+          totalPayablePaise: entry.totalPayablePaise,
+          paidAmountPaise: entry.paidAmountPaise,
+          remainingDuePaise: entry.totalOutstandingPaise,
+          totalOutstandingPaise: entry.totalOutstandingPaise,
+          status: entry.hasPartialPayment ? 'PARTIAL' : entry.hasOverdueDueDate ? 'OVERDUE' : 'UNPAID',
+        };
+      });
+    };
 
     const buildServiceStats = (svc: 'CABLE' | 'INTERNET') => {
       const svcCustomers = allCustomers.filter((c) => matchesService(c, svc));
       const svcActiveCustomers = svcCustomers.filter((c) => c.status === 'ACTIVE');
       const svcInvoices = allCurrInvoices.filter((inv) => matchesService(inv.customer, svc));
+      const svcPendingList = buildCumulativePendingList(svc).sort(
+        (a, b) => b.totalOutstandingPaise - a.totalOutstandingPaise
+      );
       const svcPeriodPayments = allPeriodPayments.filter((p) => matchesService(p.customer, svc));
       const svcTodayPayments = allTodayPayments.filter((p) => matchesService(p.customer, svc));
       const svcMonthPayments = allMonthPayments.filter((p) => matchesService(p.customer, svc));
@@ -273,10 +372,7 @@ router.get('/owner', requireAuth, requireRole('OWNER'), async (req: AuthedReques
         (s, inv) => s + getInvoiceMetricsForService(inv, svc).billedPaise,
         0
       );
-      const outstandingPaise = svcInvoices.reduce(
-        (s, inv) => s + getInvoiceMetricsForService(inv, svc).remainingPaise,
-        0
-      );
+      const outstandingPaise = svcPendingList.reduce((s, r) => s + r.totalOutstandingPaise, 0);
       const collectedTodayPaise = svcTodayPayments.reduce(
         (s, p) => s + getPaymentAmountForService(p.amountPaise, p.customer, svc),
         0
@@ -293,15 +389,7 @@ router.get('/owner', requireAuth, requireRole('OWNER'), async (req: AuthedReques
         .reduce((s, p) => s + getPaymentAmountForService(p.amountPaise, p.customer, svc), 0);
       const periodTotalPaise = periodCashPaise + periodUpiPaise;
 
-      const pendingRows = svcInvoices
-        .filter((i) => getInvoiceMetricsForService(i, svc).remainingPaise > 0)
-        .sort(
-          (a, b) =>
-            getInvoiceMetricsForService(b, svc).remainingPaise -
-            getInvoiceMetricsForService(a, svc).remainingPaise
-        );
-
-      const pendingCustomersCount = pendingRows.length;
+      const pendingCustomersCount = svcPendingList.length;
       const paidCustomersCount = Math.max(0, svcActiveCustomers.length - pendingCustomersCount);
 
       return {
@@ -324,25 +412,7 @@ router.get('/owner', requireAuth, requireRole('OWNER'), async (req: AuthedReques
           ...tx,
           serviceAmountPaise: getPaymentAmountForService(tx.amountPaise, tx.customer, svc),
         })),
-        pendingCustomers: pendingRows.slice(0, 8).map((i) => {
-          const metrics = getInvoiceMetricsForService(i, svc);
-          return {
-            customerId: i.customer.id,
-            customerCode: i.customer.customerCode,
-            name: i.customer.name,
-            mobile: i.customer.mobile,
-            area: i.customer.area,
-            cableEnabled: i.customer.cableEnabled,
-            internetEnabled: i.customer.internetEnabled,
-            setTopBoxNo: i.customer.setTopBoxNo,
-            internetPlanName: i.customer.internetPlanName,
-            internetUsername: i.customer.internetUsername,
-            totalPayablePaise: i.totalPayablePaise,
-            paidAmountPaise: i.paidAmountPaise,
-            remainingDuePaise: metrics.remainingPaise,
-            status: i.status,
-          };
-        }),
+        pendingCustomers: svcPendingList.slice(0, 8),
       };
     };
 
@@ -369,6 +439,7 @@ router.get('/owner', requireAuth, requireRole('OWNER'), async (req: AuthedReques
     // Apply selected service filter (ALL | CABLE | INTERNET)
     const customers = allCustomers.filter((c) => matchesService(c, service));
     const currInvoices = allCurrInvoices.filter((inv) => matchesService(inv.customer, service));
+    const cumulativePendingAll = buildCumulativePendingList(service);
     const periodPayments = allPeriodPayments.filter((p) => matchesService(p.customer, service));
     const todayPayments = allTodayPayments.filter((p) => matchesService(p.customer, service));
     const monthPayments = allMonthPayments.filter((p) => matchesService(p.customer, service));
@@ -396,10 +467,7 @@ router.get('/owner', requireAuth, requireRole('OWNER'), async (req: AuthedReques
       (s, i) => s + getInvoiceMetricsForService(i, service).billedPaise,
       0
     );
-    const totalOutstandingPaise = currInvoices.reduce(
-      (s, i) => s + getInvoiceMetricsForService(i, service).remainingPaise,
-      0
-    );
+    const totalOutstandingPaise = cumulativePendingAll.reduce((s, r) => s + r.totalOutstandingPaise, 0);
     const todaysCollectionsPaise = todayPayments.reduce(
       (s, p) => s + getPaymentAmountForService(p.amountPaise, p.customer, service),
       0
@@ -416,9 +484,7 @@ router.get('/owner', requireAuth, requireRole('OWNER'), async (req: AuthedReques
       .filter((p) => p.method === 'UPI')
       .reduce((s, p) => s + getPaymentAmountForService(p.amountPaise, p.customer, service), 0);
 
-    const pendingCustomersCount = currInvoices.filter(
-      (i) => getInvoiceMetricsForService(i, service).remainingPaise > 0
-    ).length;
+    const pendingCustomersCount = cumulativePendingAll.length;
 
     // Chart 1: Daily collections (last 14 days)
     const dailyMap = new Map<string, { date: string; label: string; cash: number; upi: number; total: number }>();
@@ -539,33 +605,25 @@ router.get('/owner', requireAuth, requireRole('OWNER'), async (req: AuthedReques
       };
     });
 
-    // Pending customers top 8
-    const pendingCustomers = currInvoices
-      .filter((i) => getInvoiceMetricsForService(i, service).remainingPaise > 0)
-      .sort(
-        (a, b) =>
-          getInvoiceMetricsForService(b, service).remainingPaise -
-          getInvoiceMetricsForService(a, service).remainingPaise
-      )
-      .slice(0, 8)
-      .map((i) => {
-        const metrics = getInvoiceMetricsForService(i, service);
-        return {
-          customerId: i.customer.id,
-          customerCode: i.customer.customerCode,
-          name: i.customer.name,
-          mobile: i.customer.mobile,
-          area: i.customer.area,
-          cableEnabled: i.customer.cableEnabled,
-          internetEnabled: i.customer.internetEnabled,
-          setTopBoxNo: i.customer.setTopBoxNo,
-          internetPlanName: i.customer.internetPlanName,
-          totalPayablePaise: i.totalPayablePaise,
-          paidAmountPaise: i.paidAmountPaise,
-          remainingDuePaise: metrics.remainingPaise,
-          status: i.status,
-        };
-      });
+    // Pending customers top 8 (cumulative across all unpaid months)
+    const pendingCustomers = [...cumulativePendingAll]
+      .sort((a, b) => b.totalOutstandingPaise - a.totalOutstandingPaise)
+      .slice(0, 8);
+
+    // Overdue & Multi-Month Pending Customers dataset for Owner Dashboard filters (1 / 2 / 3 / 4+ months)
+    const overdueCustomers = [...cumulativePendingAll].sort((a, b) => {
+      if (b.pendingMonths !== a.pendingMonths) return b.pendingMonths - a.pendingMonths;
+      if (b.totalOutstandingPaise !== a.totalOutstandingPaise) return b.totalOutstandingPaise - a.totalOutstandingPaise;
+      return a.customerCode.localeCompare(b.customerCode);
+    });
+    const overdueSummary = {
+      all: overdueCustomers.length,
+      m1: overdueCustomers.filter((c) => c.pendingMonths === 1).length,
+      m2: overdueCustomers.filter((c) => c.pendingMonths === 2).length,
+      m3: overdueCustomers.filter((c) => c.pendingMonths === 3).length,
+      m4Plus: overdueCustomers.filter((c) => c.pendingMonths >= 4).length,
+      totalOutstandingPaise: overdueCustomers.reduce((s, c) => s + c.totalOutstandingPaise, 0),
+    };
 
     // Upcoming renewals (next 15 days)
     const upcomingRenewals = customers
@@ -679,6 +737,8 @@ router.get('/owner', requireAuth, requireRole('OWNER'), async (req: AuthedReques
       recentTransactions: periodPayments.slice(0, 10),
       workerActivity,
       pendingCustomers,
+      overdueCustomers,
+      overdueSummary,
       recentRegistrations,
       upcomingRenewals,
     });
@@ -750,11 +810,12 @@ router.get('/worker', requireAuth, async (req: AuthedRequest, res) => {
       }),
       prisma.invoice.findMany({
         where: {
-          accountingMonth: currMonth,
+          accountingMonth: { lte: currMonth },
           remainingDuePaise: { gt: 0 },
-          customer: { isDeleted: false, status: 'ACTIVE' },
+          customer: { isDeleted: false },
         },
         select: {
+          customerId: true,
           currentBillPaise: true,
           remainingDuePaise: true,
           cableChargePaise: true,
@@ -794,6 +855,11 @@ router.get('/worker', requireAuth, async (req: AuthedRequest, res) => {
         (s, inv) => s + getInvoiceMetricsForService(inv, svc).remainingPaise,
         0
       );
+      const pendingCustIds = new Set(
+        pendingList
+          .filter((inv) => getInvoiceMetricsForService(inv, svc).remainingPaise > 0)
+          .map((inv) => inv.customerId)
+      );
 
       return {
         totalCustomers: svcCusts.length,
@@ -812,7 +878,7 @@ router.get('/worker', requireAuth, async (req: AuthedRequest, res) => {
           .reduce((s, p) => s + getPaymentAmountForService(p.amountPaise, p.customer, svc), 0),
         todayTransactionsCount: tFiltered.length,
         monthTotalPaise: mFiltered.reduce((s, p) => s + getPaymentAmountForService(p.amountPaise, p.customer, svc), 0),
-        pendingCount: pendingList.length,
+        pendingCount: pendingCustIds.size,
         recentCollections: tFiltered.slice(0, 6),
       };
     };
@@ -855,6 +921,12 @@ router.get('/worker', requireAuth, async (req: AuthedRequest, res) => {
       0
     );
 
+    const remainingAssignedCustomerIds = new Set(
+      pendingList
+        .filter((inv) => getInvoiceMetricsForService(inv, service).remainingPaise > 0)
+        .map((inv) => inv.customerId)
+    );
+
     const todayCashAllPaise = allTodayPayments
       .filter((p) => p.method === 'CASH')
       .reduce((s, p) => s + p.amountPaise, 0);
@@ -887,7 +959,7 @@ router.get('/worker', requireAuth, async (req: AuthedRequest, res) => {
         todayCashPaise,
         todayUpiPaise,
         todayTransactionsCount: todayPayments.length,
-        remainingAssignedCustomers: pendingList.length,
+        remainingAssignedCustomers: remainingAssignedCustomerIds.size,
         monthTotalPaise,
       },
       sessionStatus: session?.status || 'OPEN',

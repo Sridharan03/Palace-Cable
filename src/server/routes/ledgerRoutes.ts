@@ -10,6 +10,10 @@ import {
   generateMonthlyInvoicesForAllActive,
 } from '../services/ledgerService.ts';
 import { generateMonthlyInvoicePdf } from '../services/pdfInvoiceService.ts';
+import {
+  generateBillingReconciliationReport,
+  runSafeCumulativeReconciliation,
+} from '../services/reconciliationService.ts';
 
 const router = Router();
 
@@ -21,12 +25,16 @@ router.get('/monthly', requireAuth, requireRole('OWNER'), async (req, res) => {
   const serviceRaw = String(req.query.service || 'ALL').toUpperCase();
   const service = serviceRaw === 'CABLE' || serviceRaw === 'INTERNET' ? serviceRaw : 'ALL';
 
-  const [customers, invoices, credits] = await Promise.all([
+  const [customers, invoices, allInvoicesUpToMonth, credits] = await Promise.all([
     prisma.customer.findMany({
       where: { isDeleted: false },
       orderBy: { customerCode: 'asc' },
     }),
     prisma.invoice.findMany({ where: { accountingMonth: month } }),
+    prisma.invoice.findMany({
+      where: { accountingMonth: { lte: month }, customer: { isDeleted: false } },
+      orderBy: { accountingMonth: 'asc' },
+    }),
     prisma.customerCredit.groupBy({
       by: ['customerId'],
       where: { remainingPaise: { gt: 0 } },
@@ -35,21 +43,34 @@ router.get('/monthly', requireAuth, requireRole('OWNER'), async (req, res) => {
   ]);
 
   const invMap = new Map(invoices.map((i) => [i.customerId, i]));
+  const allInvMap = new Map<number, typeof allInvoicesUpToMonth>();
+  for (const i of allInvoicesUpToMonth) {
+    const arr = allInvMap.get(i.customerId) || [];
+    arr.push(i);
+    allInvMap.set(i.customerId, arr);
+  }
   const creditMap = new Map(credits.map((c) => [c.customerId, c._sum.remainingPaise || 0]));
 
   let rows = customers.map((c) => {
     const inv = invMap.get(c.id);
+    const custAll = allInvMap.get(c.id) || [];
+    const priorUnpaidPaise = custAll
+      .filter((i) => i.accountingMonth < month && i.remainingDuePaise > 0)
+      .reduce((s, i) => s + i.remainingDuePaise, 0);
+    const cumulativeDuePaise = custAll
+      .filter((i) => i.remainingDuePaise > 0)
+      .reduce((s, i) => s + i.remainingDuePaise, 0);
     const creditBalancePaise = creditMap.get(c.id) || 0;
     const cable = inv ? inv.cableChargePaise : (c.status === 'ACTIVE' && c.cableEnabled ? c.cableChargePaise : 0);
     const internet = inv ? inv.internetChargePaise : (c.status === 'ACTIVE' && c.internetEnabled ? c.internetChargePaise : 0);
-    const opening = inv ? inv.openingBalancePaise : c.openingBalancePaise;
+    const opening = priorUnpaidPaise + (inv ? inv.openingBalancePaise : custAll.length === 0 ? c.openingBalancePaise : 0);
     const adj = inv ? inv.adjustmentPaise : 0;
     const currentBill = inv ? inv.currentBillPaise : cable + internet;
-    const totalPayable = inv ? inv.totalPayablePaise : opening + currentBill;
+    const totalPayable = opening + currentBill;
     const totalPaid = inv ? inv.paidAmountPaise + inv.creditAppliedPaise : 0;
-    const remainingDue = inv ? inv.remainingDuePaise : totalPayable;
+    const remainingDue = inv || custAll.length > 0 ? cumulativeDuePaise : totalPayable;
     const status = inv
-      ? computeInvoiceStatus(remainingDue, inv.paidAmountPaise, inv.creditAppliedPaise, inv.dueDate, creditBalancePaise > 0)
+      ? computeInvoiceStatus(remainingDue, totalPaid, inv.creditAppliedPaise, inv.dueDate, creditBalancePaise > 0)
       : remainingDue === 0
       ? 'PAID'
       : 'UNPAID';
@@ -69,13 +90,16 @@ router.get('/monthly', requireAuth, requireRole('OWNER'), async (req, res) => {
       invoiceId: inv?.id ?? null,
       invoiceNumber: inv?.invoiceNumber ?? null,
       openingBalancePaise: opening,
+      priorUnpaidPaise,
       cableChargePaise: cable,
       internetChargePaise: internet,
       adjustmentPaise: adj,
       currentBillPaise: currentBill,
       totalPayablePaise: totalPayable,
       totalPaidPaise: totalPaid,
+      currentMonthDuePaise: inv?.remainingDuePaise ?? currentBill,
       remainingDuePaise: remainingDue,
+      pendingMonthsCount: custAll.filter((i) => i.remainingDuePaise > 0).length,
       creditBalancePaise,
       status,
       isFinalized: inv?.isFinalized ?? false,
@@ -138,10 +162,11 @@ router.get('/outstanding', requireAuth, async (req, res) => {
   const serviceRaw = String(req.query.service || 'ALL').toUpperCase();
   const service = serviceRaw === 'CABLE' || serviceRaw === 'INTERNET' ? serviceRaw : 'ALL';
 
-  const [invoices, lastPayments, credits] = await Promise.all([
+  const [allInvoicesUpToMonth, lastPayments, credits] = await Promise.all([
     prisma.invoice.findMany({
-      where: { accountingMonth: month, customer: { isDeleted: false } },
+      where: { accountingMonth: { lte: month }, customer: { isDeleted: false } },
       include: { customer: true },
+      orderBy: [{ customerId: 'asc' }, { accountingMonth: 'asc' }],
     }),
     prisma.payment.findMany({
       where: { status: { in: ['CONFIRMED', 'FLAGGED'] } },
@@ -158,44 +183,72 @@ router.get('/outstanding', requireAuth, async (req, res) => {
 
   const lastPayMap = new Map(lastPayments.map((p) => [p.customerId, p]));
   const creditMap = new Map(credits.map((c) => [c.customerId, c._sum.remainingPaise || 0]));
+  const byCustomer = new Map<number, typeof allInvoicesUpToMonth>();
+  for (const inv of allInvoicesUpToMonth) {
+    const arr = byCustomer.get(inv.customerId) || [];
+    arr.push(inv);
+    byCustomer.set(inv.customerId, arr);
+  }
 
-  let list = invoices.map((inv) => {
-    const creditPaise = creditMap.get(inv.customerId) || 0;
-    const computedStatus = computeInvoiceStatus(
-      inv.remainingDuePaise,
-      inv.paidAmountPaise,
-      inv.creditAppliedPaise,
-      inv.dueDate,
-      creditPaise > 0
-    );
-    const lp = lastPayMap.get(inv.customerId);
-    const nextDue = inv.customer.nextPaymentDueDate;
+  let list = Array.from(byCustomer.values()).map((custInvs) => {
+    const currInv = custInvs.find((i) => i.accountingMonth === month);
+    const unpaidInvs = custInvs.filter((i) => i.remainingDuePaise > 0);
+    const refInv = currInv || unpaidInvs[unpaidInvs.length - 1] || custInvs[custInvs.length - 1];
+    const cust = refInv.customer;
+    const creditPaise = creditMap.get(cust.id) || 0;
+
+    const priorUnpaidPaise = unpaidInvs
+      .filter((i) => i.accountingMonth < month)
+      .reduce((s, i) => s + i.remainingDuePaise, 0);
+    const currentMonthBillPaise = currInv?.currentBillPaise ?? 0;
+    const cumulativeRemainingPaise = unpaidInvs.reduce((s, i) => s + i.remainingDuePaise, 0);
+    const totalPayablePaise = priorUnpaidPaise + currentMonthBillPaise + (currInv?.openingBalancePaise ?? 0);
+    const totalPaidPaise = currInv ? currInv.paidAmountPaise + currInv.creditAppliedPaise : 0;
+
+    const now = new Date();
+    const hasPastDueUnpaid = unpaidInvs.some((i) => now > i.dueDate);
+    const hasPartialUnpaid = unpaidInvs.some((i) => i.paidAmountPaise > 0 || i.creditAppliedPaise > 0);
+    const computedStatus =
+      creditPaise > 0 && cumulativeRemainingPaise === 0
+        ? 'CREDIT'
+        : cumulativeRemainingPaise <= 0
+        ? 'PAID'
+        : hasPartialUnpaid
+        ? 'PARTIAL'
+        : hasPastDueUnpaid
+        ? 'OVERDUE'
+        : 'UNPAID';
+
+    const lp = lastPayMap.get(cust.id);
+    const nextDue = cust.nextPaymentDueDate;
     return {
-      customerId: inv.customerId,
-      customerCode: inv.customer.customerCode,
-      customerName: inv.customer.name,
-      mobile: inv.customer.mobile,
-      area: inv.customer.area,
-      address: inv.customer.address,
-      cableEnabled: inv.customer.cableEnabled,
-      internetEnabled: inv.customer.internetEnabled,
-      cableChargePaise: inv.cableChargePaise,
-      internetChargePaise: inv.internetChargePaise,
-      setTopBoxNo: inv.customer.setTopBoxNo,
-      internetPlanName: inv.customer.internetPlanName,
-      internetUsername: inv.customer.internetUsername,
-      monthlyAmountPaise: inv.currentBillPaise,
-      previousDuePaise: inv.openingBalancePaise,
-      totalPayablePaise: inv.totalPayablePaise,
-      totalPaidPaise: inv.paidAmountPaise + inv.creditAppliedPaise,
-      remainingDuePaise: inv.remainingDuePaise,
+      customerId: cust.id,
+      customerCode: cust.customerCode,
+      customerName: cust.name,
+      mobile: cust.mobile,
+      area: cust.area,
+      address: cust.address,
+      cableEnabled: cust.cableEnabled,
+      internetEnabled: cust.internetEnabled,
+      cableChargePaise: refInv.cableChargePaise,
+      internetChargePaise: refInv.internetChargePaise,
+      setTopBoxNo: cust.setTopBoxNo,
+      internetPlanName: cust.internetPlanName,
+      internetUsername: cust.internetUsername,
+      monthlyAmountPaise: currentMonthBillPaise,
+      previousDuePaise: priorUnpaidPaise + (currInv?.openingBalancePaise ?? 0),
+      totalPayablePaise,
+      totalPaidPaise,
+      remainingDuePaise: cumulativeRemainingPaise,
+      pendingMonths: unpaidInvs.length,
+      oldestUnpaidMonth: unpaidInvs[0]?.accountingMonth ?? null,
       creditBalancePaise: creditPaise,
       lastPaymentDate: lp ? formatDateDDMMYYYY(lp.paymentDate) : '—',
       lastPaymentAmountPaise: lp ? lp.amountPaise : null,
       lastPaymentMethod: lp ? lp.method : null,
       nextPaymentDueDate: nextDue ? formatDateDDMMYYYY(nextDue) : null,
       nextPaymentDueIso: nextDue ? getISTParts(nextDue).isoDate : null,
-      dueDate: formatDateDDMMYYYY(inv.dueDate),
+      dueDate: formatDateDDMMYYYY((unpaidInvs[0] || refInv).dueDate),
       status: computedStatus,
     };
   });
@@ -283,7 +336,7 @@ router.get('/statement/:customerId', requireAuth, async (req, res) => {
     invoice = await prisma.$transaction((tx) => ensureMonthlyInvoiceForCustomer(tx, customerId, month));
   }
 
-  const [payments, adjustments, credits] = await Promise.all([
+  const [payments, adjustments, credits, allInvoices] = await Promise.all([
     prisma.payment.findMany({
       where: { customerId, accountingMonth: month },
       include: { collectedBy: { select: { fullName: true } } },
@@ -298,7 +351,17 @@ router.get('/statement/:customerId', requireAuth, async (req, res) => {
       where: { customerId, remainingPaise: { gt: 0 } },
       _sum: { remainingPaise: true },
     }),
+    prisma.invoice.findMany({
+      where: { customerId, accountingMonth: { lte: month } },
+      orderBy: { accountingMonth: 'asc' },
+    }),
   ]);
+
+  const unpaidInvoices = allInvoices.filter((i) => i.remainingDuePaise > 0);
+  const priorUnpaidPaise = unpaidInvoices
+    .filter((i) => i.accountingMonth < month)
+    .reduce((s, i) => s + i.remainingDuePaise, 0);
+  const cumulativeOutstandingPaise = unpaidInvoices.reduce((s, i) => s + i.remainingDuePaise, 0);
 
   return res.json({
     business: settings,
@@ -306,6 +369,10 @@ router.get('/statement/:customerId', requireAuth, async (req, res) => {
     accountingMonth: month,
     monthLabel: formatMonthLabel(month),
     invoice,
+    priorUnpaidPaise,
+    cumulativeOutstandingPaise,
+    pendingMonthsCount: unpaidInvoices.length,
+    oldestUnpaidMonth: unpaidInvoices[0]?.accountingMonth ?? null,
     payments,
     adjustments,
     creditBalancePaise: credits._sum.remainingPaise || 0,
@@ -365,6 +432,16 @@ router.post('/adjustment', requireAuth, requireRole('OWNER'), async (req: Authed
   } catch (err) {
     return res.status(400).json({ error: err instanceof Error ? err.message : 'Adjustment failed' });
   }
+});
+
+router.get('/reconciliation', requireAuth, requireRole('OWNER'), async (_req, res) => {
+  const report = await generateBillingReconciliationReport();
+  return res.json({ report });
+});
+
+router.post('/reconciliation/run', requireAuth, requireRole('OWNER'), async (req: AuthedRequest, res) => {
+  const result = await runSafeCumulativeReconciliation(req.authUser!.id);
+  return res.json(result);
 });
 
 export default router;

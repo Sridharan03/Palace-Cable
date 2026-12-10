@@ -22,6 +22,7 @@ interface SelectedCustomer {
   internetPlanName?: string | null;
   monthlyBillPaise: number;
   remainingDuePaise: number;
+  pendingMonthsCount?: number;
   totalPayablePaise: number;
   paidAmountPaise: number;
   lastPaymentDate?: string | null;
@@ -78,7 +79,14 @@ export const WorkerRecordPaymentPage: React.FC<{
           nextPaymentDueDate?: string | null;
           payments?: Array<{ paymentDate: string; amountPaise: number; method: string; status: string }>;
         };
-        currentLedger: { currentBillPaise: number; remainingDuePaise: number; totalPayablePaise: number; paidAmountPaise: number };
+        currentLedger: {
+          currentBillPaise: number;
+          remainingDuePaise: number;
+          cumulativeOutstandingPaise?: number;
+          pendingMonthsCount?: number;
+          totalPayablePaise: number;
+          paidAmountPaise: number;
+        };
       }>(`/api/customers/${initialCustomerId}`).then((res) => {
         const latestPay = (res.customer.payments || []).find((p) => p.status === 'CONFIRMED' || p.status === 'FLAGGED') || res.customer.payments?.[0];
         const cust: SelectedCustomer = {
@@ -94,7 +102,8 @@ export const WorkerRecordPaymentPage: React.FC<{
           setTopBoxNo: res.customer.setTopBoxNo,
           internetPlanName: res.customer.internetPlanName,
           monthlyBillPaise: res.currentLedger.currentBillPaise,
-          remainingDuePaise: res.currentLedger.remainingDuePaise,
+          remainingDuePaise: res.currentLedger.cumulativeOutstandingPaise ?? res.currentLedger.remainingDuePaise,
+          pendingMonthsCount: res.currentLedger.pendingMonthsCount,
           totalPayablePaise: res.currentLedger.totalPayablePaise,
           paidAmountPaise: res.currentLedger.paidAmountPaise,
           lastPaymentDate: res.customer.lastPaymentDate,
@@ -403,6 +412,9 @@ export const WorkerRecordPaymentPage: React.FC<{
               <p className="text-slate-500">Total Outstanding Due</p>
               <p className={`font-mono font-bold text-sm ${selected.remainingDuePaise > 0 ? 'text-red-700' : 'text-emerald-700'}`}>
                 {formatINR(selected.remainingDuePaise)}
+                {(selected.pendingMonthsCount ?? 0) > 1 && (
+                  <span className="text-[11px] font-normal text-slate-500"> ({selected.pendingMonthsCount} mo)</span>
+                )}
               </p>
             </div>
             <div>

@@ -26,6 +26,7 @@ interface WorkerCustomer {
   internetChargePaise?: number;
   monthlyBillPaise: number;
   remainingDuePaise: number;
+  pendingMonthsCount?: number;
   invoiceStatus: string;
   lastPaymentDate?: string | null;
   nextPaymentDueDate?: string | null;
@@ -170,10 +171,13 @@ export const WorkerCustomerSearch: React.FC<{ onNavigate: (path: string) => void
                     {c.internetPlanName ? ` · ${c.internetPlanName}` : ''}
                   </p>
                   <p className="text-xs mt-1">
-                    Bill: <span className="font-mono font-semibold">{formatINR(c.monthlyBillPaise)}</span> · Due:{' '}
+                    Bill: <span className="font-mono font-semibold">{formatINR(c.monthlyBillPaise)}</span> · Total Due:{' '}
                     <span className={`font-mono font-bold ${c.remainingDuePaise > 0 ? 'text-red-700' : 'text-emerald-700'}`}>
                       {formatINR(c.remainingDuePaise)}
                     </span>
+                    {(c.pendingMonthsCount ?? 0) > 1 && (
+                      <span className="font-mono text-slate-500"> ({c.pendingMonthsCount} mo)</span>
+                    )}
                   </p>
                   <p className="text-[11px] text-slate-600 mt-0.5">
                     Previous Payment:{' '}
@@ -272,10 +276,13 @@ export const WorkerCustomerDetail: React.FC<{
     };
     currentLedger: {
       openingBalancePaise: number;
+      priorUnpaidPaise?: number;
       currentBillPaise: number;
       totalPayablePaise: number;
       paidAmountPaise: number;
       remainingDuePaise: number;
+      cumulativeOutstandingPaise?: number;
+      pendingMonthsCount?: number;
       status: string;
     };
   } | null>(null);
@@ -381,17 +388,20 @@ export const WorkerCustomerDetail: React.FC<{
             <span className="font-mono font-semibold">{formatINR(l.currentBillPaise)}</span>
           </div>
           <div className="flex justify-between">
-            <span className="text-slate-500">Previous Outstanding</span>
-            <span className="font-mono">{formatINR(l.openingBalancePaise)}</span>
+            <span className="text-slate-500">Prior Months Unpaid</span>
+            <span className="font-mono">{formatINR((l.priorUnpaidPaise ?? 0) + l.openingBalancePaise)}</span>
           </div>
           <div className="flex justify-between">
             <span className="text-slate-500">Paid This Month</span>
             <span className="font-mono text-emerald-700">{formatINR(l.paidAmountPaise)}</span>
           </div>
           <div className="flex justify-between pt-2 border-t border-slate-100 text-base font-bold">
-            <span>Remaining Balance</span>
-            <span className={`font-mono ${l.remainingDuePaise > 0 ? 'text-red-700' : 'text-emerald-700'}`}>
-              {formatINR(l.remainingDuePaise)}
+            <span>
+              Total Cumulative Due
+              {(l.pendingMonthsCount ?? 0) > 1 ? ` (${l.pendingMonthsCount} mo)` : ''}
+            </span>
+            <span className={`font-mono ${(l.cumulativeOutstandingPaise ?? l.remainingDuePaise) > 0 ? 'text-red-700' : 'text-emerald-700'}`}>
+              {formatINR(l.cumulativeOutstandingPaise ?? l.remainingDuePaise)}
             </span>
           </div>
         </div>

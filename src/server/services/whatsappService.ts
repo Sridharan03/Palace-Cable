@@ -81,8 +81,8 @@ export async function getRollingCycleDueReminders(
       where: customerWhere,
       include: {
         invoices: {
-          where: { accountingMonth: currentMonth },
-          take: 1,
+          where: { accountingMonth: { lte: currentMonth }, remainingDuePaise: { gt: 0 } },
+          orderBy: { accountingMonth: 'asc' },
         },
         payments: {
           where: { status: { in: ['CONFIRMED', 'FLAGGED'] } },
@@ -116,9 +116,11 @@ export async function getRollingCycleDueReminders(
 
     const monthlyChargePaise =
       (c.cableEnabled ? c.cableChargePaise : 0) + (c.internetEnabled ? c.internetChargePaise : 0);
-    const inv = c.invoices[0];
     const lastPay = c.payments[0];
-    const remainingDuePaise = inv ? inv.remainingDuePaise : c.openingBalancePaise + monthlyChargePaise;
+    const remainingDuePaise =
+      c.invoices.length > 0
+        ? c.invoices.reduce((s, inv) => s + inv.remainingDuePaise, 0)
+        : 0;
     const normalizedPhone = formatIndianWhatsAppNumber(c.mobile);
     const nextPaymentDueFormatted = formatDateDDMMYYYY(c.nextPaymentDueDate);
     const lastPaymentFormatted = formatDateDDMMYYYY(c.lastPaymentDate || lastPay?.paymentDate);

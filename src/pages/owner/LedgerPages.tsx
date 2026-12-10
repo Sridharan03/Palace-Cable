@@ -24,7 +24,9 @@ interface MonthlyLedgerRow {
   currentBillPaise: number;
   totalPayablePaise: number;
   totalPaidPaise: number;
+  currentMonthDuePaise?: number;
   remainingDuePaise: number;
+  pendingMonthsCount?: number;
   creditBalancePaise: number;
   status: string;
   isFinalized: boolean;
@@ -279,7 +281,12 @@ export const MonthlyAccountsPage: React.FC<{
                     <td className="px-3 py-2.5 text-right font-mono font-semibold tabular-nums">{formatINR(r.totalPayablePaise)}</td>
                     <td className="px-3 py-2.5 text-right font-mono text-emerald-700 tabular-nums">{formatINR(r.totalPaidPaise)}</td>
                     <td className={`px-3 py-2.5 text-right font-mono font-bold tabular-nums ${r.remainingDuePaise > 0 ? 'text-red-700' : 'text-emerald-700'}`}>
-                      {formatINR(r.remainingDuePaise)}
+                      <div>{formatINR(r.remainingDuePaise)}</div>
+                      {(r.pendingMonthsCount ?? 0) > 1 && (
+                        <div className="text-[10px] font-normal text-slate-500">
+                          {r.pendingMonthsCount} mo pending
+                        </div>
+                      )}
                     </td>
                     <td className="px-3 py-2.5"><StatusText status={r.status} /></td>
                     <td className="px-3 py-2.5 text-right whitespace-nowrap space-x-1.5">
@@ -378,6 +385,8 @@ export const OutstandingPaymentsPage: React.FC<{
     totalPayablePaise: number;
     totalPaidPaise: number;
     remainingDuePaise: number;
+    pendingMonths?: number;
+    oldestUnpaidMonth?: string | null;
     creditBalancePaise: number;
     lastPaymentDate: string;
     status: string;
@@ -597,7 +606,14 @@ export const OutstandingPaymentsPage: React.FC<{
                   <td className="px-4 py-2.5 text-right font-mono tabular-nums">{formatINR(r.previousDuePaise)}</td>
                   <td className="px-4 py-2.5 text-right font-mono font-semibold tabular-nums">{formatINR(r.totalPayablePaise)}</td>
                   <td className="px-4 py-2.5 text-right font-mono text-emerald-700 tabular-nums">{formatINR(r.totalPaidPaise)}</td>
-                  <td className="px-4 py-2.5 text-right font-mono font-bold text-red-700 tabular-nums">{formatINR(r.remainingDuePaise)}</td>
+                  <td className="px-4 py-2.5 text-right font-mono font-bold text-red-700 tabular-nums">
+                    <div>{formatINR(r.remainingDuePaise)}</div>
+                    {(r.pendingMonths ?? 0) > 1 && (
+                      <div className="text-[10px] font-normal text-slate-500">
+                        {r.pendingMonths} mo · since {r.oldestUnpaidMonth}
+                      </div>
+                    )}
+                  </td>
                   <td className="px-4 py-2.5 font-mono text-slate-500">{r.lastPaymentDate}</td>
                   <td className="px-4 py-2.5"><StatusText status={r.status} /></td>
                   <td className="px-4 py-2.5 text-right whitespace-nowrap space-x-1.5">

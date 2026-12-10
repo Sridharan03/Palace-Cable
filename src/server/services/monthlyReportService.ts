@@ -140,6 +140,7 @@ export async function buildMonthlyReportData(accountingMonth: string): Promise<M
     closing,
     customers,
     invoices,
+    allInvoicesUpToMonth,
     allMonthPayments,
     pendingCorrections,
     pendingReversals,
@@ -163,6 +164,10 @@ export async function buildMonthlyReportData(accountingMonth: string): Promise<M
     prisma.invoice.findMany({
       where: { accountingMonth },
       orderBy: { customerId: 'asc' },
+    }),
+    prisma.invoice.findMany({
+      where: { accountingMonth: { lte: accountingMonth }, customer: { isDeleted: false } },
+      orderBy: [{ customerId: 'asc' }, { accountingMonth: 'asc' }],
     }),
     prisma.payment.findMany({
       where: { accountingMonth },
@@ -206,6 +211,12 @@ export async function buildMonthlyReportData(accountingMonth: string): Promise<M
 
   const useImmutableSnapshot = closing?.status === 'FINALIZED' && closing.customerSnapshots.length > 0;
   const invMap = new Map(invoices.map((i) => [i.customerId, i]));
+  const allInvByCust = new Map<number, typeof allInvoicesUpToMonth>();
+  for (const inv of allInvoicesUpToMonth) {
+    const list = allInvByCust.get(inv.customerId) || [];
+    list.push(inv);
+    allInvByCust.set(inv.customerId, list);
+  }
 
   // Build customer ledger rows
   const customerLedger = useImmutableSnapshot
@@ -236,14 +247,22 @@ export async function buildMonthlyReportData(accountingMonth: string): Promise<M
       })
     : customers.map((c) => {
         const inv = invMap.get(c.id);
+        const custAll = allInvByCust.get(c.id) || [];
+        const priorUnpaid = custAll
+          .filter((i) => i.accountingMonth < accountingMonth && i.remainingDuePaise > 0)
+          .reduce((s, i) => s + i.remainingDuePaise, 0);
+        const cumulativeDue = custAll
+          .filter((i) => i.remainingDuePaise > 0)
+          .reduce((s, i) => s + i.remainingDuePaise, 0);
+
         const cable = inv ? inv.cableChargePaise : c.status === 'ACTIVE' && c.cableEnabled ? c.cableChargePaise : 0;
         const internet = inv ? inv.internetChargePaise : c.status === 'ACTIVE' && c.internetEnabled ? c.internetChargePaise : 0;
-        const opening = inv ? inv.openingBalancePaise : c.openingBalancePaise;
+        const opening = priorUnpaid + (inv ? inv.openingBalancePaise : custAll.length === 0 ? c.openingBalancePaise : 0);
         const adj = inv ? inv.adjustmentPaise : 0;
         const currentBill = inv ? inv.currentBillPaise : cable + internet;
-        const totalPayable = inv ? inv.totalPayablePaise : opening + currentBill;
+        const totalPayable = opening + currentBill;
         const totalPaid = inv ? inv.paidAmountPaise + inv.creditAppliedPaise : 0;
-        const remaining = inv ? inv.remainingDuePaise : totalPayable;
+        const remaining = inv || custAll.length > 0 ? cumulativeDue : totalPayable;
         const paymentStatus = remaining <= 0 ? 'PAID' : totalPaid > 0 ? 'PARTIAL' : 'UNPAID';
         return {
           customerId: c.id,

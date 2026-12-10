@@ -8,6 +8,7 @@ import { createDatabaseBackup } from './backupService.ts';
 
 export const GOOGLE_SHEET_TABS = [
   'Customer Master',
+  'Monthly Billing History',
   'Payment History',
   'Monthly Summary',
   'Pending Customers',
@@ -207,6 +208,23 @@ const HEADERS: Record<GoogleSheetTabName, string[]> = {
     'Next Payment Due Date (IST)',
     'Last Synced (IST)',
   ],
+  'Monthly Billing History': [
+    'Invoice ID',
+    'Invoice Number',
+    'Customer ID',
+    'Customer Code',
+    'Customer Name',
+    'Accounting Month',
+    'Billing Date (IST)',
+    'Due Date (IST)',
+    'Monthly Charge (INR)',
+    'Amount Paid (INR)',
+    'Credit Applied (INR)',
+    'Outstanding Balance (INR)',
+    'Payment Status',
+    'Payment Allocations',
+    'Last Synced (IST)',
+  ],
   'Payment History': [
     'Payment ID',
     'Transaction ID',
@@ -248,6 +266,8 @@ const HEADERS: Record<GoogleSheetTabName, string[]> = {
     'Area',
     'Monthly Charge (INR)',
     'Outstanding Balance (INR)',
+    'Pending Months',
+    'Oldest Unpaid Month',
     'Last Payment Date (IST)',
     'Next Payment Due Date (IST)',
     'Payment Status',
@@ -411,6 +431,98 @@ async function syncCustomerMasterRows(gw: SheetsGateway, customerIds?: number[])
   return updates.length + appends.length;
 }
 
+async function syncMonthlyBillingHistoryRows(
+  gw: SheetsGateway,
+  customerIds?: number[]
+): Promise<number> {
+  const prisma = getPrisma();
+  const existingRows = await gw.getValues(`${quoteTab('Monthly Billing History')}!A1:O`);
+  const rowMap = new Map<string, { rowNum: number; values: string[] }>();
+  for (let i = 1; i < existingRows.length; i++) {
+    const idKey = String(existingRows[i][0] || '').trim();
+    if (idKey) {
+      rowMap.set(idKey, { rowNum: i + 1, values: existingRows[i] });
+    }
+  }
+
+  const invoices = await prisma.invoice.findMany({
+    where: {
+      customer: { isDeleted: false },
+      ...(customerIds && customerIds.length > 0 ? { customerId: { in: customerIds } } : {}),
+    },
+    include: {
+      customer: { select: { id: true, customerCode: true, name: true } },
+      allocations: {
+        include: {
+          payment: {
+            select: { receiptNumber: true, paymentDate: true, status: true },
+          },
+        },
+        orderBy: { createdAt: 'asc' },
+      },
+    },
+    orderBy: [{ accountingMonth: 'asc' }, { customerId: 'asc' }],
+  });
+
+  const syncedAt = formatDateTimeIST(new Date());
+  const updates: Array<{ range: string; values: SheetCellValue[][] }> = [];
+  const appends: SheetCellValue[][] = [];
+
+  for (const inv of invoices) {
+    const allocText =
+      inv.allocations.length > 0
+        ? inv.allocations
+            .map(
+              (a) =>
+                `${a.payment.receiptNumber}: ₹${paiseToInrNumber(a.allocatedAmountPaise)} (${formatDateDDMMYYYY(a.payment.paymentDate)})`
+            )
+            .join('; ')
+        : '—';
+
+    const status = computeInvoiceStatus(
+      inv.remainingDuePaise,
+      inv.paidAmountPaise,
+      inv.creditAppliedPaise,
+      inv.dueDate
+    );
+
+    const row: SheetCellValue[] = [
+      String(inv.id),
+      inv.invoiceNumber,
+      String(inv.customerId),
+      inv.customer.customerCode,
+      inv.customer.name,
+      inv.accountingMonth,
+      formatDateDDMMYYYY(inv.billingDate),
+      formatDateDDMMYYYY(inv.dueDate),
+      paiseToInrNumber(inv.totalPayablePaise),
+      paiseToInrNumber(inv.paidAmountPaise),
+      paiseToInrNumber(inv.creditAppliedPaise),
+      paiseToInrNumber(inv.remainingDuePaise),
+      status,
+      allocText,
+      syncedAt,
+    ];
+
+    const existing = rowMap.get(String(inv.id));
+    if (existing) {
+      if (!rowsEqual(existing.values.slice(0, 14), row.slice(0, 14))) {
+        updates.push({
+          range: `${quoteTab('Monthly Billing History')}!A${existing.rowNum}:O${existing.rowNum}`,
+          values: [row],
+        });
+      }
+    } else {
+      appends.push(row);
+    }
+  }
+
+  await gw.batchUpdateValues(updates);
+  await gw.appendValues(`${quoteTab('Monthly Billing History')}!A:O`, appends);
+
+  return updates.length + appends.length;
+}
+
 async function syncPaymentHistoryRows(gw: SheetsGateway, paymentIds?: number[]): Promise<number> {
   const prisma = getPrisma();
   const existingRows = await gw.getValues(`${quoteTab('Payment History')}!A1:P`);
@@ -524,10 +636,18 @@ async function syncMonthlySummaryRows(gw: SheetsGateway, targetMonths?: string[]
       new Date(`${month}-15T12:00:00+05:30`)
     );
 
-    const [closing, period, invoices, payments] = await Promise.all([
+    const [closing, period, invoices, cumulativeUnpaidInvoices, payments] = await Promise.all([
       prisma.monthlyClosing.findUnique({ where: { accountingMonth: month } }),
       prisma.billingPeriod.findUnique({ where: { billingPeriod: month } }),
       prisma.invoice.findMany({ where: { accountingMonth: month } }),
+      prisma.invoice.findMany({
+        where: {
+          accountingMonth: { lte: month },
+          remainingDuePaise: { gt: 0 },
+          customer: { isDeleted: false },
+        },
+        select: { customerId: true, remainingDuePaise: true },
+      }),
       prisma.payment.findMany({
         where: { accountingMonth: month, status: { in: ['CONFIRMED', 'FLAGGED'] } },
       }),
@@ -564,9 +684,10 @@ async function syncMonthlySummaryRows(gw: SheetsGateway, targetMonths?: string[]
       closing?.status === 'FINALIZED'
         ? closing.activeCustomers
         : allCustomers.filter((c) => c.status === 'ACTIVE').length;
-    const pendingAmountsPaise = invoices.reduce((s, inv) => s + Math.max(0, inv.remainingDuePaise), 0);
-    const paidCustomerCount = invoices.filter((inv) => inv.remainingDuePaise <= 0).length;
-    const unpaidCustomerCount = invoices.filter((inv) => inv.remainingDuePaise > 0).length;
+    const pendingAmountsPaise = cumulativeUnpaidInvoices.reduce((s, inv) => s + Math.max(0, inv.remainingDuePaise), 0);
+    const unpaidCustomerIdSet = new Set(cumulativeUnpaidInvoices.map((u) => u.customerId));
+    const unpaidCustomerCount = unpaidCustomerIdSet.size;
+    const paidCustomerCount = Math.max(0, activeCustomers - unpaidCustomerCount);
     const closingStatus = closing?.status || period?.status || 'OPEN';
 
     const row: SheetCellValue[] = [
@@ -611,29 +732,70 @@ async function syncMonthlySummaryRows(gw: SheetsGateway, targetMonths?: string[]
 async function syncPendingCustomersTab(gw: SheetsGateway): Promise<number> {
   const prisma = getPrisma();
   const currMonth = getISTParts().yearMonth;
-  const existingRows = await gw.getValues(`${quoteTab('Pending Customers')}!A1:K`);
+  const existingRows = await gw.getValues(`${quoteTab('Pending Customers')}!A1:M`);
   const syncedAt = formatDateTimeIST(new Date());
 
-  const invoices = await prisma.invoice.findMany({
+  const unpaidInvoices = await prisma.invoice.findMany({
     where: {
-      accountingMonth: currMonth,
+      accountingMonth: { lte: currMonth },
       remainingDuePaise: { gt: 0 },
       customer: { isDeleted: false },
     },
     include: { customer: true },
-    orderBy: [{ remainingDuePaise: 'desc' }, { customer: { customerCode: 'asc' } }],
+    orderBy: [{ accountingMonth: 'asc' }, { id: 'asc' }],
   });
 
-  const rows: SheetCellValue[][] = invoices.map((inv) => {
-    const c = inv.customer;
+  const byCustomer = new Map<
+    number,
+    {
+      customer: (typeof unpaidInvoices)[number]['customer'];
+      pendingMonths: number;
+      oldestUnpaidMonth: string;
+      totalOutstandingPaise: number;
+      hasPartial: boolean;
+      hasPastDue: boolean;
+      earliestDueDate: Date;
+    }
+  >();
+
+  const now = new Date();
+  for (const inv of unpaidInvoices) {
+    const existing = byCustomer.get(inv.customerId);
+    const isPartial = inv.paidAmountPaise > 0 || inv.creditAppliedPaise > 0;
+    const isPastDue = now > inv.dueDate;
+    if (!existing) {
+      byCustomer.set(inv.customerId, {
+        customer: inv.customer,
+        pendingMonths: 1,
+        oldestUnpaidMonth: inv.accountingMonth,
+        totalOutstandingPaise: inv.remainingDuePaise,
+        hasPartial: isPartial,
+        hasPastDue: isPastDue,
+        earliestDueDate: inv.dueDate,
+      });
+    } else {
+      existing.pendingMonths += 1;
+      existing.totalOutstandingPaise += inv.remainingDuePaise;
+      if (inv.accountingMonth < existing.oldestUnpaidMonth) {
+        existing.oldestUnpaidMonth = inv.accountingMonth;
+      }
+      if (isPartial) existing.hasPartial = true;
+      if (isPastDue) existing.hasPastDue = true;
+    }
+  }
+
+  const sortedEntries = Array.from(byCustomer.values()).sort((a, b) => {
+    if (b.totalOutstandingPaise !== a.totalOutstandingPaise) {
+      return b.totalOutstandingPaise - a.totalOutstandingPaise;
+    }
+    return a.customer.customerCode.localeCompare(b.customer.customerCode);
+  });
+
+  const rows: SheetCellValue[][] = sortedEntries.map((entry) => {
+    const c = entry.customer;
     const monthlyPaise =
       (c.cableEnabled ? c.cableChargePaise : 0) + (c.internetEnabled ? c.internetChargePaise : 0);
-    const status = computeInvoiceStatus(
-      inv.remainingDuePaise,
-      inv.paidAmountPaise,
-      inv.creditAppliedPaise,
-      inv.dueDate
-    );
+    const status = entry.hasPartial ? 'PARTIAL' : entry.hasPastDue ? 'OVERDUE' : 'UNPAID';
     return [
       String(c.id),
       c.customerCode,
@@ -641,27 +803,29 @@ async function syncPendingCustomersTab(gw: SheetsGateway): Promise<number> {
       c.mobile,
       c.area,
       paiseToInrNumber(monthlyPaise),
-      paiseToInrNumber(inv.remainingDuePaise),
+      paiseToInrNumber(entry.totalOutstandingPaise),
+      entry.pendingMonths,
+      entry.oldestUnpaidMonth,
       c.lastPaymentDate ? formatDateDDMMYYYY(c.lastPaymentDate) : '—',
       c.nextPaymentDueDate
         ? formatDateDDMMYYYY(c.nextPaymentDueDate)
-        : formatDateDDMMYYYY(inv.dueDate),
+        : formatDateDDMMYYYY(entry.earliestDueDate),
       status,
       syncedAt,
     ];
   });
 
   const payload: SheetCellValue[][] = [HEADERS['Pending Customers'], ...rows];
-  await gw.updateValues(`${quoteTab('Pending Customers')}!A1:K${payload.length}`, payload);
+  await gw.updateValues(`${quoteTab('Pending Customers')}!A1:M${payload.length}`, payload);
 
   // Only blank out trailing old rows AFTER new rows succeed cleanly
   if (existingRows.length > payload.length) {
     const clearRows: SheetCellValue[][] = [];
     for (let r = payload.length; r < existingRows.length; r++) {
-      clearRows.push(new Array(11).fill(''));
+      clearRows.push(new Array(13).fill(''));
     }
     await gw.updateValues(
-      `${quoteTab('Pending Customers')}!A${payload.length + 1}:K${existingRows.length}`,
+      `${quoteTab('Pending Customers')}!A${payload.length + 1}:M${existingRows.length}`,
       clearRows
     );
   }
@@ -891,7 +1055,9 @@ async function executeSyncJob(gw: SheetsGateway, job: { eventType: string; entit
   switch (job.eventType) {
     case 'CUSTOMER_UPSERT': {
       const id = Number(job.entityId);
-      rowsSynced += await syncCustomerMasterRows(gw, Number.isInteger(id) && id > 0 ? [id] : undefined);
+      const custFilter = Number.isInteger(id) && id > 0 ? [id] : undefined;
+      rowsSynced += await syncCustomerMasterRows(gw, custFilter);
+      rowsSynced += await syncMonthlyBillingHistoryRows(gw, custFilter);
       rowsSynced += await syncPendingCustomersTab(gw);
       rowsSynced += await syncMonthlySummaryRows(gw, [getISTParts().yearMonth]);
       break;
@@ -906,8 +1072,10 @@ async function executeSyncJob(gw: SheetsGateway, job: { eventType: string; entit
       rowsSynced += await syncPaymentHistoryRows(gw, Number.isInteger(paymentId) ? [paymentId] : undefined);
       if (payment) {
         rowsSynced += await syncCustomerMasterRows(gw, [payment.customerId]);
+        rowsSynced += await syncMonthlyBillingHistoryRows(gw, [payment.customerId]);
         rowsSynced += await syncMonthlySummaryRows(gw, [payment.accountingMonth]);
       } else {
+        rowsSynced += await syncMonthlyBillingHistoryRows(gw);
         rowsSynced += await syncMonthlySummaryRows(gw);
       }
       rowsSynced += await syncPendingCustomersTab(gw);
@@ -924,7 +1092,10 @@ async function executeSyncJob(gw: SheetsGateway, job: { eventType: string; entit
       rowsSynced += await syncPaymentHistoryRows(gw, Number.isInteger(paymentId) ? [paymentId] : undefined);
       if (payment) {
         rowsSynced += await syncCustomerMasterRows(gw, [payment.customerId]);
+        rowsSynced += await syncMonthlyBillingHistoryRows(gw, [payment.customerId]);
         rowsSynced += await syncMonthlySummaryRows(gw, [payment.accountingMonth]);
+      } else {
+        rowsSynced += await syncMonthlyBillingHistoryRows(gw);
       }
       rowsSynced += await syncPendingCustomersTab(gw);
       break;
@@ -935,6 +1106,7 @@ async function executeSyncJob(gw: SheetsGateway, job: { eventType: string; entit
       const cid = Number(cidStr);
       if (Number.isInteger(cid) && cid > 0) {
         rowsSynced += await syncCustomerMasterRows(gw, [cid]);
+        rowsSynced += await syncMonthlyBillingHistoryRows(gw, [cid]);
       }
       if (monthStr && /^\d{4}-\d{2}$/.test(monthStr)) {
         rowsSynced += await syncMonthlySummaryRows(gw, [monthStr]);
@@ -945,6 +1117,7 @@ async function executeSyncJob(gw: SheetsGateway, job: { eventType: string; entit
 
     case 'MONTHLY_SUMMARY': {
       const monthStr = /^\d{4}-\d{2}$/.test(job.entityId) ? job.entityId : getISTParts().yearMonth;
+      rowsSynced += await syncMonthlyBillingHistoryRows(gw);
       rowsSynced += await syncMonthlySummaryRows(gw, [monthStr]);
       rowsSynced += await syncPendingCustomersTab(gw);
       break;
@@ -953,6 +1126,7 @@ async function executeSyncJob(gw: SheetsGateway, job: { eventType: string; entit
     case 'FULL_SYNC':
     default: {
       rowsSynced += await syncCustomerMasterRows(gw);
+      rowsSynced += await syncMonthlyBillingHistoryRows(gw);
       rowsSynced += await syncPaymentHistoryRows(gw);
       rowsSynced += await syncMonthlySummaryRows(gw);
       rowsSynced += await syncPendingCustomersTab(gw);
@@ -1111,16 +1285,19 @@ export async function runFullGoogleSheetsSync(options: {
     const tabsInfo = await ensureRequiredTabsExist(gw);
 
     const customerRows = await syncCustomerMasterRows(gw);
+    const billingHistoryRows = await syncMonthlyBillingHistoryRows(gw);
     const paymentRows = await syncPaymentHistoryRows(gw);
     const monthlyRows = await syncMonthlySummaryRows(gw);
     const pendingRows = await syncPendingCustomersTab(gw);
     const reversalRows = await syncPaymentReversalsRows(gw);
 
-    const totalRows = customerRows + paymentRows + monthlyRows + pendingRows + reversalRows;
+    const totalRows =
+      customerRows + billingHistoryRows + paymentRows + monthlyRows + pendingRows + reversalRows;
     const summary = {
       spreadsheetTitle: tabsInfo.spreadsheetTitle,
       createdTabs: tabsInfo.createdTabs,
       customerRows,
+      billingHistoryRows,
       paymentRows,
       monthlyRows,
       pendingRows,
@@ -1194,7 +1371,7 @@ export async function testGoogleSheetsConnection(actorId?: number | null) {
     rowsSynced: 0,
     status: 'SUCCESS',
     triggeredBy: actorId ? `OWNER#${actorId}` : 'SYSTEM',
-    notes: `Verified access and ensured 6 backup tabs exist (${tabsInfo.createdTabs.length} created).`,
+    notes: `Verified access and ensured 7 backup tabs exist (${tabsInfo.createdTabs.length} created).`,
   });
 
   await updateSyncState({

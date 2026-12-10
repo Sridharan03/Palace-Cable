@@ -175,6 +175,16 @@ export async function generateMonthlyInvoicePdf(
     invoice = await prisma.$transaction((tx) => ensureMonthlyInvoiceForCustomer(tx, customerId, month));
   }
 
+  const priorUnpaidInvoices = await prisma.invoice.findMany({
+    where: {
+      customerId,
+      accountingMonth: { lt: month },
+      remainingDuePaise: { gt: 0 },
+    },
+    orderBy: { accountingMonth: 'asc' },
+  });
+  const priorUnpaidPaise = priorUnpaidInvoices.reduce((s, i) => s + i.remainingDuePaise, 0);
+
   const businessName = settings?.businessName || 'CableNet Manager';
   const businessAddress = settings?.businessAddress || 'Local Cable & Broadband Services';
   const contactNumber = settings?.contactNumber || '+91 98450 12345';
@@ -182,7 +192,8 @@ export async function generateMonthlyInvoicePdf(
   const monthLabel = formatMonthLabel(month);
   const dueDateFormatted = formatDateDDMMYYYY(invoice.dueDate);
   const billingDateFormatted = formatDateDDMMYYYY(invoice.billingDate);
-  const balanceDueRupees = Math.round(invoice.remainingDuePaise / 100);
+  const cumulativeDuePaise = priorUnpaidPaise + invoice.remainingDuePaise;
+  const balanceDueRupees = Math.round(cumulativeDuePaise / 100);
 
   const safeCode = customer.customerCode.replace(/[^A-Za-z0-9_-]/g, '_');
   const filename = `Invoice_${safeCode}_${month}.pdf`;
@@ -294,14 +305,16 @@ export async function generateMonthlyInvoicePdf(
   pdf.rectFill(290, cursorY, 265, 134, 0.973, 0.980, 0.988);
   pdf.rectStroke(290, cursorY, 265, 134, 0.82, 0.86, 0.91);
 
-  pdf.text(304, cursorY + 22, 'Opening Balance:', { font: 'F1', size: 9.5, color: [0.35, 0.41, 0.50] });
-  pdf.text(543, cursorY + 22, formatRs(invoice.openingBalancePaise), { font: 'F3', size: 9.5, align: 'right' });
+  const displayOpening = priorUnpaidPaise + invoice.openingBalancePaise;
+  const displayTotalPayable = displayOpening + invoice.currentBillPaise;
+  pdf.text(304, cursorY + 22, 'Prior Unpaid / Opening:', { font: 'F1', size: 9.5, color: [0.35, 0.41, 0.50] });
+  pdf.text(543, cursorY + 22, formatRs(displayOpening), { font: 'F3', size: 9.5, align: 'right' });
 
   pdf.text(304, cursorY + 42, 'Current Month Charges:', { font: 'F1', size: 9.5, color: [0.35, 0.41, 0.50] });
   pdf.text(543, cursorY + 42, formatRs(invoice.currentBillPaise), { font: 'F3', size: 9.5, align: 'right' });
 
   pdf.text(304, cursorY + 62, 'Total Payable:', { font: 'F2', size: 10 });
-  pdf.text(543, cursorY + 62, formatRs(invoice.totalPayablePaise), { font: 'F3', size: 10, align: 'right' });
+  pdf.text(543, cursorY + 62, formatRs(displayTotalPayable), { font: 'F3', size: 10, align: 'right' });
 
   const totalSettled = invoice.paidAmountPaise + invoice.creditAppliedPaise;
   pdf.text(304, cursorY + 82, 'Paid / Credit Applied:', { font: 'F1', size: 9.5, color: [0.02, 0.47, 0.34] });
@@ -310,8 +323,8 @@ export async function generateMonthlyInvoicePdf(
   pdf.line(302, cursorY + 95, 543, cursorY + 95, 0.78, 0.82, 0.88, 0.8);
 
   pdf.rectFill(290, cursorY + 98, 265, 36, 0.059, 0.090, 0.165);
-  pdf.text(304, cursorY + 120, 'BALANCE DUE:', { font: 'F2', size: 11, color: [1, 1, 1] });
-  pdf.text(543, cursorY + 120, formatRs(invoice.remainingDuePaise), { font: 'F3', size: 12, color: [1, 1, 1], align: 'right' });
+  pdf.text(304, cursorY + 120, 'TOTAL BALANCE DUE:', { font: 'F2', size: 10.5, color: [1, 1, 1] });
+  pdf.text(543, cursorY + 120, formatRs(cumulativeDuePaise), { font: 'F3', size: 12, color: [1, 1, 1], align: 'right' });
 
   // Payment Instructions Box on left
   pdf.rectFill(40, cursorY, 236, 134, 1, 1, 1);

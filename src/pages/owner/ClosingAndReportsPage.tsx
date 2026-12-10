@@ -209,6 +209,34 @@ interface MonthlyReportData {
   }>;
 }
 
+interface ReconciliationReportData {
+  generatedAt: string;
+  currentMonthLabel: string;
+  summary: {
+    totalCustomers: number;
+    activeCustomers: number;
+    totalInvoices: number;
+    unpaidInvoices: number;
+    confirmedPaymentsCount: number;
+    totalHistoricalPaymentsPaise: number;
+    totalBilledPaise: number;
+    totalAllocatedPaidPaise: number;
+    totalCumulativeOutstandingPaise: number;
+    pendingBuckets: { m1: number; m2: number; m3: number; m4Plus: number };
+    inconsistencyCount: number;
+    highSeverityCount: number;
+  };
+  inconsistencies: Array<{
+    type: string;
+    severity: string;
+    customerCode: string;
+    customerName: string;
+    accountingMonth?: string;
+    detail: string;
+  }>;
+  safeToProceed: boolean;
+}
+
 type ReportSectionTab = 'overview' | 'ledger' | 'paid_unpaid' | 'events';
 
 export const ClosingAndReportsPage: React.FC<{
@@ -222,6 +250,7 @@ export const ClosingAndReportsPage: React.FC<{
   const [selectedMonth, setSelectedMonth] = useState(defaultMonth);
   const [detail, setDetail] = useState<ClosingDetailResponse | null>(null);
   const [report, setReport] = useState<MonthlyReportData | null>(null);
+  const [recon, setRecon] = useState<ReconciliationReportData | null>(null);
   const [reportTab, setReportTab] = useState<ReportSectionTab>('overview');
   const [ledgerFilter, setLedgerFilter] = useState<'ALL' | 'PAID' | 'PARTIAL' | 'UNPAID'>('ALL');
   const [ledgerSearch, setLedgerSearch] = useState('');
@@ -250,12 +279,14 @@ export const ClosingAndReportsPage: React.FC<{
     setLoading(true);
     setError('');
     try {
-      const [detailRes, reportRes] = await Promise.all([
+      const [detailRes, reportRes, reconRes] = await Promise.all([
         apiFetch<ClosingDetailResponse>(`/api/closings/${month}`),
         apiFetch<{ report: MonthlyReportData }>(`/api/reports/monthly?month=${month}&format=json`),
+        apiFetch<{ report: ReconciliationReportData }>('/api/ledger/reconciliation').catch(() => null),
       ]);
       setDetail(detailRes);
       setReport(reportRes?.report || null);
+      if (reconRes?.report) setRecon(reconRes.report);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load closing & report details');
     } finally {
@@ -354,7 +385,7 @@ export const ClosingAndReportsPage: React.FC<{
               : 'Monthly Cycle, Closing & Reports'}
           </h1>
           <p className="text-xs text-slate-500 mt-0.5">
-            Month-end cutoff → Previous-month report → Owner approval lock → Day-1 carry-forward reset → PDF &amp; 8-sheet Excel export
+            Month-end cutoff → Previous-month report → Owner approval lock → New month separate bills (unpaid dues never reset) → PDF &amp; Excel export
           </p>
         </div>
 
@@ -443,7 +474,7 @@ export const ClosingAndReportsPage: React.FC<{
                   runAction(
                     '/api/cron/monthly-start',
                     { billingPeriod: cycleStatus.currentMonth },
-                    `${cycleStatus.currentMonthLabel} billing period active with carried-forward balances.`
+                    `${cycleStatus.currentMonthLabel} monthly bills generated; all prior unpaid bills preserved.`
                   )
                 }
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg cursor-pointer disabled:opacity-50"
@@ -707,6 +738,47 @@ export const ClosingAndReportsPage: React.FC<{
           </div>
         )}
       </div>
+
+      {recon && (
+        <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h3 className="text-sm font-semibold text-slate-900">
+                Cumulative Billing &amp; Data Reconciliation Audit
+              </h3>
+              <p className="text-xs text-slate-500">
+                {recon.summary.totalCustomers} customers · {recon.summary.totalInvoices} monthly bills · {recon.summary.unpaidInvoices} unpaid bills · Cumulative due{' '}
+                <strong className="font-mono text-red-700">{formatINR(recon.summary.totalCumulativeOutstandingPaise)}</strong>
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-3 text-xs">
+              <span className="font-mono text-slate-600">
+                1mo: {recon.summary.pendingBuckets.m1} · 2mo: {recon.summary.pendingBuckets.m2} · 3mo: {recon.summary.pendingBuckets.m3} · 4+mo: {recon.summary.pendingBuckets.m4Plus}
+              </span>
+              <span className={`font-semibold ${recon.safeToProceed ? 'text-emerald-700' : 'text-amber-700'}`}>
+                {recon.summary.inconsistencyCount === 0
+                  ? 'Zero inconsistencies'
+                  : `${recon.summary.inconsistencyCount} notice(s) (${recon.summary.highSeverityCount} high)`}
+              </span>
+            </div>
+          </div>
+          {recon.inconsistencies.length > 0 && (
+            <div className="divide-y divide-slate-100 border border-slate-200 rounded-lg max-h-40 overflow-y-auto text-xs">
+              {recon.inconsistencies.slice(0, 12).map((inc, idx) => (
+                <div key={idx} className="px-3.5 py-2 flex items-center justify-between gap-3">
+                  <div>
+                    <span className="font-mono font-semibold text-slate-800">{inc.customerCode}</span> ·{' '}
+                    <span className="text-slate-700">{inc.detail}</span>
+                  </div>
+                  <span className={`font-mono font-semibold ${inc.severity === 'HIGH' ? 'text-red-700' : 'text-amber-700'}`}>
+                    {inc.severity}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Report Section Switcher */}
       {!loading && report && (

@@ -24,7 +24,10 @@ export interface CustomerListRow {
   internetUsername?: string | null;
   internetSpeed?: string | null;
   monthlyBillPaise: number;
+  currentMonthDuePaise?: number;
   remainingDuePaise: number;
+  pendingMonthsCount?: number;
+  oldestUnpaidMonth?: string | null;
   invoiceStatus: string;
   nextPaymentDueDate?: string | null;
   previousPayment?: {
@@ -204,11 +207,18 @@ export const CustomersPage: React.FC<{
       },
       {
         accessorKey: 'remainingDuePaise',
-        header: 'Current Due',
+        header: 'Total Due',
         cell: ({ row }) => (
-          <span className={`font-mono font-semibold tabular-nums ${row.original.remainingDuePaise > 0 ? 'text-red-700' : 'text-emerald-700'}`}>
-            {formatINR(row.original.remainingDuePaise)}
-          </span>
+          <div>
+            <span className={`font-mono font-semibold tabular-nums ${row.original.remainingDuePaise > 0 ? 'text-red-700' : 'text-emerald-700'}`}>
+              {formatINR(row.original.remainingDuePaise)}
+            </span>
+            {(row.original.pendingMonthsCount ?? 0) > 1 && (
+              <div className="text-[10px] font-mono text-slate-500">
+                {row.original.pendingMonthsCount} mo pending
+              </div>
+            )}
+          </div>
         ),
       },
       {

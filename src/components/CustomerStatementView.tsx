@@ -53,6 +53,10 @@ interface StatementData {
     createdAt: string;
     createdBy: { fullName: string };
   }>;
+  priorUnpaidPaise?: number;
+  cumulativeOutstandingPaise?: number;
+  pendingMonthsCount?: number;
+  oldestUnpaidMonth?: string | null;
   creditBalancePaise: number;
 }
 
@@ -192,11 +196,29 @@ export const CustomerStatementView: React.FC<{
                       </td>
                     </tr>
                     <tr className="bg-slate-50 font-bold">
-                      <td className="px-4 py-2.5 text-slate-900">Remaining Outstanding Due</td>
+                      <td className="px-4 py-2.5 text-slate-900">This Month Balance Due</td>
                       <td className={`px-4 py-2.5 text-right font-mono tabular-nums ${data.invoice.remainingDuePaise > 0 ? 'text-red-700' : 'text-emerald-700'}`}>
                         {formatINR(data.invoice.remainingDuePaise, true)}
                       </td>
                     </tr>
+                    {(data.priorUnpaidPaise ?? 0) > 0 && (
+                      <>
+                        <tr>
+                          <td className="px-4 py-2 text-slate-700">
+                            Prior Unpaid Months Balance ({Math.max(1, (data.pendingMonthsCount ?? 1) - (data.invoice.remainingDuePaise > 0 ? 1 : 0))} prior mo)
+                          </td>
+                          <td className="px-4 py-2 text-right font-mono font-medium text-red-700 tabular-nums">
+                            {formatINR(data.priorUnpaidPaise ?? 0, true)}
+                          </td>
+                        </tr>
+                        <tr className="bg-red-50/60 font-bold">
+                          <td className="px-4 py-2.5 text-slate-900">Total Cumulative Outstanding Due</td>
+                          <td className="px-4 py-2.5 text-right font-mono text-red-700 tabular-nums">
+                            {formatINR(data.cumulativeOutstandingPaise ?? data.invoice.remainingDuePaise, true)}
+                          </td>
+                        </tr>
+                      </>
+                    )}
                     {data.creditBalancePaise > 0 && (
                       <tr>
                         <td className="px-4 py-2 text-blue-700 font-medium">Available Customer Credit</td>

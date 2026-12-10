@@ -134,7 +134,7 @@ async function syncCurrentMonthInvoiceAndSubscriptionsTx(
   const isActive = customer.status === 'ACTIVE';
   const cableChargePaise = isActive && customer.cableEnabled ? customer.cableChargePaise : 0;
   const internetChargePaise = isActive && customer.internetEnabled ? customer.internetChargePaise : 0;
-  const openingBalancePaise = priorInv ? inv.openingBalancePaise : customer.openingBalancePaise;
+  const openingBalancePaise = priorInv ? 0 : customer.openingBalancePaise;
   const currentBillPaise = cableChargePaise + internetChargePaise + inv.adjustmentPaise;
   const totalPayablePaise = openingBalancePaise + currentBillPaise;
   const remainingDuePaise = Math.max(0, totalPayablePaise - inv.paidAmountPaise - inv.creditAppliedPaise);
@@ -576,30 +576,59 @@ router.get('/', requireAuth, async (req, res) => {
   ]);
 
   const customerIds = customers.map((c) => c.id);
-  const latestPayments = customerIds.length
-    ? await prisma.payment.findMany({
-        where: {
-          customerId: { in: customerIds },
-          status: { in: ['CONFIRMED', 'FLAGGED'] },
-        },
-        orderBy: { paymentDate: 'desc' },
-        distinct: ['customerId'],
-        select: {
-          customerId: true,
-          paymentDate: true,
-          amountPaise: true,
-          method: true,
-          receiptNumber: true,
-        },
-      })
-    : [];
+  const [latestPayments, unpaidInvoices] = customerIds.length
+    ? await Promise.all([
+        prisma.payment.findMany({
+          where: {
+            customerId: { in: customerIds },
+            status: { in: ['CONFIRMED', 'FLAGGED'] },
+          },
+          orderBy: { paymentDate: 'desc' },
+          distinct: ['customerId'],
+          select: {
+            customerId: true,
+            paymentDate: true,
+            amountPaise: true,
+            method: true,
+            receiptNumber: true,
+          },
+        }),
+        prisma.invoice.findMany({
+          where: {
+            customerId: { in: customerIds },
+            accountingMonth: { lte: currMonth },
+            remainingDuePaise: { gt: 0 },
+          },
+          orderBy: [{ accountingMonth: 'asc' }, { id: 'asc' }],
+          select: {
+            customerId: true,
+            accountingMonth: true,
+            remainingDuePaise: true,
+          },
+        }),
+      ])
+    : [[], []];
+
   const latestPayMap = new Map(latestPayments.map((p) => [p.customerId, p]));
+  const unpaidByCust = new Map<number, typeof unpaidInvoices>();
+  for (const ui of unpaidInvoices) {
+    const arr = unpaidByCust.get(ui.customerId) || [];
+    arr.push(ui);
+    unpaidByCust.set(ui.customerId, arr);
+  }
 
   const enriched = customers.map((c) => {
     const inv = c.invoices[0];
+    const custUnpaid = unpaidByCust.get(c.id) || [];
     const creditPaise = c.credits.reduce((s, cr) => s + cr.remainingPaise, 0);
     const monthlyBillPaise = (c.cableEnabled ? c.cableChargePaise : 0) + (c.internetEnabled ? c.internetChargePaise : 0);
-    const remainingDuePaise = inv ? inv.remainingDuePaise : monthlyBillPaise + c.openingBalancePaise;
+    const currentMonthDuePaise = inv ? inv.remainingDuePaise : monthlyBillPaise + c.openingBalancePaise;
+    const cumulativeOutstandingPaise =
+      custUnpaid.length > 0
+        ? custUnpaid.reduce((s, u) => s + u.remainingDuePaise, 0)
+        : inv
+        ? inv.remainingDuePaise
+        : monthlyBillPaise + c.openingBalancePaise;
     const paidAmountPaise = inv ? inv.paidAmountPaise : 0;
     const totalPayablePaise = inv ? inv.totalPayablePaise : monthlyBillPaise + c.openingBalancePaise;
     const prevPay = latestPayMap.get(c.id);
@@ -611,9 +640,15 @@ router.get('/', requireAuth, async (req, res) => {
       monthlyBillPaise,
       totalPayablePaise,
       paidAmountPaise,
-      remainingDuePaise,
+      currentMonthDuePaise,
+      remainingDuePaise: cumulativeOutstandingPaise,
+      pendingMonthsCount: custUnpaid.length,
+      oldestUnpaidMonth: custUnpaid[0]?.accountingMonth ?? null,
       creditPaise,
-      invoiceStatus: inv?.status || (remainingDuePaise === 0 ? 'PAID' : 'UNPAID'),
+      invoiceStatus:
+        custUnpaid.length > 1 && cumulativeOutstandingPaise > 0
+          ? 'OVERDUE'
+          : inv?.status || (cumulativeOutstandingPaise === 0 ? 'PAID' : 'UNPAID'),
       previousPayment: prevPay
         ? {
             paymentDate: prevPay.paymentDate.toISOString(),
@@ -649,11 +684,37 @@ router.get('/:id', requireAuth, async (req: AuthedRequest, res) => {
     include: {
       assignedWorker: { select: { id: true, fullName: true, username: true } },
       subscriptions: { include: { servicePlan: true }, orderBy: { createdAt: 'desc' } },
-      invoices: { include: { lines: true }, orderBy: { accountingMonth: 'desc' }, take: 12 },
+      invoices: {
+        include: {
+          lines: true,
+          allocations: {
+            include: {
+              payment: {
+                select: {
+                  id: true,
+                  receiptNumber: true,
+                  paymentDate: true,
+                  method: true,
+                  amountPaise: true,
+                  status: true,
+                },
+              },
+            },
+            orderBy: { createdAt: 'asc' },
+          },
+        },
+        orderBy: { accountingMonth: 'desc' },
+        take: 120,
+      },
       payments: {
-        include: { collectedBy: { select: { id: true, fullName: true } } },
+        include: {
+          collectedBy: { select: { id: true, fullName: true } },
+          allocations: {
+            include: { invoice: { select: { id: true, invoiceNumber: true, accountingMonth: true } } },
+          },
+        },
         orderBy: { paymentDate: 'desc' },
-        take: 25,
+        take: 50,
       },
       adjustments: {
         include: { createdBy: { select: { fullName: true } } },

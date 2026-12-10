@@ -28,10 +28,19 @@ export async function prepareMonthEndClosing(accountingMonth: string, actorId: n
     orderBy: { customerCode: 'asc' },
   });
 
-  const invoices = await prisma.invoice.findMany({
-    where: { accountingMonth },
-  });
+  const [invoices, allInvoicesUpToMonth] = await Promise.all([
+    prisma.invoice.findMany({ where: { accountingMonth } }),
+    prisma.invoice.findMany({
+      where: { accountingMonth: { lte: accountingMonth }, customer: { isDeleted: false } },
+    }),
+  ]);
   const invByCustomer = new Map(invoices.map((i) => [i.customerId, i]));
+  const allInvByCustomer = new Map<number, typeof allInvoicesUpToMonth>();
+  for (const inv of allInvoicesUpToMonth) {
+    const list = allInvByCustomer.get(inv.customerId) || [];
+    list.push(inv);
+    allInvByCustomer.set(inv.customerId, list);
+  }
 
   const payments = await prisma.payment.findMany({
     where: { accountingMonth, status: { in: ['CONFIRMED', 'FLAGGED'] } },
@@ -74,7 +83,7 @@ export async function prepareMonthEndClosing(accountingMonth: string, actorId: n
     include: { worker: { select: { fullName: true } } },
   });
 
-  // Step 3 & 4: Compute totals
+  // Step 3 & 4: Compute cumulative totals (preserving all unpaid prior months without resetting balances)
   let totalOpeningPaise = 0;
   let totalMonthlyBillingPaise = 0;
   let totalAdjustmentsPaise = 0;
@@ -83,6 +92,7 @@ export async function prepareMonthEndClosing(accountingMonth: string, actorId: n
   let activeCustomers = 0;
   let cableConnections = 0;
   let internetConnections = 0;
+  let cumulativeOutstandingAccounts = 0;
 
   const exceptions: ClosingException[] = [];
 
@@ -103,11 +113,18 @@ export async function prepareMonthEndClosing(accountingMonth: string, actorId: n
     }
 
     const inv = invByCustomer.get(c.id);
+    const custAllInv = allInvByCustomer.get(c.id) || [];
+    const priorUnpaidPaise = custAllInv
+      .filter((i) => i.accountingMonth < accountingMonth && i.remainingDuePaise > 0)
+      .reduce((s, i) => s + i.remainingDuePaise, 0);
+    const cumulativeDuePaise = custAllInv
+      .filter((i) => i.remainingDuePaise > 0)
+      .reduce((s, i) => s + i.remainingDuePaise, 0);
+
+    totalOpeningPaise += priorUnpaidPaise + (inv ? inv.openingBalancePaise : custAllInv.length === 0 ? c.openingBalancePaise : 0);
     if (inv) {
-      totalOpeningPaise += inv.openingBalancePaise;
       totalMonthlyBillingPaise += inv.currentBillPaise;
       totalAdjustmentsPaise += inv.adjustmentPaise;
-      totalClosingOutstandingPaise += inv.remainingDuePaise;
       if (inv.remainingDuePaise < 0) {
         exceptions.push({
           type: 'NEGATIVE_BALANCE',
@@ -118,6 +135,8 @@ export async function prepareMonthEndClosing(accountingMonth: string, actorId: n
         });
       }
     }
+    totalClosingOutstandingPaise += cumulativeDuePaise;
+    if (cumulativeDuePaise > 0) cumulativeOutstandingAccounts++;
     totalCreditPaise += creditByCustomer.get(c.id) || 0;
   }
 
@@ -191,13 +210,13 @@ export async function prepareMonthEndClosing(accountingMonth: string, actorId: n
     });
   }
 
-  const outstandingCount = invoices.filter((i) => i.remainingDuePaise > 0).length;
+  const outstandingCount = cumulativeOutstandingAccounts;
   if (outstandingCount > 0) {
     exceptions.push({
       type: 'OUTSTANDING_ACCOUNTS',
       severity: 'INFO',
-      title: `${outstandingCount} customers carry closing outstanding`,
-      detail: `Total ₹${(totalClosingOutstandingPaise / 100).toLocaleString('en-IN')} will carry forward to next month.`,
+      title: `${outstandingCount} customers carry cumulative unpaid balance`,
+      detail: `Total ₹${(totalClosingOutstandingPaise / 100).toLocaleString('en-IN')} across all unpaid months remains open without reset.`,
     });
   }
 
@@ -318,8 +337,19 @@ export async function finalizeMonthEndClosing(accountingMonth: string, ownerId: 
       where: { isDeleted: false },
       orderBy: { customerCode: 'asc' },
     });
-    const invoices = await tx.invoice.findMany({ where: { accountingMonth } });
+    const [invoices, allInvoicesUpToMonth] = await Promise.all([
+      tx.invoice.findMany({ where: { accountingMonth } }),
+      tx.invoice.findMany({
+        where: { accountingMonth: { lte: accountingMonth }, customer: { isDeleted: false } },
+      }),
+    ]);
     const invMap = new Map(invoices.map((i) => [i.customerId, i]));
+    const allInvMap = new Map<number, typeof allInvoicesUpToMonth>();
+    for (const inv of allInvoicesUpToMonth) {
+      const arr = allInvMap.get(inv.customerId) || [];
+      arr.push(inv);
+      allInvMap.set(inv.customerId, arr);
+    }
 
     const credits = await tx.customerCredit.groupBy({
       by: ['customerId'],
@@ -330,6 +360,18 @@ export async function finalizeMonthEndClosing(accountingMonth: string, ownerId: 
 
     const custSnapshots = customers.map((c) => {
       const inv = invMap.get(c.id);
+      const custAll = allInvMap.get(c.id) || [];
+      const priorUnpaidPaise = custAll
+        .filter((i) => i.accountingMonth < accountingMonth && i.remainingDuePaise > 0)
+        .reduce((s, i) => s + i.remainingDuePaise, 0);
+      const cumulativeDuePaise = custAll
+        .filter((i) => i.remainingDuePaise > 0)
+        .reduce((s, i) => s + i.remainingDuePaise, 0);
+
+      const openingBalancePaise =
+        priorUnpaidPaise + (inv ? inv.openingBalancePaise : custAll.length === 0 ? c.openingBalancePaise : 0);
+      const currentMonthlyBillPaise = inv?.currentBillPaise ?? 0;
+
       return {
         monthlyClosingId: closing.id,
         customerId: c.id,
@@ -339,15 +381,15 @@ export async function finalizeMonthEndClosing(accountingMonth: string, ownerId: 
         address: c.address,
         area: c.area,
         customerStatus: c.status,
-        openingBalancePaise: inv?.openingBalancePaise ?? c.openingBalancePaise,
+        openingBalancePaise,
         cableChargePaise: inv?.cableChargePaise ?? 0,
         internetChargePaise: inv?.internetChargePaise ?? 0,
         adjustmentsPaise: inv?.adjustmentPaise ?? 0,
-        currentMonthlyBillPaise: inv?.currentBillPaise ?? 0,
-        totalPayablePaise: inv?.totalPayablePaise ?? c.openingBalancePaise,
+        currentMonthlyBillPaise,
+        totalPayablePaise: openingBalancePaise + currentMonthlyBillPaise,
         totalPaidPaise: inv ? inv.paidAmountPaise + inv.creditAppliedPaise : 0,
         creditBalancePaise: creditMap.get(c.id) ?? 0,
-        closingOutstandingPaise: inv?.remainingDuePaise ?? c.openingBalancePaise,
+        closingOutstandingPaise: custAll.length === 0 ? c.openingBalancePaise : cumulativeDuePaise,
       };
     });
 
