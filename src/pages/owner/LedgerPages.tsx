@@ -50,6 +50,7 @@ export const MonthlyAccountsPage: React.FC<{
     creditPaise: 0,
   });
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
   const [generating, setGenerating] = useState(false);
 
   const [adjTarget, setAdjTarget] = useState<MonthlyLedgerRow | null>(null);
@@ -60,6 +61,7 @@ export const MonthlyAccountsPage: React.FC<{
 
   const load = () => {
     setLoading(true);
+    setError('');
     const q = new URLSearchParams({ month, search, status: statusFilter, service });
     apiFetch<{
       rows: MonthlyLedgerRow[];
@@ -71,6 +73,9 @@ export const MonthlyAccountsPage: React.FC<{
         setTotals(res.totals);
         if (res.counts) setCounts(res.counts);
       })
+      .catch((err) => {
+        setError(err instanceof Error ? err.message : 'Failed to load monthly accounts');
+      })
       .finally(() => setLoading(false));
   };
 
@@ -80,12 +85,15 @@ export const MonthlyAccountsPage: React.FC<{
 
   const handleGenerateBills = async () => {
     setGenerating(true);
+    setError('');
     try {
       await apiFetch('/api/ledger/generate-bills', {
         method: 'POST',
         body: JSON.stringify({ accountingMonth: month }),
       });
       load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to generate monthly bills');
     } finally {
       setGenerating(false);
     }
@@ -95,6 +103,7 @@ export const MonthlyAccountsPage: React.FC<{
     e.preventDefault();
     if (!adjTarget) return;
     setAdjSaving(true);
+    setError('');
     try {
       await apiFetch('/api/ledger/adjustment', {
         method: 'POST',
@@ -108,6 +117,8 @@ export const MonthlyAccountsPage: React.FC<{
       });
       setAdjTarget(null);
       load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to save adjustment');
     } finally {
       setAdjSaving(false);
     }
@@ -140,6 +151,15 @@ export const MonthlyAccountsPage: React.FC<{
           </button>
         </div>
       </div>
+
+      {error && (
+        <div className="bg-red-50 border border-red-200 rounded-xl px-4 py-3 text-xs text-red-700 flex items-center justify-between gap-3">
+          <span>{error}</span>
+          <button type="button" onClick={load} className="font-semibold underline cursor-pointer shrink-0">
+            Retry
+          </button>
+        </div>
+      )}
 
       {/* Service Section Tabs */}
       <div className="bg-white border border-slate-200 rounded-xl p-2 flex flex-wrap items-center gap-1.5">
@@ -371,6 +391,7 @@ export const OutstandingPaymentsPage: React.FC<{
     internetOutstandingPaise: 0,
   });
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
 
   const [payModal, setPayModal] = useState<(typeof records)[0] | null>(null);
   const [payAmount, setPayAmount] = useState(0);
@@ -385,6 +406,7 @@ export const OutstandingPaymentsPage: React.FC<{
 
   const load = () => {
     setLoading(true);
+    setError('');
     const q = new URLSearchParams({ month, filter, area, search, sortBy, service });
     apiFetch<{
       records: typeof records;
@@ -395,6 +417,9 @@ export const OutstandingPaymentsPage: React.FC<{
         setRecords(res.records);
         setTotalOutstandingPaise(res.totalOutstandingPaise);
         if (res.serviceBreakdown) setServiceBreakdown(res.serviceBreakdown);
+      })
+      .catch((err) => {
+        setError(err instanceof Error ? err.message : 'Failed to load outstanding balances');
       })
       .finally(() => setLoading(false));
   };
@@ -407,6 +432,7 @@ export const OutstandingPaymentsPage: React.FC<{
     e.preventDefault();
     if (!payModal) return;
     setPaying(true);
+    setError('');
     try {
       const res = await apiFetch<{ payment: { id: number } }>('/api/payments', {
         method: 'POST',
@@ -422,6 +448,8 @@ export const OutstandingPaymentsPage: React.FC<{
       setPayModal(null);
       load();
       onPaymentRecorded(res.payment.id);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to record payment');
     } finally {
       setPaying(false);
     }
@@ -459,6 +487,15 @@ export const OutstandingPaymentsPage: React.FC<{
           ))}
         </div>
       </div>
+
+      {error && (
+        <div className="bg-red-50 border border-red-200 rounded-xl px-4 py-3 text-xs text-red-700 flex items-center justify-between gap-3">
+          <span>{error}</span>
+          <button type="button" onClick={load} className="font-semibold underline cursor-pointer shrink-0">
+            Retry
+          </button>
+        </div>
+      )}
 
       {/* Service Switcher & Separate Cable vs Internet Totals */}
       <div className="bg-white border border-slate-200 rounded-xl p-3 flex flex-wrap items-center justify-between gap-3">

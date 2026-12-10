@@ -1,6 +1,14 @@
 import { Router } from 'express';
-import { getPrisma } from '../db.ts';
+import {
+  getDatabaseConnectionMessage,
+  getDbUnavailableHttpStatus,
+  getPrisma,
+  isDatabaseConnectionError,
+  markDatabaseConnected,
+  markDatabaseDisconnected,
+} from '../db.ts';
 import { requireAuth, requireRole, type AuthedRequest } from '../auth.ts';
+import { getGoogleSheetsConfigStatus } from '../services/googleSheetsService.ts';
 import {
   formatDateDDMMYYYY,
   formatMonthLabel,
@@ -184,6 +192,9 @@ router.get('/owner', requireAuth, requireRole('OWNER'), async (req: AuthedReques
       workers,
       allClosings,
       submittedSessionsRaw,
+      sheetsState,
+      sheetsPendingCount,
+      sheetsFailedCount,
     ] = await Promise.all([
       prisma.customer.findMany({ where: { isDeleted: false } }),
       prisma.invoice.findMany({
@@ -231,7 +242,11 @@ router.get('/owner', requireAuth, requireRole('OWNER'), async (req: AuthedReques
         include: { worker: { select: { id: true, fullName: true, username: true } } },
         orderBy: [{ submittedAt: 'desc' }, { sessionDate: 'desc' }],
       }),
+      prisma.googleSheetSyncState.findUnique({ where: { id: 1 } }),
+      prisma.googleSheetSyncJob.count({ where: { status: { in: ['PENDING', 'PROCESSING'] } } }),
+      prisma.googleSheetSyncJob.count({ where: { status: 'FAILED' } }),
     ]);
+    markDatabaseConnected();
 
     const nowDate = new Date();
     const in15Days = new Date(Date.now() + 15 * 86400000);
@@ -609,11 +624,30 @@ router.get('/owner', requireAuth, requireRole('OWNER'), async (req: AuthedReques
       })
     );
 
+    const sheetsCfg = getGoogleSheetsConfigStatus();
+
     return res.json({
       service,
       accountingMonth: currMonth,
       accountingMonthLabel: formatMonthLabel(currMonth),
       todayFormatted: formatDateDDMMYYYY(new Date()),
+      connections: {
+        postgres: {
+          connected: true,
+          provider: 'Neon PostgreSQL',
+          checkedAt: new Date().toISOString(),
+        },
+        googleSheets: {
+          configured: sheetsCfg.configured,
+          status: sheetsState?.lastSyncStatus || (sheetsCfg.configured ? 'IDLE' : 'UNCONFIGURED'),
+          lastSuccessAt: sheetsState?.lastSuccessAt || null,
+          lastAttemptAt: sheetsState?.lastAttemptAt || null,
+          lastError: sheetsState?.lastError || null,
+          maskedSpreadsheetId: sheetsCfg.maskedSpreadsheetId,
+          pendingCount: sheetsPendingCount,
+          failedCount: sheetsFailedCount,
+        },
+      },
       serviceBreakdown,
       submittedSessions,
       kpis: {
@@ -649,6 +683,14 @@ router.get('/owner', requireAuth, requireRole('OWNER'), async (req: AuthedReques
       upcomingRenewals,
     });
   } catch (err) {
+    if (isDatabaseConnectionError(err)) {
+      markDatabaseDisconnected(err);
+      return res.status(getDbUnavailableHttpStatus()).json({
+        error: getDatabaseConnectionMessage(err),
+        code: 'DATABASE_UNAVAILABLE',
+        database: 'postgresql',
+      });
+    }
     console.error('Owner dashboard error:', err);
     return res.status(500).json({ error: 'Failed to load owner dashboard' });
   }
@@ -821,11 +863,19 @@ router.get('/worker', requireAuth, async (req: AuthedRequest, res) => {
       .reduce((s, p) => s + p.amountPaise, 0);
     const pendingApprovalAmountPaise = allTodayPendingPayments.reduce((s, p) => s + p.amountPaise, 0);
 
+    markDatabaseConnected();
     return res.json({
       service,
       accountingMonth: currMonth,
       accountingMonthLabel: formatMonthLabel(currMonth),
       todayFormatted: formatDateDDMMYYYY(new Date()),
+      connections: {
+        postgres: {
+          connected: true,
+          provider: 'Neon PostgreSQL',
+          checkedAt: new Date().toISOString(),
+        },
+      },
       serviceBreakdown,
       kpis: {
         totalCustomers: svcCustomers.length,
@@ -860,6 +910,14 @@ router.get('/worker', requireAuth, async (req: AuthedRequest, res) => {
       recentCollections: todayPayments.slice(0, 12),
     });
   } catch (err) {
+    if (isDatabaseConnectionError(err)) {
+      markDatabaseDisconnected(err);
+      return res.status(getDbUnavailableHttpStatus()).json({
+        error: getDatabaseConnectionMessage(err),
+        code: 'DATABASE_UNAVAILABLE',
+        database: 'postgresql',
+      });
+    }
     console.error('Worker dashboard error:', err);
     return res.status(500).json({ error: 'Failed to load worker dashboard' });
   }

@@ -1294,7 +1294,7 @@ export function startGoogleSheetsSyncWorker() {
 }
 
 // =========================================================================
-// Safe Owner-Controlled Recovery from Google Sheets -> SQLite
+// Safe Owner-Controlled Recovery from Google Sheets -> PostgreSQL
 // Never automatically overwrites existing or newer DB records!
 // =========================================================================
 

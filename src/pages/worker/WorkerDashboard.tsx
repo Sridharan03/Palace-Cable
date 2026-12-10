@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { CalendarCheck, CalendarClock, CheckCircle2, Clock, CloudUpload, History, IndianRupee, Layers, MessageSquare, Search, Send, SplitSquareVertical, Tv, Wifi } from 'lucide-react';
+import { CalendarCheck, CalendarClock, CheckCircle2, Clock, CloudUpload, Database, History, IndianRupee, Layers, MessageSquare, Search, Send, SplitSquareVertical, Tv, Wifi } from 'lucide-react';
 import { apiFetch } from '../../lib/api.ts';
 import { formatDateTimeIST, formatINR } from '../../shared/date.ts';
 import { type WhatsAppCustomerContext } from '../../shared/whatsapp.ts';
@@ -52,6 +52,13 @@ interface WorkerDashboardData {
   service?: 'ALL' | 'CABLE' | 'INTERNET';
   accountingMonthLabel: string;
   todayFormatted: string;
+  connections?: {
+    postgres: {
+      connected: boolean;
+      provider: string;
+      checkedAt: string;
+    };
+  };
   serviceBreakdown?: {
     cable: ServiceBreakdownStats;
     internet: ServiceBreakdownStats;
@@ -336,7 +343,15 @@ export const WorkerDashboard: React.FC<{ onNavigate: (path: string) => void }> =
             {data?.accountingMonthLabel} · Today {data?.todayFormatted} (IST)
           </p>
         </div>
-        {data && <StatusText status={data.sessionStatus} />}
+        <div className="flex flex-wrap items-center gap-3">
+          {data?.connections?.postgres?.connected && (
+            <span className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-700">
+              <Database className="w-3.5 h-3.5" />
+              {data.connections.postgres.provider} Connected
+            </span>
+          )}
+          {data && <StatusText status={data.sessionStatus} />}
+        </div>
       </div>
 
       {/* Cable TV vs Internet Section Tabs */}

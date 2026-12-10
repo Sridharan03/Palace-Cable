@@ -1,0 +1,37 @@
+services:
+  - type: web
+    name: cablenet-manager
+    runtime: node
+    plan: free
+    buildCommand: npm ci --include=dev && npx prisma generate && npm run build
+    startCommand: npx prisma migrate deploy && npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: "3000"
+      - key: DATABASE_URL
+        sync: false
+      - key: DIRECT_URL
+        sync: false
+      - key: SESSION_SECRET
+        generateValue: true
+      - key: CRON_SECRET
+        generateValue: true
+      - key: GOOGLE_SHEETS_SPREADSHEET_ID
+        value: 10gM1_tKdMmHWBIqxQHTN7Ay0enGIqXFPgiO1JKvL-8M
+      - key: GOOGLE_SERVICE_ACCOUNT_EMAIL
+        sync: false
+      - key: GOOGLE_PRIVATE_KEY
+        sync: false
+      - key: SEED_OWNER_PASSWORD
+        sync: false
+      - key: SEED_WORKER_PASSWORD
+        sync: false
+      - key: MONTHLY_AUTOMATION_ENABLED
+        value: "true"
+      - key: MONTHLY_AUTOMATION_HOUR_IST
+        value: "0"
+      - key: GEMINI_API_KEY
+        sync: false

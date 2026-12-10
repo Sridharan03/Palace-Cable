@@ -1,9 +1,27 @@
 export class ApiError extends Error {
   status: number;
-  constructor(message: string, status: number) {
+  code?: string;
+  constructor(message: string, status: number, code?: string) {
     super(message);
     this.status = status;
+    this.code = code;
   }
+}
+
+const DB_STATUS_EVENT = 'cablenet:db-status';
+
+function notifyDatabaseStatus(errorMessage: string | null): void {
+  if (typeof window === 'undefined') return;
+  window.dispatchEvent(new CustomEvent<string | null>(DB_STATUS_EVENT, { detail: errorMessage }));
+}
+
+export function subscribeDatabaseStatus(listener: (errorMessage: string | null) => void): () => void {
+  if (typeof window === 'undefined') return () => {};
+  const handler = (evt: Event) => {
+    listener((evt as CustomEvent<string | null>).detail ?? null);
+  };
+  window.addEventListener(DB_STATUS_EVENT, handler);
+  return () => window.removeEventListener(DB_STATUS_EVENT, handler);
 }
 
 const FALLBACK_TOKEN_KEY = 'cablenet_iframe_session_fallback';
@@ -47,14 +65,21 @@ export async function apiFetch<T>(url: string, options: RequestInit = {}): Promi
       setFallbackSessionToken(null);
     }
     let msg = `Request failed (${res.status})`;
+    let code: string | undefined;
     try {
       const data = await res.json();
       if (data?.error) msg = data.error;
+      if (data?.code) code = String(data.code);
     } catch {
       // ignore non-json error body
     }
-    throw new ApiError(msg, res.status);
+    if (res.status === 503 || code === 'DATABASE_UNAVAILABLE') {
+      notifyDatabaseStatus(msg);
+    }
+    throw new ApiError(msg, res.status, code);
   }
+
+  notifyDatabaseStatus(null);
 
   if (res.status === 204) {
     return undefined as T;
@@ -76,6 +101,13 @@ export async function apiFetch<T>(url: string, options: RequestInit = {}): Promi
   try {
     return JSON.parse(text) as T;
   } catch {
+    const trimmed = text.trim().toLowerCase();
+    if (trimmed.startsWith('<!doctype') || trimmed.startsWith('<html')) {
+      throw new ApiError(
+        'Server returned an HTML response instead of API JSON. Please wait a moment and retry.',
+        res.status
+      );
+    }
     throw new ApiError('Unexpected response from server. Please refresh or sign in again.', res.status);
   }
 }

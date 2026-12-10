@@ -8,17 +8,17 @@
   },
   "scripts": {
     "dev": "tsx server.ts",
-    "build": "prisma generate && prisma generate --schema=prisma/schema.sqlite.prisma && vite build",
-    "postinstall": "prisma generate && prisma generate --schema=prisma/schema.sqlite.prisma",
+    "build": "prisma generate && vite build",
+    "postinstall": "prisma generate",
     "start": "node server.ts",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
+    "db:validate": "prisma validate",
+    "db:generate": "prisma generate",
     "db:migrate": "prisma migrate dev",
     "db:migrate:deploy": "prisma migrate deploy",
-    "db:seed": "tsx prisma/seed.ts",
-    "db:migrate:sqlite-to-pg": "tsx scripts/migrate-sqlite-to-postgres.ts",
-    "db:verify:migration": "tsx scripts/migrate-sqlite-to-postgres.ts --verify-only"
+    "db:seed": "tsx prisma/seed.ts"
   },
   "prisma": {
     "seed": "tsx prisma/seed.ts"
@@ -30,13 +30,11 @@
     "@tailwindcss/vite": "^4.3.3",
     "@tanstack/react-table": "^9.3.1",
     "@types/bcryptjs": "^2.4.6",
-    "@types/better-sqlite3": "^9.6.0",
     "@types/cookie-parser": "^1.4.10",
     "@types/multer": "^2.3.0",
     "@types/qrcode": "^1.5.6",
     "@vitejs/plugin-react": "^6.1.1",
     "bcryptjs": "^3.0.3",
-    "better-sqlite3": "^13.2.0",
     "clsx": "^2.1.1",
     "cookie-parser": "^1.4.7",
     "date-fns": "^4.4.0",

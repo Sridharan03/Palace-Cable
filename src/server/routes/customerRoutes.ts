@@ -5,7 +5,7 @@ import { ciContains, getPrisma } from '../db.ts';
 import { requireAuth, requireRole, type AuthedRequest } from '../auth.ts';
 import { writeAuditLog } from '../audit.ts';
 import { getISTParts, rupeesToPaise } from '../../shared/date.ts';
-import { ensureMonthlyInvoiceForCustomer, getCustomerCurrentBalance } from '../services/ledgerService.ts';
+import { computeInvoiceStatus, ensureMonthlyInvoiceForCustomer, getCustomerCurrentBalance } from '../services/ledgerService.ts';
 import {
   generateCustomerImportTemplate,
   generateCustomerMasterExport,
@@ -17,12 +17,27 @@ import { enqueueGoogleSheetsSync } from '../services/googleSheetsService.ts';
 const router = Router();
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024 } });
 
+const optionalDateString = z
+  .string()
+  .trim()
+  .optional()
+  .nullable()
+  .transform((val) => {
+    if (!val) return null;
+    const d = new Date(val);
+    return Number.isNaN(d.getTime()) ? null : d;
+  });
+
 const customerBodySchema = z.object({
   customerCode: z.string().trim().min(2).optional(),
   name: z.string().trim().min(2, 'Customer name is required'),
-  mobile: z.string().trim().min(1, 'Mobile or Not Provided is required').default('Not Provided'),
+  mobile: z
+    .string()
+    .trim()
+    .optional()
+    .transform((v) => (v && v.length > 0 ? v : 'Not Provided')),
   alternateMobile: z.string().trim().optional().nullable(),
-  address: z.string().trim().min(2, 'Address is required'),
+  address: z.string().trim().min(1, 'Address is required'),
   area: z.string().trim().min(1, 'Area/locality is required'),
   status: z.enum(['ACTIVE', 'INACTIVE', 'SUSPENDED', 'DISCONNECTED']).default('ACTIVE'),
   remarks: z.string().trim().optional().nullable(),
@@ -35,10 +50,145 @@ const customerBodySchema = z.object({
   internetUsername: z.string().trim().optional().nullable(),
   internetPlanName: z.string().trim().optional().nullable(),
   internetSpeed: z.string().trim().optional().nullable(),
+  installationDate: optionalDateString,
+  renewalDate: optionalDateString,
   openingBalanceRupees: z.number().min(0).default(0),
   whatsappConsent: z.boolean().optional().default(false),
   assignedWorkerId: z.number().int().positive().optional().nullable(),
 });
+
+async function syncCurrentMonthInvoiceAndSubscriptionsTx(
+  tx: Parameters<Parameters<ReturnType<typeof getPrisma>['$transaction']>[0]>[0],
+  customer: {
+    id: number;
+    status: string;
+    cableEnabled: boolean;
+    cableChargePaise: number;
+    internetEnabled: boolean;
+    internetChargePaise: number;
+    internetPlanName: string | null;
+    internetSpeed: string | null;
+    openingBalancePaise: number;
+  }
+) {
+  const currMonth = getISTParts().yearMonth;
+  const [closing, period] = await Promise.all([
+    tx.monthlyClosing.findUnique({ where: { accountingMonth: currMonth } }),
+    tx.billingPeriod.findUnique({ where: { billingPeriod: currMonth } }),
+  ]);
+
+  // Sync CustomerSubscription rows to mirror active service charges
+  const activeSubs = await tx.customerSubscription.findMany({
+    where: { customerId: customer.id },
+    orderBy: { id: 'asc' },
+  });
+
+  const syncSub = async (serviceType: 'CABLE' | 'INTERNET', enabled: boolean, pricePaise: number) => {
+    const existingSub = activeSubs.find((s) => s.serviceType === serviceType);
+    const subStatus = customer.status === 'ACTIVE' && enabled ? 'ACTIVE' : 'INACTIVE';
+    if (existingSub) {
+      await tx.customerSubscription.update({
+        where: { id: existingSub.id },
+        data: { customPricePaise: pricePaise, status: subStatus },
+      });
+    } else if (enabled) {
+      const plan = await tx.servicePlan.findFirst({
+        where: { serviceType, isActive: true, monthlyPricePaise: pricePaise },
+      });
+      await tx.customerSubscription.create({
+        data: {
+          customerId: customer.id,
+          servicePlanId: plan?.id ?? null,
+          serviceType,
+          customPricePaise: pricePaise,
+          status: subStatus,
+        },
+      });
+    }
+  };
+
+  await syncSub('CABLE', customer.cableEnabled, customer.cableChargePaise);
+  await syncSub('INTERNET', customer.internetEnabled, customer.internetChargePaise);
+
+  const monthLocked =
+    (closing && (closing.status === 'APPROVED' || closing.status === 'FINALIZED')) ||
+    (period && period.status === 'CLOSED');
+  if (monthLocked) return;
+
+  const inv = await tx.invoice.findUnique({
+    where: { customerId_accountingMonth: { customerId: customer.id, accountingMonth: currMonth } },
+    include: { lines: true },
+  });
+
+  if (!inv) {
+    await ensureMonthlyInvoiceForCustomer(tx, customer.id, currMonth);
+    return;
+  }
+  if (inv.isFinalized) return;
+
+  const priorInv = await tx.invoice.findFirst({
+    where: { customerId: customer.id, accountingMonth: { lt: currMonth } },
+    select: { id: true },
+  });
+
+  const isActive = customer.status === 'ACTIVE';
+  const cableChargePaise = isActive && customer.cableEnabled ? customer.cableChargePaise : 0;
+  const internetChargePaise = isActive && customer.internetEnabled ? customer.internetChargePaise : 0;
+  const openingBalancePaise = priorInv ? inv.openingBalancePaise : customer.openingBalancePaise;
+  const currentBillPaise = cableChargePaise + internetChargePaise + inv.adjustmentPaise;
+  const totalPayablePaise = openingBalancePaise + currentBillPaise;
+  const remainingDuePaise = Math.max(0, totalPayablePaise - inv.paidAmountPaise - inv.creditAppliedPaise);
+  const invStatus = computeInvoiceStatus(remainingDuePaise, inv.paidAmountPaise, inv.creditAppliedPaise, inv.dueDate);
+
+  await tx.invoice.update({
+    where: { id: inv.id },
+    data: {
+      openingBalancePaise,
+      cableChargePaise,
+      internetChargePaise,
+      currentBillPaise,
+      totalPayablePaise,
+      remainingDuePaise,
+      status: invStatus,
+    },
+  });
+
+  // Refresh non-adjustment invoice lines so PDF bills & statements match the edited charges
+  await tx.invoiceLine.deleteMany({
+    where: { invoiceId: inv.id, serviceType: { in: ['OPENING', 'CABLE', 'INTERNET'] } },
+  });
+
+  const newLines: Array<{ invoiceId: number; serviceType: string; description: string; amountPaise: number }> = [];
+  if (openingBalancePaise > 0) {
+    newLines.push({
+      invoiceId: inv.id,
+      serviceType: 'OPENING',
+      description: 'Opening / Previous Balance',
+      amountPaise: openingBalancePaise,
+    });
+  }
+  if (cableChargePaise > 0) {
+    newLines.push({
+      invoiceId: inv.id,
+      serviceType: 'CABLE',
+      description: 'Monthly Cable TV Subscription',
+      amountPaise: cableChargePaise,
+    });
+  }
+  if (internetChargePaise > 0) {
+    newLines.push({
+      invoiceId: inv.id,
+      serviceType: 'INTERNET',
+      description: customer.internetPlanName
+        ? `Internet: ${customer.internetPlanName}${customer.internetSpeed ? ` (${customer.internetSpeed})` : ''}`
+        : 'Monthly Internet Broadband',
+      amountPaise: internetChargePaise,
+    });
+  }
+  if (newLines.length > 0) {
+    await tx.invoiceLine.createMany({ data: newLines });
+  }
+}
 
 router.get('/areas', requireAuth, async (_req, res) => {
   const prisma = getPrisma();
@@ -497,6 +647,7 @@ router.get('/:id', requireAuth, async (req: AuthedRequest, res) => {
   const customer = await prisma.customer.findUnique({
     where: { id },
     include: {
+      assignedWorker: { select: { id: true, fullName: true, username: true } },
       subscriptions: { include: { servicePlan: true }, orderBy: { createdAt: 'desc' } },
       invoices: { include: { lines: true }, orderBy: { accountingMonth: 'desc' }, take: 12 },
       payments: {
@@ -579,6 +730,8 @@ router.post('/', requireAuth, requireRole('OWNER'), async (req: AuthedRequest, r
         internetUsername: d.internetUsername || null,
         internetPlanName: d.internetPlanName || null,
         internetSpeed: d.internetSpeed || null,
+        installationDate: d.installationDate || now,
+        renewalDate: d.renewalDate || null,
         openingBalancePaise: rupeesToPaise(d.openingBalanceRupees),
         whatsappConsent: consented,
         whatsappConsentAt: consented ? now : null,
@@ -598,7 +751,7 @@ router.post('/', requireAuth, requireRole('OWNER'), async (req: AuthedRequest, r
       });
     }
 
-    await ensureMonthlyInvoiceForCustomer(tx, c.id, currMonth);
+    await syncCurrentMonthInvoiceAndSubscriptionsTx(tx, c);
 
     await writeAuditLog(
       {
@@ -628,6 +781,8 @@ router.post('/', requireAuth, requireRole('OWNER'), async (req: AuthedRequest, r
 
 router.put('/:id', requireAuth, requireRole('OWNER'), async (req: AuthedRequest, res) => {
   const id = Number(req.params.id);
+  if (!Number.isInteger(id)) return res.status(400).json({ error: 'Invalid customer ID' });
+
   const parsed = customerBodySchema.safeParse(req.body);
   if (!parsed.success) {
     return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Validation failed' });
@@ -638,6 +793,15 @@ router.put('/:id', requireAuth, requireRole('OWNER'), async (req: AuthedRequest,
   if (!existing || existing.isDeleted) return res.status(404).json({ error: 'Customer not found' });
 
   const d = parsed.data;
+  const nextCode = d.customerCode ? d.customerCode.toUpperCase() : existing.customerCode;
+  if (nextCode !== existing.customerCode) {
+    const dup = await prisma.customer.findFirst({
+      where: { customerCode: nextCode, id: { not: id } },
+      select: { id: true },
+    });
+    if (dup) return res.status(409).json({ error: `Customer ID ${nextCode} is already in use.` });
+  }
+
   const newCablePaise = d.cableEnabled ? rupeesToPaise(d.cableChargeRupees) : 0;
   const newNetPaise = d.internetEnabled ? rupeesToPaise(d.internetChargeRupees) : 0;
 
@@ -647,6 +811,7 @@ router.put('/:id', requireAuth, requireRole('OWNER'), async (req: AuthedRequest,
     const c = await tx.customer.update({
       where: { id },
       data: {
+        customerCode: nextCode,
         name: d.name,
         mobile: d.mobile,
         alternateMobile: d.alternateMobile || null,
@@ -663,6 +828,8 @@ router.put('/:id', requireAuth, requireRole('OWNER'), async (req: AuthedRequest,
         internetUsername: d.internetUsername || null,
         internetPlanName: d.internetPlanName || null,
         internetSpeed: d.internetSpeed || null,
+        ...(d.installationDate !== undefined ? { installationDate: d.installationDate } : {}),
+        ...(d.renewalDate !== undefined ? { renewalDate: d.renewalDate } : {}),
         openingBalancePaise: rupeesToPaise(d.openingBalanceRupees),
         whatsappConsent: d.whatsappConsent,
         ...(consentChanged
@@ -676,7 +843,7 @@ router.put('/:id', requireAuth, requireRole('OWNER'), async (req: AuthedRequest,
                 whatsappConsentRevokedAt: now,
               }
           : {}),
-        assignedWorkerId: d.assignedWorkerId || null,
+        assignedWorkerId: d.assignedWorkerId ?? null,
       },
     });
 
@@ -692,6 +859,8 @@ router.put('/:id', requireAuth, requireRole('OWNER'), async (req: AuthedRequest,
       });
     }
 
+    await syncCurrentMonthInvoiceAndSubscriptionsTx(tx, c);
+
     await writeAuditLog(
       {
         userId: req.authUser!.id,
@@ -703,16 +872,32 @@ router.put('/:id', requireAuth, requireRole('OWNER'), async (req: AuthedRequest,
         entityType: 'Customer',
         entityId: c.id,
         previousData: {
+          customerCode: existing.customerCode,
           name: existing.name,
+          mobile: existing.mobile,
+          area: existing.area,
           status: existing.status,
+          cableEnabled: existing.cableEnabled,
           cableChargePaise: existing.cableChargePaise,
+          internetEnabled: existing.internetEnabled,
           internetChargePaise: existing.internetChargePaise,
+          setTopBoxNo: existing.setTopBoxNo,
+          internetUsername: existing.internetUsername,
+          internetPlanName: existing.internetPlanName,
         },
         newData: {
+          customerCode: c.customerCode,
           name: c.name,
+          mobile: c.mobile,
+          area: c.area,
           status: c.status,
+          cableEnabled: c.cableEnabled,
           cableChargePaise: c.cableChargePaise,
+          internetEnabled: c.internetEnabled,
           internetChargePaise: c.internetChargePaise,
+          setTopBoxNo: c.setTopBoxNo,
+          internetUsername: c.internetUsername,
+          internetPlanName: c.internetPlanName,
         },
         ipAddress: req.ip,
       },
@@ -742,21 +927,30 @@ router.patch('/:id/status', requireAuth, requireRole('OWNER'), async (req: Authe
   const existing = await prisma.customer.findUnique({ where: { id } });
   if (!existing || existing.isDeleted) return res.status(404).json({ error: 'Customer not found' });
 
-  const updated = await prisma.customer.update({
-    where: { id },
-    data: { status: parsed.data.status },
-  });
+  const updated = await prisma.$transaction(async (tx) => {
+    const c = await tx.customer.update({
+      where: { id },
+      data: { status: parsed.data.status },
+    });
 
-  await writeAuditLog({
-    userId: req.authUser!.id,
-    userRole: 'OWNER',
-    actionType: 'CUSTOMER_STATUS_CHANGED',
-    entityType: 'Customer',
-    entityId: id,
-    previousData: { status: existing.status },
-    newData: { status: parsed.data.status },
-    reason: parsed.data.reason || null,
-    ipAddress: req.ip,
+    await syncCurrentMonthInvoiceAndSubscriptionsTx(tx, c);
+
+    await writeAuditLog(
+      {
+        userId: req.authUser!.id,
+        userRole: 'OWNER',
+        actionType: 'CUSTOMER_STATUS_CHANGED',
+        entityType: 'Customer',
+        entityId: id,
+        previousData: { status: existing.status },
+        newData: { status: parsed.data.status },
+        reason: parsed.data.reason || null,
+        ipAddress: req.ip,
+      },
+      tx as unknown as ReturnType<typeof getPrisma>
+    );
+
+    return c;
   });
 
   await enqueueGoogleSheetsSync({
@@ -767,6 +961,54 @@ router.patch('/:id/status', requireAuth, requireRole('OWNER'), async (req: Authe
   });
 
   return res.json({ customer: updated });
+});
+
+router.delete('/:id', requireAuth, requireRole('OWNER'), async (req: AuthedRequest, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id)) return res.status(400).json({ error: 'Invalid customer ID' });
+
+  const prisma = getPrisma();
+  const existing = await prisma.customer.findUnique({ where: { id } });
+  if (!existing || existing.isDeleted) return res.status(404).json({ error: 'Customer not found' });
+
+  const paymentCount = await prisma.payment.count({
+    where: { customerId: id, status: { in: ['CONFIRMED', 'FLAGGED', 'PENDING_APPROVAL'] } },
+  });
+  if (paymentCount > 0) {
+    return res.status(400).json({
+      error: 'Customers with recorded payments cannot be deleted. Set their status to Disconnected or Inactive instead.',
+    });
+  }
+
+  await prisma.$transaction(async (tx) => {
+    await tx.customer.update({
+      where: { id },
+      data: { isDeleted: true, status: 'DISCONNECTED' },
+    });
+
+    await writeAuditLog(
+      {
+        userId: req.authUser!.id,
+        userRole: 'OWNER',
+        actionType: 'CUSTOMER_ARCHIVED',
+        entityType: 'Customer',
+        entityId: id,
+        previousData: { customerCode: existing.customerCode, name: existing.name, status: existing.status },
+        newData: { isDeleted: true, status: 'DISCONNECTED' },
+        ipAddress: req.ip,
+      },
+      tx as unknown as ReturnType<typeof getPrisma>
+    );
+  });
+
+  await enqueueGoogleSheetsSync({
+    eventType: 'FULL_SYNC',
+    entityType: 'Customer',
+    entityId: id,
+    reason: `Customer ${existing.customerCode} archived`,
+  });
+
+  return res.json({ ok: true });
 });
 
 export default router;

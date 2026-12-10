@@ -45,6 +45,8 @@ export const WorkerCustomerSearch: React.FC<{ onNavigate: (path: string) => void
   const [customers, setCustomers] = useState<WorkerCustomer[]>([]);
   const [counts, setCounts] = useState({ all: 0, cable: 0, internet: 0 });
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [reloadTick, setReloadTick] = useState(0);
   const [waCustomer, setWaCustomer] = useState<WhatsAppCustomerContext | null>(null);
 
   useEffect(() => {
@@ -53,6 +55,7 @@ export const WorkerCustomerSearch: React.FC<{ onNavigate: (path: string) => void
 
   useEffect(() => {
     setLoading(true);
+    setError('');
     const q = new URLSearchParams({ search, service, area, pageSize: '50' });
     apiFetch<{
       customers: WorkerCustomer[];
@@ -62,8 +65,11 @@ export const WorkerCustomerSearch: React.FC<{ onNavigate: (path: string) => void
         setCustomers(r.customers);
         if (r.counts) setCounts(r.counts);
       })
+      .catch((err) => {
+        setError(err instanceof Error ? err.message : 'Failed to load customers');
+      })
       .finally(() => setLoading(false));
-  }, [search, service, area]);
+  }, [search, service, area, reloadTick]);
 
   return (
     <div className="space-y-4">
@@ -123,6 +129,17 @@ export const WorkerCustomerSearch: React.FC<{ onNavigate: (path: string) => void
       <div className="bg-white border border-slate-200 rounded-2xl divide-y divide-slate-100">
         {loading ? (
           <div className="p-6 text-center text-xs text-slate-500">Searching customers...</div>
+        ) : error ? (
+          <div className="p-6 text-center text-xs text-red-700 space-y-2">
+            <p>{error}</p>
+            <button
+              type="button"
+              onClick={() => setReloadTick((t) => t + 1)}
+              className="px-3 py-1.5 font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer"
+            >
+              Retry
+            </button>
+          </div>
         ) : customers.length === 0 ? (
           <div className="p-8 text-center text-xs text-slate-500">
             {service === 'INTERNET' ? 'No Internet Broadband customers yet.' : 'No customers match your search.'}
@@ -263,17 +280,37 @@ export const WorkerCustomerDetail: React.FC<{
     };
   } | null>(null);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
   const [waOpen, setWaOpen] = useState(false);
 
   useEffect(() => {
     setLoading(true);
+    setError('');
     apiFetch<typeof data>(`/api/customers/${customerId}`)
       .then(setData)
+      .catch((err) => {
+        setError(err instanceof Error ? err.message : 'Failed to load customer details');
+      })
       .finally(() => setLoading(false));
   }, [customerId]);
 
-  if (loading || !data) {
+  if (loading) {
     return <div className="bg-white border border-slate-200 rounded-2xl p-6 text-sm text-slate-500">Loading customer...</div>;
+  }
+
+  if (error || !data) {
+    return (
+      <div className="bg-white border border-red-200 rounded-2xl p-6 text-sm text-red-700 flex items-center justify-between gap-3">
+        <span>{error || 'Customer not found'}</span>
+        <button
+          type="button"
+          onClick={() => onNavigate('/worker/search')}
+          className="px-3 py-1.5 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer"
+        >
+          Back to Search
+        </button>
+      </div>
+    );
   }
 
   const { customer: c, currentLedger: l } = data;
@@ -511,10 +548,13 @@ export const WorkerPendingCollections: React.FC<{ onNavigate: (path: string) => 
   }>>([]);
   const [filterMode, setFilterMode] = useState<'ALL' | 'HAS_PREV' | 'ROLLING_DUE'>('ALL');
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [reloadTick, setReloadTick] = useState(0);
   const [waCustomer, setWaCustomer] = useState<WhatsAppCustomerContext | null>(null);
 
   useEffect(() => {
     setLoading(true);
+    setError('');
     const m = getISTParts().yearMonth;
     Promise.all([
       apiFetch<{
@@ -530,8 +570,11 @@ export const WorkerPendingCollections: React.FC<{ onNavigate: (path: string) => 
         if (outRes.serviceBreakdown) setServiceBreakdown(outRes.serviceBreakdown);
         setUpcomingDue(rollingRes?.upcomingCollectionDue || []);
       })
+      .catch((err) => {
+        setError(err instanceof Error ? err.message : 'Failed to load pending collections');
+      })
       .finally(() => setLoading(false));
-  }, [service]);
+  }, [service, reloadTick]);
 
   const filteredRecords = records.filter((r) => {
     if (filterMode === 'HAS_PREV') return r.lastPaymentDate && r.lastPaymentDate !== '—';
@@ -684,6 +727,17 @@ export const WorkerPendingCollections: React.FC<{ onNavigate: (path: string) => 
       <div className="bg-white border border-slate-200 rounded-2xl divide-y divide-slate-100">
         {loading ? (
           <div className="p-6 text-center text-xs text-slate-500">Loading pending list...</div>
+        ) : error ? (
+          <div className="p-6 text-center text-xs text-red-700 space-y-2">
+            <p>{error}</p>
+            <button
+              type="button"
+              onClick={() => setReloadTick((t) => t + 1)}
+              className="px-3 py-1.5 font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer"
+            >
+              Retry
+            </button>
+          </div>
         ) : filteredRecords.length === 0 ? (
           <div className="p-8 text-center text-xs text-slate-500">No customers match this collection filter.</div>
         ) : (

@@ -1,5 +1,5 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
-import { apiFetch, setFallbackSessionToken } from '../lib/api.ts';
+import { ApiError, apiFetch, setFallbackSessionToken, subscribeDatabaseStatus } from '../lib/api.ts';
 
 export interface AuthUser {
   id: number;
@@ -22,6 +22,7 @@ interface AuthContextValue {
   user: AuthUser | null;
   business: BusinessSummary | null;
   loading: boolean;
+  dbError: string | null;
   login: (identifier: string, password: string, rememberMe: boolean) => Promise<AuthUser>;
   logout: () => Promise<void>;
   refreshSession: () => Promise<void>;
@@ -33,6 +34,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [user, setUser] = useState<AuthUser | null>(null);
   const [business, setBusiness] = useState<BusinessSummary | null>(null);
   const [loading, setLoading] = useState(true);
+  const [dbError, setDbError] = useState<string | null>(null);
+
+  useEffect(() => {
+    return subscribeDatabaseStatus((errMsg) => {
+      setDbError(errMsg);
+    });
+  }, []);
 
   const refreshSession = useCallback(async () => {
     try {
@@ -40,11 +48,27 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (res?.user?.role) {
         setUser(res.user);
         setBusiness(res.business ?? null);
+        setDbError(null);
       } else {
         setUser(null);
       }
-    } catch {
+    } catch (err) {
       setUser(null);
+      if (err instanceof ApiError && (err.status === 503 || err.code === 'DATABASE_UNAVAILABLE')) {
+        setDbError(err.message);
+      } else {
+        // Verify PostgreSQL connectivity even when unauthenticated
+        try {
+          await apiFetch('/api/health');
+          setDbError(null);
+        } catch (healthErr) {
+          if (healthErr instanceof ApiError && (healthErr.status === 503 || healthErr.code === 'DATABASE_UNAVAILABLE')) {
+            setDbError(healthErr.message);
+          } else if (healthErr instanceof Error && !navigator.onLine) {
+            setDbError(null);
+          }
+        }
+      }
     } finally {
       setLoading(false);
     }
@@ -67,6 +91,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (me?.user?.role) {
         setUser(me.user);
         setBusiness(me.business ?? null);
+        setDbError(null);
         return me.user;
       }
     } catch {
@@ -79,6 +104,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (me?.user?.role) {
         setUser(me.user);
         setBusiness(me.business ?? null);
+        setDbError(null);
         return me.user;
       }
     }
@@ -92,7 +118,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   };
 
   return (
-    <AuthContext.Provider value={{ user, business, loading, login, logout, refreshSession }}>
+    <AuthContext.Provider value={{ user, business, loading, dbError, login, logout, refreshSession }}>
       {children}
     </AuthContext.Provider>
   );

@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Eye, EyeOff, Lock, UserCheck } from 'lucide-react';
+import { AlertTriangle, Eye, EyeOff, Lock, RefreshCw, UserCheck } from 'lucide-react';
 import { BrandLogo } from '../../components/BrandLogo.tsx';
 import { useAuth } from '../../context/AuthContext.tsx';
 
@@ -8,13 +8,23 @@ interface LoginPageProps {
 }
 
 export const LoginPage: React.FC<LoginPageProps> = ({ onNavigateForgot }) => {
-  const { login } = useAuth();
+  const { login, dbError, refreshSession } = useAuth();
   const [identifier, setIdentifier] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [rememberMe, setRememberMe] = useState(true);
   const [submitting, setSubmitting] = useState(false);
+  const [retryingDb, setRetryingDb] = useState(false);
   const [error, setError] = useState('');
+
+  const handleRetryDb = async () => {
+    setRetryingDb(true);
+    try {
+      await refreshSession();
+    } finally {
+      setRetryingDb(false);
+    }
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -51,6 +61,27 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onNavigateForgot }) => {
               Your account role routes you automatically to the Owner Admin or Field Collection portal.
             </p>
           </div>
+
+          {dbError && (
+            <div className="mb-5 rounded-xl bg-red-50 border border-red-200 p-4 text-xs text-red-800 space-y-2" role="alert">
+              <div className="flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+                <div>
+                  <p className="font-semibold text-red-900">PostgreSQL Database Unavailable</p>
+                  <p className="mt-0.5 leading-relaxed">{dbError}</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={handleRetryDb}
+                disabled={retryingDb}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-red-800 bg-white border border-red-300 rounded-lg hover:bg-red-100 cursor-pointer disabled:opacity-50"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${retryingDb ? 'animate-spin' : ''}`} />
+                {retryingDb ? 'Checking PostgreSQL...' : 'Retry Database Connection'}
+              </button>
+            </div>
+          )}
 
           {error && (
             <div className="mb-5 rounded-lg bg-red-50 border border-red-200 px-4 py-3 text-sm text-red-700" role="alert">

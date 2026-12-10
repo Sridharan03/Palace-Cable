@@ -47,7 +47,7 @@ function parseNumericParam(segment: string | undefined): number | null {
 }
 
 export default function App() {
-  const { user, loading, refreshSession } = useAuth();
+  const { user, loading, dbError, refreshSession } = useAuth();
   const [route, setRoute] = useState<string>(getCurrentFullRoute);
 
   const navigate = useCallback((target: string, replace = false) => {
@@ -332,6 +332,21 @@ export default function App() {
     return (
       <>
         <OwnerLayout currentPath={pathname} onNavigate={navigate}>
+          {dbError && (
+            <div className="mb-4 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-800 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <p className="font-semibold text-red-900">PostgreSQL Database Connection Lost</p>
+                <p className="mt-0.5 text-red-700">{dbError}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => refreshSession()}
+                className="px-3 py-1.5 font-semibold text-red-900 bg-white border border-red-300 rounded-lg hover:bg-red-100 cursor-pointer shrink-0"
+              >
+                Retry Connection
+              </button>
+            </div>
+          )}
           {renderOwnerContent()}
         </OwnerLayout>
         <AIAgentWidget currentPath={pathname} onNavigate={navigate} />
@@ -407,6 +422,21 @@ export default function App() {
   return (
     <>
       <WorkerLayout currentPath={pathname} onNavigate={navigate}>
+        {dbError && (
+          <div className="mb-4 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-800 flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <p className="font-semibold text-red-900">PostgreSQL Database Connection Lost</p>
+              <p className="mt-0.5 text-red-700">{dbError}</p>
+            </div>
+            <button
+              type="button"
+              onClick={() => refreshSession()}
+              className="px-3 py-1.5 font-semibold text-red-900 bg-white border border-red-300 rounded-lg hover:bg-red-100 cursor-pointer shrink-0"
+            >
+              Retry Connection
+            </button>
+          </div>
+        )}
         {renderWorkerContent()}
       </WorkerLayout>
       <AIAgentWidget currentPath={pathname} onNavigate={navigate} />

@@ -28,6 +28,7 @@ interface CustomerDetailResponse {
     internetPlanName: string | null;
     internetSpeed: string | null;
     openingBalancePaise: number;
+    assignedWorker?: { id: number; fullName: string; username: string } | null;
     lastPaymentDate?: string | null;
     nextPaymentDueDate?: string | null;
     whatsappConsent?: boolean;
@@ -220,6 +221,12 @@ export const CustomerDetailPage: React.FC<{
             <p className="text-xs text-slate-500">Address</p>
             <p className="text-slate-800">{c.address}</p>
           </div>
+          {c.assignedWorker && (
+            <div>
+              <p className="text-xs text-slate-500">Assigned Collector</p>
+              <p className="text-xs font-medium text-slate-800">{c.assignedWorker.fullName}</p>
+            </div>
+          )}
           {c.remarks && (
             <div>
               <p className="text-xs text-slate-500">Notes</p>

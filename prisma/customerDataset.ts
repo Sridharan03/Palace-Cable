@@ -212,3 +212,68 @@ export const PDF_CUSTOMER_DATASET: RawPdfCustomer[] = [
   { name: 'Arunagiri(Gouri jai)', boxNo: '00008310001A1D1C', phone: null, amountRupees: 280, area: 'NN', collectorTag: 'B', remarks: null },
   { name: 'Nataraj Mech', boxNo: '00008310000E1E14', phone: null, amountRupees: 200, area: 'NN', collectorTag: 'B', remarks: 'Balaji GPay' },
 ];
+
+export interface RawInternetCustomer {
+  name: string;
+  paymentCode: 'N' | 'B' | 'P'; // N = Nitheesh, B = Balaji, P = Paid
+  amountRupees: number | null;  // null when DA or P
+  isPaid: boolean;
+  isDA: boolean;
+  remarks: string | null;
+}
+
+export const INTERNET_CUSTOMER_DATASET: RawInternetCustomer[] = [
+  { name: 'Balakrishnan', paymentCode: 'B', amountRupees: 500, isPaid: false, isDA: false, remarks: null },
+  { name: 'Arun', paymentCode: 'N', amountRupees: 500, isPaid: false, isDA: false, remarks: null },
+  { name: 'Ravikumar', paymentCode: 'B', amountRupees: 500, isPaid: false, isDA: false, remarks: null },
+  { name: 'Chinniah', paymentCode: 'N', amountRupees: 500, isPaid: false, isDA: false, remarks: null },
+  { name: 'Kavanamani', paymentCode: 'B', amountRupees: 500, isPaid: false, isDA: false, remarks: null },
+  { name: 'Prabhu Illam', paymentCode: 'B', amountRupees: 500, isPaid: false, isDA: false, remarks: null },
+  { name: 'Senthilnathan', paymentCode: 'B', amountRupees: 500, isPaid: false, isDA: false, remarks: null },
+  { name: 'Anoop', paymentCode: 'N', amountRupees: 500, isPaid: false, isDA: false, remarks: null },
+  { name: 'Sasi', paymentCode: 'B', amountRupees: 500, isPaid: false, isDA: false, remarks: null },
+  { name: 'Aadhi', paymentCode: 'P', amountRupees: null, isPaid: true, isDA: false, remarks: 'Paid (P in sheet)' },
+  { name: 'Leo', paymentCode: 'B', amountRupees: 500, isPaid: false, isDA: false, remarks: null },
+  { name: 'Pushpa', paymentCode: 'N', amountRupees: 500, isPaid: false, isDA: false, remarks: null },
+  { name: 'Suresh', paymentCode: 'B', amountRupees: 500, isPaid: false, isDA: false, remarks: null },
+  { name: 'Ravi', paymentCode: 'B', amountRupees: 500, isPaid: false, isDA: false, remarks: null },
+  { name: 'Nidhi', paymentCode: 'B', amountRupees: 500, isPaid: false, isDA: false, remarks: null },
+  { name: 'Deepan', paymentCode: 'N', amountRupees: 500, isPaid: false, isDA: false, remarks: null },
+  { name: 'Rajasekar', paymentCode: 'B', amountRupees: 500, isPaid: false, isDA: false, remarks: null },
+  { name: 'Padma ONGC', paymentCode: 'N', amountRupees: 200, isPaid: false, isDA: false, remarks: null },
+  { name: 'Vivek', paymentCode: 'N', amountRupees: 500, isPaid: false, isDA: false, remarks: null },
+  { name: 'Manju', paymentCode: 'N', amountRupees: 500, isPaid: false, isDA: false, remarks: null },
+  { name: 'Pal simon', paymentCode: 'N', amountRupees: 500, isPaid: false, isDA: false, remarks: null },
+  { name: 'Poyathamoorthy shop', paymentCode: 'P', amountRupees: null, isPaid: true, isDA: false, remarks: 'Paid (P in sheet)' },
+  { name: 'Veedu Vinayagam', paymentCode: 'P', amountRupees: null, isPaid: true, isDA: false, remarks: 'Paid (P in sheet)' },
+  { name: 'Nepolian', paymentCode: 'N', amountRupees: null, isPaid: false, isDA: true, remarks: 'DA (Deactivated)' },
+  { name: 'Malaichamy', paymentCode: 'B', amountRupees: 500, isPaid: false, isDA: false, remarks: null },
+  { name: 'Murugan(MSM)', paymentCode: 'B', amountRupees: 500, isPaid: false, isDA: false, remarks: null },
+  { name: 'Srinivasan', paymentCode: 'B', amountRupees: 500, isPaid: false, isDA: false, remarks: null },
+  { name: 'Paramasivam', paymentCode: 'B', amountRupees: 500, isPaid: false, isDA: false, remarks: null },
+  { name: 'Vasan', paymentCode: 'B', amountRupees: null, isPaid: false, isDA: true, remarks: 'DA (Deactivated)' },
+  { name: 'Barathi', paymentCode: 'B', amountRupees: 500, isPaid: false, isDA: false, remarks: null },
+  { name: 'Hari', paymentCode: 'N', amountRupees: null, isPaid: false, isDA: true, remarks: 'DA (Deactivated)' },
+  { name: 'Ramanujam', paymentCode: 'B', amountRupees: 500, isPaid: false, isDA: false, remarks: null },
+  { name: 'Geetha Sankarane', paymentCode: 'N', amountRupees: 500, isPaid: false, isDA: false, remarks: null },
+  { name: 'Baskar Co', paymentCode: 'B', amountRupees: 500, isPaid: false, isDA: false, remarks: null },
+  { name: 'Sekar', paymentCode: 'N', amountRupees: 500, isPaid: false, isDA: false, remarks: null },
+  { name: 'Natarajan', paymentCode: 'B', amountRupees: 500, isPaid: false, isDA: false, remarks: null },
+  { name: 'Barani n co', paymentCode: 'N', amountRupees: 500, isPaid: false, isDA: false, remarks: null },
+  { name: 'Thethararaj', paymentCode: 'B', amountRupees: 500, isPaid: false, isDA: false, remarks: null },
+  { name: 'Palani EB', paymentCode: 'P', amountRupees: null, isPaid: true, isDA: false, remarks: 'Paid (P in sheet)' },
+  { name: 'Samu France', paymentCode: 'B', amountRupees: 500, isPaid: false, isDA: false, remarks: null },
+  { name: 'Saravanan', paymentCode: 'B', amountRupees: 500, isPaid: false, isDA: false, remarks: null },
+  { name: 'Jothi pandian', paymentCode: 'B', amountRupees: 500, isPaid: false, isDA: false, remarks: null },
+  { name: 'Senthil', paymentCode: 'N', amountRupees: 500, isPaid: false, isDA: false, remarks: null },
+  { name: 'Tharun', paymentCode: 'P', amountRupees: null, isPaid: true, isDA: false, remarks: 'Paid (P in sheet)' },
+  { name: 'Chocanathan', paymentCode: 'B', amountRupees: 500, isPaid: false, isDA: false, remarks: null },
+  { name: 'Geetha madam', paymentCode: 'B', amountRupees: 500, isPaid: false, isDA: false, remarks: null },
+  { name: 'Antony', paymentCode: 'N', amountRupees: 1000, isPaid: false, isDA: false, remarks: null },
+  { name: 'TVS Kumar', paymentCode: 'B', amountRupees: 500, isPaid: false, isDA: false, remarks: null },
+  { name: 'Santhi Madam', paymentCode: 'N', amountRupees: 500, isPaid: false, isDA: false, remarks: null },
+  { name: 'Mohan SBI', paymentCode: 'N', amountRupees: 500, isPaid: false, isDA: false, remarks: null },
+  { name: 'Mohan(balaji gpay)', paymentCode: 'B', amountRupees: 500, isPaid: false, isDA: false, remarks: 'Balaji GPay' },
+  { name: 'Jarold', paymentCode: 'N', amountRupees: 500, isPaid: false, isDA: false, remarks: null },
+];
+

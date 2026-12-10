@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { type LegacyColumnDef } from '@tanstack/react-table/legacy';
-import { Download, FileSpreadsheet, Layers, MessageSquare, Plus, Search, Tv, Wifi } from 'lucide-react';
+import { Download, FileSpreadsheet, Layers, MessageSquare, Plus, RefreshCw, Search, Tv, Wifi } from 'lucide-react';
 import { apiFetch, downloadFile } from '../../lib/api.ts';
 import { formatDateDDMMYYYY, formatINR } from '../../shared/date.ts';
 import { formatIndianWhatsAppNumber, type WhatsAppCustomerContext } from '../../shared/whatsapp.ts';
@@ -50,6 +50,8 @@ export const CustomersPage: React.FC<{
   const [counts, setCounts] = useState({ all: 0, cable: 0, internet: 0 });
   const [totalPages, setTotalPages] = useState(1);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [reloadTick, setReloadTick] = useState(0);
   const [exporting, setExporting] = useState(false);
   const [waCustomer, setWaCustomer] = useState<WhatsAppCustomerContext | null>(null);
 
@@ -64,6 +66,7 @@ export const CustomersPage: React.FC<{
 
   useEffect(() => {
     setLoading(true);
+    setError('');
     const q = new URLSearchParams({
       search,
       service,
@@ -84,8 +87,11 @@ export const CustomersPage: React.FC<{
         if (res.counts) setCounts(res.counts);
         setTotalPages(Math.max(1, res.totalPages));
       })
+      .catch((err) => {
+        setError(err instanceof Error ? err.message : 'Failed to load customers from PostgreSQL');
+      })
       .finally(() => setLoading(false));
-  }, [search, service, area, status, page]);
+  }, [search, service, area, status, page, reloadTick]);
 
   const serviceQuerySuffix = service === 'CABLE' || service === 'INTERNET' ? `?service=${service}` : '';
 
@@ -402,38 +408,52 @@ export const CustomersPage: React.FC<{
         </select>
       </div>
 
-      <DataTable
-        data={customers}
-        columns={columns}
-        loading={loading}
-        emptyTitle={service === 'INTERNET' ? 'No Internet Broadband customers yet' : 'No customers match your filter'}
-        emptyDescription={
-          service === 'INTERNET'
-            ? 'Import your separate Internet customer CSV/Excel file or add an Internet subscriber directly.'
-            : 'Try clearing search filters or import customers from your Excel spreadsheet.'
-        }
-        emptyAction={
-          <div className="flex flex-wrap items-center justify-center gap-2">
-            {service === 'INTERNET' && (
+      {error ? (
+        <div className="bg-white border border-red-200 rounded-xl p-6 text-sm text-red-700 flex items-center justify-between gap-4">
+          <span>{error}</span>
+          <button
+            type="button"
+            onClick={() => setReloadTick((t) => t + 1)}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer shrink-0"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            Retry
+          </button>
+        </div>
+      ) : (
+        <DataTable
+          data={customers}
+          columns={columns}
+          loading={loading}
+          emptyTitle={service === 'INTERNET' ? 'No Internet Broadband customers yet' : 'No customers match your filter'}
+          emptyDescription={
+            service === 'INTERNET'
+              ? 'Import your separate Internet customer CSV/Excel file or add an Internet subscriber directly.'
+              : 'Try clearing search filters or import customers from your Excel spreadsheet.'
+          }
+          emptyAction={
+            <div className="flex flex-wrap items-center justify-center gap-2">
+              {service === 'INTERNET' && (
+                <button
+                  type="button"
+                  onClick={() => onNavigate('/owner/customers/import?service=INTERNET')}
+                  className="px-4 py-2 text-xs font-semibold text-white bg-emerald-700 rounded-lg hover:bg-emerald-800 cursor-pointer"
+                >
+                  Import Internet CSV / Excel
+                </button>
+              )}
               <button
                 type="button"
-                onClick={() => onNavigate('/owner/customers/import?service=INTERNET')}
-                className="px-4 py-2 text-xs font-semibold text-white bg-emerald-700 rounded-lg hover:bg-emerald-800 cursor-pointer"
+                onClick={() => onNavigate(`/owner/customers/new${serviceQuerySuffix}`)}
+                className="px-4 py-2 text-xs font-semibold text-white bg-blue-700 rounded-lg hover:bg-blue-800 cursor-pointer"
               >
-                Import Internet CSV / Excel
+                {service === 'INTERNET' ? 'Add Internet Customer' : 'Add First Customer'}
               </button>
-            )}
-            <button
-              type="button"
-              onClick={() => onNavigate(`/owner/customers/new${serviceQuerySuffix}`)}
-              className="px-4 py-2 text-xs font-semibold text-white bg-blue-700 rounded-lg hover:bg-blue-800 cursor-pointer"
-            >
-              {service === 'INTERNET' ? 'Add Internet Customer' : 'Add First Customer'}
-            </button>
-          </div>
-        }
-        onRowClick={(c) => onNavigate(`/owner/customers/${c.id}`)}
-      />
+            </div>
+          }
+          onRowClick={(c) => onNavigate(`/owner/customers/${c.id}`)}
+        />
+      )}
 
       {/* Pagination */}
       {totalPages > 1 && (

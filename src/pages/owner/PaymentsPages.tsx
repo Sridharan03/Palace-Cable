@@ -130,6 +130,7 @@ export const PaymentsRegisterPage: React.FC<{
     reversalRequestedCount: 0,
   });
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
   const [bannerMsg, setBannerMsg] = useState('');
 
   // Action modal
@@ -152,6 +153,7 @@ export const PaymentsRegisterPage: React.FC<{
 
   const load = () => {
     setLoading(true);
+    setLoadError('');
     const params = new URLSearchParams({
       search,
       method,
@@ -174,6 +176,9 @@ export const PaymentsRegisterPage: React.FC<{
         setTotal(res.total);
         setTotalPages(Math.max(1, res.totalPages));
         setSummary(res.summary);
+      })
+      .catch((err) => {
+        setLoadError(err instanceof Error ? err.message : 'Failed to load payment records');
       })
       .finally(() => setLoading(false));
   };
@@ -384,6 +389,15 @@ export const PaymentsRegisterPage: React.FC<{
               {tab.label}
             </button>
           ))}
+        </div>
+      )}
+
+      {loadError && (
+        <div className="rounded-xl bg-red-50 border border-red-200 px-4 py-3 text-xs text-red-700 flex items-center justify-between gap-3">
+          <span>{loadError}</span>
+          <button type="button" onClick={load} className="font-semibold underline cursor-pointer shrink-0">
+            Retry
+          </button>
         </div>
       )}
 

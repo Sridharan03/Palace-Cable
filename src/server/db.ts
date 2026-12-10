@@ -1,119 +1,179 @@
+import './env.ts';
 import { PrismaClient } from '@prisma/client';
 import { execFileSync } from 'child_process';
-import { createRequire } from 'module';
-import dotenv from 'dotenv';
 import fs from 'fs';
 import path from 'path';
 
-dotenv.config();
-
-// If DIRECT_URL is not explicitly set, fall back to DATABASE_URL so Prisma schema directUrl resolves cleanly.
-if (!process.env.DIRECT_URL && process.env.DATABASE_URL) {
-  process.env.DIRECT_URL = process.env.DATABASE_URL;
+export interface DatabaseHealthState {
+  provider: 'PostgreSQL';
+  configured: boolean;
+  connected: boolean;
+  lastCheckedAt: string | null;
+  lastError: string | null;
 }
+
+const healthState: DatabaseHealthState = {
+  provider: 'PostgreSQL',
+  configured: isPostgresConfigured(),
+  connected: false,
+  lastCheckedAt: null,
+  lastError: null,
+};
 
 export function isPostgresConfigured(): boolean {
   const dbUrl = (process.env.DATABASE_URL || '').trim();
   return dbUrl.startsWith('postgres://') || dbUrl.startsWith('postgresql://');
 }
 
-export function isSqlitePreviewMode(): boolean {
-  return !isPostgresConfigured();
-}
-
 export function assertPostgresEnvConfigured(): void {
   const dbUrl = (process.env.DATABASE_URL || '').trim();
   if (!dbUrl) {
     throw new Error(
-      'DATABASE_URL environment variable is missing. Configure your PostgreSQL (Neon) connection string in .env or Render environment variables.'
+      'DATABASE_URL environment variable is missing. Configure your Neon PostgreSQL pooled connection string in .env or Render environment variables.'
     );
   }
   if (!isPostgresConfigured()) {
     throw new Error(
-      'Invalid DATABASE_URL protocol. Expected a PostgreSQL connection string starting with postgresql:// or postgres://.'
+      'Invalid DATABASE_URL protocol. CableNet Manager supports PostgreSQL only (expected postgresql:// or postgres://).'
     );
   }
 }
 
 export function ciContains(value: string) {
-  if (isPostgresConfigured()) {
-    return { contains: value, mode: 'insensitive' as const };
-  }
-  return { contains: value };
+  return { contains: value, mode: 'insensitive' as const };
 }
 
-function prepareFallbackSqliteDatabase(): string {
-  const dataDir = path.resolve(process.cwd(), 'data');
-  if (!fs.existsSync(dataDir)) {
-    fs.mkdirSync(dataDir, { recursive: true });
-  }
-  const runtimeDbPath = path.resolve(dataDir, 'preview-sqlite.db');
-  const sourceDbPath = path.resolve(process.cwd(), 'prisma', 'cablenet.db');
+export function isDatabaseConnectionError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const anyErr = err as { name?: string; code?: string; message?: string };
+  const name = String(anyErr.name || '');
+  const code = String(anyErr.code || '');
+  const msg = String(anyErr.message || '');
 
-  // Copy original prisma/cablenet.db once to data/preview-sqlite.db so prisma/cablenet.db is never modified.
-  if (!fs.existsSync(runtimeDbPath) && fs.existsSync(sourceDbPath)) {
-    fs.copyFileSync(sourceDbPath, runtimeDbPath);
+  if (name === 'PrismaClientInitializationError' || name === 'PrismaClientRustPanicError') {
+    return true;
   }
-
-  const sqliteUrl = `file:${runtimeDbPath}`;
-  process.env.DEV_PREVIEW_SQLITE_URL = sqliteUrl;
-  return runtimeDbPath;
+  if (['P1000', 'P1001', 'P1002', 'P1003', 'P1008', 'P1011', 'P1017'].includes(code)) {
+    return true;
+  }
+  return (
+    msg.includes('Environment variable not found: DATABASE_URL') ||
+    msg.includes("Can't reach database server") ||
+    msg.includes('Connection terminated unexpectedly') ||
+    msg.includes('Server has closed the connection') ||
+    msg.includes('ECONNREFUSED') ||
+    msg.includes('ENOTFOUND') ||
+    msg.includes('ETIMEDOUT') ||
+    msg.includes('DATABASE_URL environment variable is missing') ||
+    msg.includes('Invalid DATABASE_URL protocol') ||
+    msg.includes('Unable to connect to PostgreSQL database')
+  );
 }
 
-function createFallbackSqliteClient(): PrismaClient {
-  prepareFallbackSqliteDatabase();
+export function getDatabaseConnectionMessage(err?: unknown): string {
+  if (!isPostgresConfigured()) {
+    return 'PostgreSQL database is not configured. Set DATABASE_URL and DIRECT_URL to your Neon PostgreSQL connection strings.';
+  }
+  if (err instanceof Error && err.message) {
+    // Strip any accidental connection URI credentials before returning to API/logs
+    const sanitized = err.message.replace(/postgres(?:ql)?:\/\/[^\s'"]+/gi, '[REDACTED_POSTGRES_URL]');
+    if (sanitized.includes("Can't reach database server") || sanitized.includes('ECONNREFUSED')) {
+      return 'PostgreSQL database server is unreachable. Verify Neon PostgreSQL connectivity and DATABASE_URL/DIRECT_URL settings.';
+    }
+    return `PostgreSQL database connection unavailable: ${sanitized.slice(0, 240)}`;
+  }
+  return 'PostgreSQL database is currently unavailable. Please verify Neon PostgreSQL connectivity.';
+}
 
-  const clientEntry = path.resolve(process.cwd(), 'node_modules', '.prisma', 'sqlite-client', 'index.js');
-  if (!fs.existsSync(clientEntry)) {
+export function markDatabaseConnected(): void {
+  healthState.configured = isPostgresConfigured();
+  healthState.connected = true;
+  healthState.lastCheckedAt = new Date().toISOString();
+  healthState.lastError = null;
+}
+
+export function markDatabaseDisconnected(err?: unknown): void {
+  healthState.configured = isPostgresConfigured();
+  healthState.connected = false;
+  healthState.lastCheckedAt = new Date().toISOString();
+  healthState.lastError = getDatabaseConnectionMessage(err);
+}
+
+export function getDatabaseHealthState(): DatabaseHealthState {
+  return {
+    ...healthState,
+    configured: isPostgresConfigured(),
+  };
+}
+
+export function getDbUnavailableHttpStatus(): number {
+  // AI Studio's preview nginx intercepts 502/503/504 responses and replaces JSON bodies with warmup.html (200 OK text/html).
+  return process.env.NGINX_PORT ? 500 : 503;
+}
+
+let prismaInstance: PrismaClient | null = null;
+
+function ensurePrismaClientGenerated(): void {
+  const generatedEntry = path.resolve(process.cwd(), 'node_modules', '.prisma', 'client', 'index.js');
+  if (!fs.existsSync(generatedEntry)) {
+    console.log('[CableNet DB] Prisma client not initialized — running prisma generate...');
     const prismaBin = path.resolve(process.cwd(), 'node_modules', '.bin', 'prisma');
-    execFileSync(prismaBin, ['generate', '--schema=prisma/schema.sqlite.prisma'], {
+    execFileSync(prismaBin, ['generate'], {
       cwd: process.cwd(),
       stdio: 'inherit',
       env: { ...process.env },
     });
   }
-
-  const req = createRequire(import.meta.url);
-  const mod = req(clientEntry) as { PrismaClient: new () => PrismaClient };
-  return new mod.PrismaClient();
 }
-
-function createActivePrismaClient(): PrismaClient {
-  if (isPostgresConfigured()) {
-    return new PrismaClient();
-  }
-  return createFallbackSqliteClient();
-}
-
-let prismaInstance: PrismaClient = createActivePrismaClient();
 
 export function getPrisma(): PrismaClient {
+  if (!prismaInstance) {
+    ensurePrismaClientGenerated();
+    prismaInstance = new PrismaClient({
+      log: process.env.NODE_ENV === 'development' ? ['warn', 'error'] : ['error'],
+    });
+  }
   return prismaInstance;
 }
 
 export async function resetPrismaClient(): Promise<void> {
-  await prismaInstance.$disconnect().catch(() => {});
-  prismaInstance = createActivePrismaClient();
+  if (prismaInstance) {
+    await prismaInstance.$disconnect().catch(() => {});
+  }
+  ensurePrismaClientGenerated();
+  prismaInstance = new PrismaClient({
+    log: process.env.NODE_ENV === 'development' ? ['warn', 'error'] : ['error'],
+  });
   await prismaInstance.$connect();
+  markDatabaseConnected();
 }
 
 export async function testDatabaseConnection(maxRetries = 3, delayMs = 1500): Promise<void> {
-  assertPostgresEnvConfigured();
+  try {
+    assertPostgresEnvConfigured();
+  } catch (err) {
+    markDatabaseDisconnected(err);
+    throw err;
+  }
+
+  const client = getPrisma();
   let lastError: unknown;
   for (let attempt = 1; attempt <= maxRetries; attempt++) {
     try {
-      await prismaInstance.$queryRaw`SELECT 1`;
+      await client.$queryRaw`SELECT 1`;
+      markDatabaseConnected();
       return;
     } catch (err) {
       lastError = err;
+      markDatabaseDisconnected(err);
       if (attempt < maxRetries) {
-        console.warn(`[CableNet DB] PostgreSQL connection attempt ${attempt}/${maxRetries} failed; retrying in ${delayMs}ms...`);
+        console.warn(
+          `[CableNet DB] PostgreSQL connection attempt ${attempt}/${maxRetries} failed; retrying in ${delayMs}ms...`
+        );
         await new Promise((resolve) => setTimeout(resolve, delayMs));
       }
     }
   }
-  const msg = lastError instanceof Error ? lastError.message : 'Unknown database connection error';
+  const msg = getDatabaseConnectionMessage(lastError);
   throw new Error(`Unable to connect to PostgreSQL database after ${maxRetries} attempts: ${msg}`);
 }
-
-export const prisma = prismaInstance;

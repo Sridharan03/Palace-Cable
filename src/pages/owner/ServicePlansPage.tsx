@@ -30,8 +30,12 @@ export const ServicePlansPage: React.FC = () => {
 
   const load = () => {
     setLoading(true);
+    setError('');
     apiFetch<{ plans: Plan[] }>('/api/plans')
       .then((r) => setPlans(r.plans))
+      .catch((err) => {
+        setError(err instanceof Error ? err.message : 'Failed to load service plans');
+      })
       .finally(() => setLoading(false));
   };
 
@@ -89,8 +93,13 @@ export const ServicePlansPage: React.FC = () => {
   };
 
   const handleToggle = async (id: number) => {
-    await apiFetch(`/api/plans/${id}/toggle`, { method: 'PATCH' });
-    load();
+    setError('');
+    try {
+      await apiFetch(`/api/plans/${id}/toggle`, { method: 'PATCH' });
+      load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to update plan status');
+    }
   };
 
   const cablePlans = plans.filter((p) => p.serviceType === 'CABLE');
@@ -183,6 +192,15 @@ export const ServicePlansPage: React.FC = () => {
             </button>
           </div>
         </form>
+      )}
+
+      {error && !showForm && (
+        <div className="rounded-xl bg-red-50 border border-red-200 px-4 py-3 text-xs text-red-700 flex items-center justify-between gap-3">
+          <span>{error}</span>
+          <button type="button" onClick={load} className="font-semibold underline cursor-pointer shrink-0">
+            Retry
+          </button>
+        </div>
       )}
 
       {loading ? (

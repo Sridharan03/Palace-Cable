@@ -1,7 +1,7 @@
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
-import { getPrisma, isPostgresConfigured } from '../db.ts';
+import { getPrisma } from '../db.ts';
 import { createNotification, writeAuditLog } from '../audit.ts';
 
 const BACKUP_DIR = path.resolve(process.cwd(), 'data', 'backups');
@@ -217,9 +217,6 @@ export async function createDatabaseBackup(actorId: number | null, notes?: strin
   return record;
 }
 
-// Legacy export name kept for backward compatibility
-export const createSQLiteBackup = createDatabaseBackup;
-
 type SnapshotPayload = Awaited<ReturnType<typeof exportAllTablesSnapshot>>;
 
 const DATE_FIELDS: Record<string, string[]> = {
@@ -280,7 +277,7 @@ export function validateBackupSnapshotFile(filePath: string): SnapshotPayload {
   }
   if (headBuf.toString('utf8', 0, 15) === 'SQLite format 3') {
     throw new Error(
-      'SQLite .db files cannot be restored directly into PostgreSQL from the web UI. Use scripts/migrate-sqlite-to-postgres.ts for SQLite-to-PostgreSQL migration, or upload a .json PostgreSQL snapshot.'
+      'SQLite .db files are not supported. Upload a valid CableNet Manager .json PostgreSQL snapshot file.'
     );
   }
 
@@ -392,12 +389,10 @@ export async function restoreFromBackupFile(sourcePath: string, actorId: number,
       }
 
       // Reset PostgreSQL SERIAL sequences after restoring explicit primary keys
-      if (isPostgresConfigured()) {
-        for (const tbl of SERIAL_TABLES) {
-          await tx.$executeRawUnsafe(
-            `SELECT setval(pg_get_serial_sequence('"${tbl}"', 'id'), COALESCE((SELECT MAX("id") FROM "${tbl}"), 1), (SELECT COUNT(*) > 0 FROM "${tbl}"))`
-          );
-        }
+      for (const tbl of SERIAL_TABLES) {
+        await tx.$executeRawUnsafe(
+          `SELECT setval(pg_get_serial_sequence('"${tbl}"', 'id'), COALESCE((SELECT MAX("id") FROM "${tbl}"), 1), (SELECT COUNT(*) > 0 FROM "${tbl}"))`
+        );
       }
     },
     { maxWait: 10000, timeout: 120000 }

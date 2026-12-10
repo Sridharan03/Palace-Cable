@@ -2,7 +2,13 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import type { NextFunction, Request, Response } from 'express';
-import { getPrisma } from './db.ts';
+import {
+  getDatabaseConnectionMessage,
+  getDbUnavailableHttpStatus,
+  getPrisma,
+  isDatabaseConnectionError,
+  markDatabaseDisconnected,
+} from './db.ts';
 
 export const SESSION_COOKIE_NAME = 'cablenet_session';
 
@@ -192,6 +198,14 @@ export async function requireAuth(req: AuthedRequest, res: Response, next: NextF
 
     return next();
   } catch (err) {
+    if (isDatabaseConnectionError(err)) {
+      markDatabaseDisconnected(err);
+      return res.status(getDbUnavailableHttpStatus()).json({
+        error: getDatabaseConnectionMessage(err),
+        code: 'DATABASE_UNAVAILABLE',
+        database: 'postgresql',
+      });
+    }
     console.error('Auth error:', err);
     return res.status(500).json({ error: 'Authentication verification failed' });
   }

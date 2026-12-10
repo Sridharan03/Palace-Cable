@@ -14,7 +14,21 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { Calendar, CheckCircle2, Clock, IndianRupee, Layers, RefreshCw, SplitSquareVertical, Tv, Upload, Wifi, XCircle } from 'lucide-react';
+import {
+  Calendar,
+  CheckCircle2,
+  Clock,
+  Database,
+  FileSpreadsheet,
+  IndianRupee,
+  Layers,
+  RefreshCw,
+  SplitSquareVertical,
+  Tv,
+  Upload,
+  Wifi,
+  XCircle,
+} from 'lucide-react';
 import { apiFetch } from '../../lib/api.ts';
 import { formatDateTimeIST, formatINR } from '../../shared/date.ts';
 import { StatusText } from '../../components/ui/StatusText.tsx';
@@ -82,6 +96,23 @@ interface OwnerDashboardData {
   accountingMonth: string;
   accountingMonthLabel: string;
   todayFormatted: string;
+  connections?: {
+    postgres: {
+      connected: boolean;
+      provider: string;
+      checkedAt: string;
+    };
+    googleSheets: {
+      configured: boolean;
+      status: string;
+      lastSuccessAt: string | null;
+      lastAttemptAt: string | null;
+      lastError: string | null;
+      maskedSpreadsheetId: string | null;
+      pendingCount: number;
+      failedCount: number;
+    };
+  };
   serviceBreakdown?: {
     cable: ServiceBreakdownSection;
     internet: ServiceBreakdownSection;
@@ -183,8 +214,29 @@ export const OwnerDashboard: React.FC<{
   const [error, setError] = useState('');
   const [sessionBusyId, setSessionBusyId] = useState<number | null>(null);
   const [sessionNotice, setSessionNotice] = useState('');
+  const [syncingSheets, setSyncingSheets] = useState(false);
+  const [sheetsNotice, setSheetsNotice] = useState('');
 
   const apiService = viewMode === 'SEPARATED' ? 'ALL' : viewMode;
+
+  const handleQuickSyncSheets = async () => {
+    setSyncingSheets(true);
+    setSheetsNotice('');
+    setError('');
+    try {
+      const res = await apiFetch<{ message?: string }>('/api/admin/google-sheets/sync-now', {
+        method: 'POST',
+        body: JSON.stringify({}),
+      });
+      setSheetsNotice(res.message || 'Google Sheets backup synchronization completed.');
+      setTimeout(() => setSheetsNotice(''), 5000);
+      loadData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Google Sheets sync failed');
+    } finally {
+      setSyncingSheets(false);
+    }
+  };
 
   const acceptSubmittedSession = async (sessionId: number, workerName: string) => {
     setSessionBusyId(sessionId);
@@ -772,6 +824,118 @@ export const OwnerDashboard: React.FC<{
           </button>
         </div>
       </div>
+
+      {/* PostgreSQL & Google Sheets Connection Status Bar */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+        <div className="bg-white border border-slate-200 rounded-xl px-4 py-3 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-9 h-9 rounded-lg bg-emerald-50 border border-emerald-200 flex items-center justify-center shrink-0">
+              <Database className="w-4 h-4 text-emerald-700" />
+            </div>
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <span className="text-xs font-semibold text-slate-900">
+                  {data.connections?.postgres?.provider || 'Neon PostgreSQL'}
+                </span>
+                <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700">
+                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-600" />
+                  Connected
+                </span>
+              </div>
+              <p className="text-[11px] text-slate-500 font-mono truncate">
+                Primary database verified{' '}
+                {data.connections?.postgres?.checkedAt
+                  ? formatDateTimeIST(data.connections.postgres.checkedAt)
+                  : 'on load'}
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => onNavigate('/owner/backup')}
+            className="text-xs font-semibold text-slate-600 hover:text-slate-900 hover:underline cursor-pointer shrink-0"
+          >
+            DB Monitor →
+          </button>
+        </div>
+
+        <div className="bg-white border border-slate-200 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0">
+            <div
+              className={`w-9 h-9 rounded-lg border flex items-center justify-center shrink-0 ${
+                data.connections?.googleSheets?.configured
+                  ? data.connections.googleSheets.status === 'FAILED'
+                    ? 'bg-red-50 border-red-200 text-red-700'
+                    : 'bg-blue-50 border-blue-200 text-blue-700'
+                  : 'bg-amber-50 border-amber-200 text-amber-700'
+              }`}
+            >
+              <FileSpreadsheet className="w-4 h-4" />
+            </div>
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-xs font-semibold text-slate-900">Google Sheets Backup</span>
+                <span
+                  className={`text-[11px] font-semibold font-mono ${
+                    !data.connections?.googleSheets?.configured
+                      ? 'text-amber-700'
+                      : data.connections.googleSheets.status === 'FAILED'
+                      ? 'text-red-700'
+                      : data.connections.googleSheets.status === 'SUCCESS'
+                      ? 'text-emerald-700'
+                      : 'text-blue-700'
+                  }`}
+                >
+                  {data.connections?.googleSheets?.configured
+                    ? data.connections.googleSheets.status
+                    : 'CREDENTIALS NOT SET'}
+                </span>
+                {data.connections?.googleSheets?.maskedSpreadsheetId && (
+                  <span className="text-[10px] font-mono text-slate-400">
+                    ({data.connections.googleSheets.maskedSpreadsheetId})
+                  </span>
+                )}
+              </div>
+              <p className="text-[11px] text-slate-500 font-mono truncate">
+                {data.connections?.googleSheets?.lastSuccessAt
+                  ? `Last backup: ${formatDateTimeIST(data.connections.googleSheets.lastSuccessAt)}`
+                  : 'No backup run yet'}
+                {(data.connections?.googleSheets?.pendingCount ?? 0) > 0 &&
+                  ` · ${data.connections?.googleSheets?.pendingCount} queued`}
+                {(data.connections?.googleSheets?.failedCount ?? 0) > 0 &&
+                  ` · ${data.connections?.googleSheets?.failedCount} failed`}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            {data.connections?.googleSheets?.configured && (
+              <button
+                type="button"
+                disabled={syncingSheets}
+                onClick={handleQuickSyncSheets}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg cursor-pointer disabled:opacity-50"
+              >
+                <RefreshCw className={`w-3 h-3 ${syncingSheets ? 'animate-spin' : ''}`} />
+                {syncingSheets ? 'Syncing...' : 'Sync Now'}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => onNavigate('/owner/backup')}
+              className="text-xs font-semibold text-blue-700 hover:underline cursor-pointer"
+            >
+              Backup &amp; Sync →
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {sheetsNotice && (
+        <div className="bg-emerald-50 border border-emerald-200 rounded-xl px-4 py-2.5 text-xs font-medium text-emerald-800">
+          {sheetsNotice}
+        </div>
+      )}
 
       {/* Dedicated Service Switcher */}
       <div className="bg-white border border-slate-200 rounded-xl p-2 flex flex-wrap items-center justify-between gap-3">
