@@ -353,6 +353,7 @@ export const ClosingAndReportsPage: React.FC<{
   const [recon, setRecon] = useState<ReconciliationReportData | null>(null);
   const [reportTab, setReportTab] = useState<ReportSectionTab>('overview');
   const [ledgerFilter, setLedgerFilter] = useState<'ALL' | 'PAID' | 'PARTIAL' | 'UNPAID'>('ALL');
+  const [ledgerServiceFilter, setLedgerServiceFilter] = useState<'ALL' | 'CABLE' | 'INTERNET'>('ALL');
   const [ledgerSearch, setLedgerSearch] = useState('');
 
   const [histReports, setHistReports] = useState<HistoricalReportsData | null>(null);
@@ -502,6 +503,8 @@ export const ClosingAndReportsPage: React.FC<{
     const rows = report?.customerLedger || [];
     const q = ledgerSearch.trim().toLowerCase();
     return rows.filter((r) => {
+      if (ledgerServiceFilter === 'CABLE' && r.cableChargePaise <= 0) return false;
+      if (ledgerServiceFilter === 'INTERNET' && r.internetChargePaise <= 0) return false;
       if (ledgerFilter !== 'ALL' && r.paymentStatus !== ledgerFilter) return false;
       if (!q) return true;
       return (
@@ -511,7 +514,7 @@ export const ClosingAndReportsPage: React.FC<{
         r.phone.toLowerCase().includes(q)
       );
     });
-  }, [report, ledgerFilter, ledgerSearch]);
+  }, [report, ledgerFilter, ledgerServiceFilter, ledgerSearch]);
 
   const closing = detail?.closing;
   const activeMonthLabel = report?.monthLabel || detail?.monthLabel || selectedMonth;
@@ -1070,6 +1073,28 @@ export const ClosingAndReportsPage: React.FC<{
                   Customer-Wise Bill, Payment &amp; Carried-Forward Balance ({activeMonthLabel})
                 </h3>
                 <div className="flex flex-wrap items-center gap-2">
+                  <div className="inline-flex items-center gap-1 p-0.5 bg-slate-100 rounded-lg border border-slate-200">
+                    {[
+                      { id: 'ALL' as const, label: 'All' },
+                      { id: 'CABLE' as const, label: 'Cable TV' },
+                      { id: 'INTERNET' as const, label: 'Internet' },
+                    ].map((sOpt) => (
+                      <button
+                        key={sOpt.id}
+                        type="button"
+                        onClick={() => setLedgerServiceFilter(sOpt.id)}
+                        className={`px-2.5 py-1 text-xs font-semibold rounded-md cursor-pointer ${
+                          ledgerServiceFilter === sOpt.id
+                            ? sOpt.id === 'INTERNET'
+                              ? 'bg-blue-700 text-white'
+                              : 'bg-slate-900 text-white'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        {sOpt.label}
+                      </button>
+                    ))}
+                  </div>
                   <div className="relative">
                     <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-2.5" />
                     <input
@@ -1100,6 +1125,8 @@ export const ClosingAndReportsPage: React.FC<{
                       <th className="px-4 py-2.5 font-semibold">Customer</th>
                       <th className="px-4 py-2.5 font-semibold">Area</th>
                       <th className="px-4 py-2.5 font-semibold text-right">Prev Outstanding</th>
+                      <th className="px-4 py-2.5 font-semibold text-right">Cable</th>
+                      <th className="px-4 py-2.5 font-semibold text-right">Internet</th>
                       <th className="px-4 py-2.5 font-semibold text-right">Current Bill</th>
                       <th className="px-4 py-2.5 font-semibold text-right">Total Payable</th>
                       <th className="px-4 py-2.5 font-semibold text-right">Paid</th>
@@ -1117,6 +1144,8 @@ export const ClosingAndReportsPage: React.FC<{
                         </td>
                         <td className="px-4 py-2 text-slate-600">{r.area}</td>
                         <td className="px-4 py-2 text-right font-mono tabular-nums">{formatINR(r.openingBalancePaise)}</td>
+                        <td className="px-4 py-2 text-right font-mono tabular-nums text-slate-700">{r.cableChargePaise > 0 ? formatINR(r.cableChargePaise) : '—'}</td>
+                        <td className="px-4 py-2 text-right font-mono tabular-nums text-blue-700">{r.internetChargePaise > 0 ? formatINR(r.internetChargePaise) : '—'}</td>
                         <td className="px-4 py-2 text-right font-mono tabular-nums">{formatINR(r.currentBillPaise)}</td>
                         <td className="px-4 py-2 text-right font-mono font-semibold tabular-nums">{formatINR(r.totalPayablePaise)}</td>
                         <td className="px-4 py-2 text-right font-mono text-emerald-700 tabular-nums">{formatINR(r.totalPaidPaise)}</td>

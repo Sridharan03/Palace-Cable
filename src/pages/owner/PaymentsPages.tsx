@@ -5,6 +5,7 @@ import {
   Flag,
   History,
   Layers,
+  MessageSquare,
   Printer,
   RotateCcw,
   Search,
@@ -15,8 +16,10 @@ import {
   XCircle,
 } from 'lucide-react';
 import { apiFetch } from '../../lib/api.ts';
-import { formatDateTimeIST, formatINR, getISTParts } from '../../shared/date.ts';
+import { formatDateDDMMYYYY, formatDateTimeIST, formatINR, getISTParts } from '../../shared/date.ts';
+import { type WhatsAppCustomerContext } from '../../shared/whatsapp.ts';
 import { StatusText } from '../../components/ui/StatusText.tsx';
+import { WhatsAppComposerModal } from '../../components/WhatsAppComposerModal.tsx';
 
 type ServiceFilter = 'ALL' | 'CABLE' | 'INTERNET';
 
@@ -150,6 +153,7 @@ export const PaymentsRegisterPage: React.FC<{
     payment: PaymentRow;
     auditLogs: AuditEntry[];
   } | null>(null);
+  const [waCustomer, setWaCustomer] = useState<WhatsAppCustomerContext | null>(null);
 
   const load = () => {
     setLoading(true);
@@ -564,6 +568,36 @@ export const PaymentsRegisterPage: React.FC<{
                             <Printer className="w-3.5 h-3.5" />
                           </button>
 
+                          {(p.status === 'CONFIRMED' || p.status === 'FLAGGED') && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setWaCustomer({
+                                  id: p.customer.id,
+                                  customerCode: p.customer.customerCode,
+                                  name: p.customer.name,
+                                  mobile: p.customer.mobile,
+                                  area: p.customer.area,
+                                  lastPaymentAmountPaise: p.amountPaise,
+                                  lastPaymentMethod: p.method,
+                                  lastPaymentDateText: formatDateDDMMYYYY(p.paymentDate),
+                                  receiptNumber: p.receiptNumber,
+                                  serviceLabel:
+                                    p.customer.cableEnabled && p.customer.internetEnabled
+                                      ? 'Cable TV & Internet'
+                                      : p.customer.internetEnabled
+                                      ? 'Internet Broadband'
+                                      : 'Cable TV',
+                                })
+                              }
+                              className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium text-emerald-800 bg-emerald-50 border border-emerald-300 rounded hover:bg-emerald-100 cursor-pointer"
+                              title="Send WhatsApp Payment Confirmation"
+                            >
+                              <MessageSquare className="w-3.5 h-3.5" />
+                              WhatsApp
+                            </button>
+                          )}
+
                           {mode !== 'receipts' && p.status === 'PENDING_APPROVAL' && (
                             <>
                               <button
@@ -955,6 +989,13 @@ export const PaymentsRegisterPage: React.FC<{
           </div>
         </div>
       )}
+
+      <WhatsAppComposerModal
+        open={Boolean(waCustomer)}
+        customer={waCustomer}
+        initialTemplate="PAYMENT_CONFIRMATION"
+        onClose={() => setWaCustomer(null)}
+      />
     </div>
   );
 };

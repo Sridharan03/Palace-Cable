@@ -57,11 +57,23 @@ export const CustomersPage: React.FC<{
   const [reloadTick, setReloadTick] = useState(0);
   const [exporting, setExporting] = useState(false);
   const [waCustomer, setWaCustomer] = useState<WhatsAppCustomerContext | null>(null);
+  const [serviceStats, setServiceStats] = useState<{
+    cable?: { activeCustomers: number; totalCustomers: number; billedPaise: number; outstandingPaise: number; pendingCustomersCount: number };
+    internet?: { activeCustomers: number; totalCustomers: number; billedPaise: number; outstandingPaise: number; pendingCustomersCount: number };
+  } | null>(null);
 
   useEffect(() => {
     setService(initialService);
     setPage(1);
   }, [initialService]);
+
+  useEffect(() => {
+    apiFetch<{ serviceBreakdown?: typeof serviceStats }>('/api/dashboard/owner?range=month&service=ALL')
+      .then((res) => {
+        if (res.serviceBreakdown) setServiceStats(res.serviceBreakdown);
+      })
+      .catch(() => {});
+  }, [reloadTick]);
 
   useEffect(() => {
     apiFetch<{ areas: string[] }>('/api/customers/areas').then((r) => setAreas(r.areas)).catch(() => {});
@@ -349,9 +361,9 @@ export const CustomersPage: React.FC<{
       {/* Dedicated Service Section Tabs */}
       <div className="bg-white border border-slate-200 rounded-xl p-2 flex flex-wrap items-center gap-1.5">
         {[
-          { id: 'CABLE', label: `Cable TV (${counts.cable})`, Icon: Tv },
-          { id: 'INTERNET', label: `Internet Broadband (${counts.internet})`, Icon: Wifi },
-          { id: 'ALL', label: `All Services (${counts.all})`, Icon: Layers },
+          { id: 'CABLE', path: '/owner/cable-customers', label: `Cable TV (${counts.cable})`, Icon: Tv },
+          { id: 'INTERNET', path: '/owner/internet-customers', label: `Internet Broadband (${counts.internet})`, Icon: Wifi },
+          { id: 'ALL', path: '/owner/customers', label: `All Services (${counts.all})`, Icon: Layers },
         ].map((tab) => {
           const Icon = tab.Icon;
           const active = service === tab.id;
@@ -362,6 +374,7 @@ export const CustomersPage: React.FC<{
               onClick={() => {
                 setService(tab.id);
                 setPage(1);
+                onNavigate(tab.path);
               }}
               className={`inline-flex items-center gap-2 px-3.5 py-2 text-xs font-semibold rounded-lg transition-colors cursor-pointer ${
                 active
@@ -377,6 +390,52 @@ export const CustomersPage: React.FC<{
           );
         })}
       </div>
+
+      {/* Dedicated Cable TV / Internet Section Summary Strip */}
+      {(service === 'CABLE' || service === 'INTERNET') && serviceStats && (() => {
+        const stats = service === 'CABLE' ? serviceStats.cable : serviceStats.internet;
+        if (!stats) return null;
+        const svcLabel = service === 'CABLE' ? 'Cable TV' : 'Internet';
+        return (
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+            <div className="bg-white border border-slate-200 rounded-xl p-4">
+              <p className="text-xs text-slate-500">{svcLabel} Connections</p>
+              <p className="mt-1 text-xl font-bold font-mono text-slate-900 tabular-nums">
+                {stats.activeCustomers} <span className="text-xs font-normal text-slate-500">/ {stats.totalCustomers} total</span>
+              </p>
+            </div>
+            <div className="bg-white border border-slate-200 rounded-xl p-4">
+              <p className="text-xs text-slate-500">{svcLabel} Monthly Billing</p>
+              <p className="mt-1 text-xl font-bold font-mono text-slate-900 tabular-nums">
+                {formatINR(stats.billedPaise)}
+              </p>
+            </div>
+            <div className="bg-white border border-slate-200 rounded-xl p-4">
+              <p className="text-xs text-slate-500">{svcLabel} Pending Due</p>
+              <p className="mt-1 text-xl font-bold font-mono text-red-700 tabular-nums">
+                {formatINR(stats.outstandingPaise)}
+              </p>
+              <p className="text-[11px] text-slate-500 mt-0.5">{stats.pendingCustomersCount} accounts due</p>
+            </div>
+            <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col justify-center gap-2">
+              <button
+                type="button"
+                onClick={() => onNavigate(`/owner/outstanding?service=${service}`)}
+                className="w-full px-3 py-1.5 text-xs font-semibold text-red-700 bg-red-50 border border-red-200 rounded-lg hover:bg-red-100 cursor-pointer"
+              >
+                {svcLabel} Pending List →
+              </button>
+              <button
+                type="button"
+                onClick={() => onNavigate(`/owner/collect?service=${service}`)}
+                className="w-full px-3 py-1.5 text-xs font-semibold text-white bg-blue-700 rounded-lg hover:bg-blue-800 cursor-pointer"
+              >
+                Collect {svcLabel} Payment
+              </button>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Filters */}
       <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-wrap items-center gap-3">
@@ -397,7 +456,14 @@ export const CustomersPage: React.FC<{
 
         <select
           value={service}
-          onChange={(e) => { setService(e.target.value); setPage(1); }}
+          onChange={(e) => {
+            const next = e.target.value;
+            setService(next);
+            setPage(1);
+            if (next === 'CABLE') onNavigate('/owner/cable-customers');
+            else if (next === 'INTERNET') onNavigate('/owner/internet-customers');
+            else if (next === 'ALL') onNavigate('/owner/customers');
+          }}
           className="px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
         >
           <option value="ALL">All Services</option>

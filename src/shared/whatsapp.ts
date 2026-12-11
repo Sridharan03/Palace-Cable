@@ -167,6 +167,9 @@ export function buildWhatsAppTemplateMessage(
       const paidStr = formatRupees(customer.lastPaymentAmountPaise);
       const amountPart = paidStr ? ` of ${paidStr}` : '';
       const methodPart = customer.lastPaymentMethod ? ` via ${customer.lastPaymentMethod}` : '';
+      const servicePart = customer.serviceLabel?.trim()
+        ? ` for your ${customer.serviceLabel.trim()} connection`
+        : '';
       const receiptPart = customer.receiptNumber ? ` (Receipt: ${customer.receiptNumber})` : '';
       const datePart = customer.lastPaymentDateText ? ` on ${customer.lastPaymentDateText}` : '';
       const remainingStr = formatRupees(customer.remainingDuePaise);
@@ -175,7 +178,7 @@ export function buildWhatsAppTemplateMessage(
         : customer.remainingDuePaise === 0
         ? ' Your current balance is ₹0 (Paid).'
         : '';
-      return `Hello ${name}${codePart}, thank you for your payment${amountPart}${methodPart}${receiptPart}${datePart} to ${biz}.${remainingPart} Thank you for choosing us!`;
+      return `Hello ${name}${codePart}, thank you for your payment${amountPart}${methodPart}${servicePart}${receiptPart}${datePart} to ${biz}.${remainingPart} Thank you for choosing us!`;
     }
 
     case 'OUTAGE_MAINTENANCE': {

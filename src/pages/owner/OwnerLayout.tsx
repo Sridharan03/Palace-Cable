@@ -6,8 +6,11 @@ import {
   LayoutDashboard,
   LogOut,
   Menu,
+  MessageSquare,
   Settings,
+  Tv,
   Users,
+  Wifi,
   X,
 } from 'lucide-react';
 import { BrandLogo } from '../../components/BrandLogo.tsx';
@@ -16,10 +19,21 @@ import { formatDateDDMMYYYY, formatMonthLabel, getISTParts } from '../../shared/
 
 export const OWNER_MAIN_NAV = [
   { path: '/owner/dashboard', label: 'Dashboard', Icon: LayoutDashboard },
-  { path: '/owner/customers', label: 'Customers', Icon: Users },
+  { path: '/owner/cable-customers', label: 'Cable TV', Icon: Tv },
+  { path: '/owner/internet-customers', label: 'Internet', Icon: Wifi },
+  { path: '/owner/customers', label: 'All Customers', Icon: Users },
   { path: '/owner/collect', label: 'Collect Payment', Icon: IndianRupee },
   { path: '/owner/outstanding', label: 'Pending', Icon: AlertCircle },
+  { path: '/owner/whatsapp', label: 'WhatsApp', Icon: MessageSquare },
   { path: '/owner/reports', label: 'Reports', Icon: FileSpreadsheet },
+] as const;
+
+export const OWNER_MOBILE_NAV = [
+  { path: '/owner/dashboard', label: 'Dashboard', Icon: LayoutDashboard },
+  { path: '/owner/cable-customers', label: 'Cable TV', Icon: Tv },
+  { path: '/owner/internet-customers', label: 'Internet', Icon: Wifi },
+  { path: '/owner/collect', label: 'Collect', Icon: IndianRupee },
+  { path: '/owner/outstanding', label: 'Pending', Icon: AlertCircle },
 ] as const;
 
 const SETTINGS_PATHS = [
@@ -28,7 +42,6 @@ const SETTINGS_PATHS = [
   '/owner/users',
   '/owner/plans',
   '/owner/historical-import',
-  '/owner/whatsapp',
   '/owner/workers',
   '/owner/audit-logs',
   '/owner/notifications',
@@ -38,11 +51,12 @@ const SETTINGS_PATHS = [
 ];
 
 function getActiveSectionLabel(currentPath: string): string {
-  if (currentPath.startsWith('/owner/customers') || currentPath.startsWith('/owner/cable-customers') || currentPath.startsWith('/owner/internet-customers')) {
-    return 'Customers';
-  }
+  if (currentPath.startsWith('/owner/cable-customers')) return 'Cable TV';
+  if (currentPath.startsWith('/owner/internet-customers')) return 'Internet';
+  if (currentPath.startsWith('/owner/customers')) return 'All Customers';
   if (currentPath.startsWith('/owner/collect')) return 'Collect Payment';
   if (currentPath.startsWith('/owner/outstanding')) return 'Pending';
+  if (currentPath.startsWith('/owner/whatsapp')) return 'WhatsApp';
   if (
     currentPath.startsWith('/owner/reports') ||
     currentPath.startsWith('/owner/closing') ||
@@ -70,20 +84,20 @@ export const OwnerLayout: React.FC<{
 
   const isNavActive = (path: string) => {
     if (path === '/owner/dashboard') return currentPath === '/owner/dashboard' || currentPath === '/owner';
-    if (path === '/owner/customers') {
-      return (
-        currentPath.startsWith('/owner/customers') ||
-        currentPath.startsWith('/owner/cable-customers') ||
-        currentPath.startsWith('/owner/internet-customers')
-      );
-    }
+    if (path === '/owner/cable-customers') return currentPath.startsWith('/owner/cable-customers');
+    if (path === '/owner/internet-customers') return currentPath.startsWith('/owner/internet-customers');
+    if (path === '/owner/customers') return currentPath.startsWith('/owner/customers');
     if (path === '/owner/collect') return currentPath.startsWith('/owner/collect');
     if (path === '/owner/outstanding') return currentPath.startsWith('/owner/outstanding');
+    if (path === '/owner/whatsapp') return currentPath.startsWith('/owner/whatsapp');
     if (path === '/owner/reports') {
       return (
         currentPath.startsWith('/owner/reports') ||
         currentPath.startsWith('/owner/closing') ||
-        currentPath.startsWith('/owner/approvals')
+        currentPath.startsWith('/owner/approvals') ||
+        currentPath.startsWith('/owner/payments') ||
+        currentPath.startsWith('/owner/daily-collections') ||
+        currentPath.startsWith('/owner/receipt')
       );
     }
     return currentPath.startsWith(path);
@@ -242,11 +256,9 @@ export const OwnerLayout: React.FC<{
 
         {/* Mobile Bottom 5-Section Bar */}
         <nav className="no-print lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-white border-t border-slate-200 grid grid-cols-5 h-16">
-          {OWNER_MAIN_NAV.map((item) => {
+          {OWNER_MOBILE_NAV.map((item) => {
             const Icon = item.Icon;
             const active = isNavActive(item.path);
-            const shortLabel =
-              item.label === 'Collect Payment' ? 'Collect' : item.label;
             return (
               <button
                 key={item.path}
@@ -257,7 +269,7 @@ export const OwnerLayout: React.FC<{
                 }`}
               >
                 <Icon className="w-5 h-5" />
-                <span className="text-[11px] truncate">{shortLabel}</span>
+                <span className="text-[11px] truncate">{item.label}</span>
               </button>
             );
           })}

@@ -5,15 +5,18 @@ import {
   ChevronDown,
   FileSpreadsheet,
   IndianRupee,
+  MessageSquare,
   Printer,
   Search,
   Tv,
   Wifi,
 } from 'lucide-react';
 import { apiFetch } from '../../lib/api.ts';
-import { formatINR, getISTParts } from '../../shared/date.ts';
+import { formatDateDDMMYYYY, formatINR, getISTParts } from '../../shared/date.ts';
+import { type WhatsAppCustomerContext, type WhatsAppTemplateId } from '../../shared/whatsapp.ts';
 import { enqueueOfflineCollection } from '../../lib/offlineQueue.ts';
 import { useOnlineStatus } from '../../hooks/useOnlineStatus.ts';
+import { WhatsAppComposerModal } from '../../components/WhatsAppComposerModal.tsx';
 
 interface PendingMonthItem {
   accountingMonth: string;
@@ -84,17 +87,21 @@ function generateIdempotencyKey() {
 export const CollectPaymentPage: React.FC<{
   role: 'OWNER' | 'WORKER';
   initialCustomerId?: number;
+  initialService?: 'CABLE' | 'INTERNET';
   onNavigate: (path: string) => void;
-}> = ({ role, initialCustomerId, onNavigate }) => {
+}> = ({ role, initialCustomerId, initialService, onNavigate }) => {
   const isOnline = useOnlineStatus();
   const [customers, setCustomers] = useState<CustomerOption[]>([]);
   const [loadingCustomers, setLoadingCustomers] = useState(true);
 
   const [dropdownOpen, setDropdownOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
+  const [customerServiceFilter, setCustomerServiceFilter] = useState<'ALL' | 'CABLE' | 'INTERNET'>(
+    initialService || 'ALL'
+  );
   const [selectedCustomer, setSelectedCustomer] = useState<CustomerOption | null>(null);
 
-  const [serviceType, setServiceType] = useState<'CABLE' | 'INTERNET'>('CABLE');
+  const [serviceType, setServiceType] = useState<'CABLE' | 'INTERNET'>(initialService || 'CABLE');
   const [amountRupees, setAmountRupees] = useState('');
   const [paymentDate, setPaymentDate] = useState(() => getISTParts().isoDate);
   const [method, setMethod] = useState<'CASH' | 'UPI'>('CASH');
@@ -104,8 +111,19 @@ export const CollectPaymentPage: React.FC<{
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
   const [savedResult, setSavedResult] = useState<SavedPaymentResult | null>(null);
+  const [waState, setWaState] = useState<{
+    customer: WhatsAppCustomerContext;
+    template: WhatsAppTemplateId;
+  } | null>(null);
 
   const dropdownRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (initialService) {
+      setCustomerServiceFilter(initialService);
+      setServiceType(initialService);
+    }
+  }, [initialService]);
 
   const loadCustomers = async () => {
     setLoadingCustomers(true);
@@ -164,11 +182,16 @@ export const CollectPaymentPage: React.FC<{
   };
 
   const filteredCustomers = useMemo(() => {
+    const serviceScoped = customers.filter((c) => {
+      if (customerServiceFilter === 'CABLE') return c.cableEnabled;
+      if (customerServiceFilter === 'INTERNET') return c.internetEnabled;
+      return true;
+    });
     const q = searchQuery.trim().toLowerCase();
     if (!q || (selectedCustomer && q === `${selectedCustomer.name} (${selectedCustomer.customerCode})`.toLowerCase())) {
-      return customers.slice(0, 60);
+      return serviceScoped.slice(0, 60);
     }
-    return customers
+    return serviceScoped
       .filter(
         (c) =>
           c.name.toLowerCase().includes(q) ||
@@ -179,7 +202,7 @@ export const CollectPaymentPage: React.FC<{
           c.area.toLowerCase().includes(q)
       )
       .slice(0, 60);
-  }, [customers, searchQuery, selectedCustomer]);
+  }, [customers, searchQuery, selectedCustomer, customerServiceFilter]);
 
   const enteredAmountPaise = useMemo(() => {
     const num = Number(amountRupees);
@@ -251,7 +274,6 @@ export const CollectPaymentPage: React.FC<{
         upiReference: method === 'UPI' ? upiReference.trim() || undefined : undefined,
         paymentDate,
         remarks: remarks.trim() || undefined,
-        queuedAt: new Date().toISOString(),
       });
       setSavedResult({
         queuedOffline: true,
@@ -410,6 +432,30 @@ export const CollectPaymentPage: React.FC<{
           )}
 
           <div className="flex flex-wrap items-center gap-2 pt-1">
+            <button
+              type="button"
+              onClick={() =>
+                setWaState({
+                  template: 'PAYMENT_CONFIRMATION',
+                  customer: {
+                    id: savedResult.payment.customer.id,
+                    customerCode: savedResult.payment.customer.customerCode,
+                    name: savedResult.payment.customer.name,
+                    mobile: savedResult.payment.customer.mobile,
+                    remainingDuePaise: savedResult.updatedBalance?.remainingDuePaise ?? 0,
+                    lastPaymentAmountPaise: savedResult.payment.amountPaise,
+                    lastPaymentMethod: savedResult.payment.method,
+                    lastPaymentDateText: formatDateDDMMYYYY(savedResult.payment.paymentDate),
+                    receiptNumber: savedResult.payment.receiptNumber,
+                    serviceLabel: serviceType === 'INTERNET' ? 'Internet Broadband' : 'Cable TV',
+                  },
+                })
+              }
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-emerald-800 bg-emerald-50 border border-emerald-300 rounded-lg hover:bg-emerald-100 cursor-pointer whitespace-nowrap"
+            >
+              <MessageSquare className="w-3.5 h-3.5" />
+              Send WhatsApp Confirmation
+            </button>
             {!savedResult.queuedOffline && savedResult.payment.id > 0 && (
               <button
                 type="button"
@@ -441,9 +487,32 @@ export const CollectPaymentPage: React.FC<{
       <form onSubmit={handleSubmit} className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6 space-y-5">
         {/* 1. Searchable Customer Dropdown */}
         <div ref={dropdownRef} className="relative">
-          <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-            Customer Name <span className="text-red-600">*</span>
-          </label>
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
+            <label className="block text-xs font-semibold text-slate-700">
+              Customer Name <span className="text-red-600">*</span>
+            </label>
+            <div className="inline-flex items-center gap-1">
+              {(['ALL', 'CABLE', 'INTERNET'] as const).map((svc) => (
+                <button
+                  key={svc}
+                  type="button"
+                  onClick={() => {
+                    setCustomerServiceFilter(svc);
+                    if (svc === 'CABLE' || svc === 'INTERNET') setServiceType(svc);
+                  }}
+                  className={`px-2 py-0.5 text-[11px] font-semibold rounded-md cursor-pointer ${
+                    customerServiceFilter === svc
+                      ? svc === 'INTERNET'
+                        ? 'bg-blue-700 text-white'
+                        : 'bg-slate-900 text-white'
+                      : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                  }`}
+                >
+                  {svc === 'ALL' ? 'All' : svc === 'CABLE' ? 'Cable TV' : 'Internet'}
+                </button>
+              ))}
+            </div>
+          </div>
           <div className="relative">
             <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
@@ -549,15 +618,46 @@ export const CollectPaymentPage: React.FC<{
                 </span>
               </p>
             </div>
-            <div className="text-right shrink-0">
-              <p className="text-[11px] text-slate-500">Current Pending</p>
-              <p
-                className={`text-lg font-bold font-mono tabular-nums ${
-                  selectedCustomer.remainingDuePaise > 0 ? 'text-red-700' : 'text-emerald-700'
-                }`}
+            <div className="flex items-center gap-3 shrink-0">
+              <button
+                type="button"
+                onClick={() =>
+                  setWaState({
+                    template: 'MONTHLY_REMINDER',
+                    customer: {
+                      id: selectedCustomer.id,
+                      customerCode: selectedCustomer.customerCode,
+                      name: selectedCustomer.name,
+                      mobile: selectedCustomer.mobile,
+                      area: selectedCustomer.area,
+                      remainingDuePaise: selectedCustomer.remainingDuePaise,
+                      monthlyBillPaise: selectedCustomer.monthlyBillPaise,
+                      pendingMonthsCount: selectedCustomer.pendingMonthsCount,
+                      pendingMonthsLabels: selectedCustomer.pendingMonthsList?.map((m) => m.monthLabel) || null,
+                      serviceLabel:
+                        selectedCustomer.cableEnabled && selectedCustomer.internetEnabled
+                          ? 'Cable TV & Internet'
+                          : selectedCustomer.internetEnabled
+                          ? 'Internet Broadband'
+                          : 'Cable TV',
+                    },
+                  })
+                }
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold text-emerald-800 bg-emerald-50 border border-emerald-300 rounded-lg hover:bg-emerald-100 cursor-pointer"
               >
-                {formatINR(selectedCustomer.remainingDuePaise)}
-              </p>
+                <MessageSquare className="w-3.5 h-3.5" />
+                WhatsApp Reminder
+              </button>
+              <div className="text-right">
+                <p className="text-[11px] text-slate-500">Current Pending</p>
+                <p
+                  className={`text-lg font-bold font-mono tabular-nums ${
+                    selectedCustomer.remainingDuePaise > 0 ? 'text-red-700' : 'text-emerald-700'
+                  }`}
+                >
+                  {formatINR(selectedCustomer.remainingDuePaise)}
+                </p>
+              </div>
             </div>
           </div>
         )}
@@ -731,6 +831,13 @@ export const CollectPaymentPage: React.FC<{
           </button>
         </div>
       </form>
+
+      <WhatsAppComposerModal
+        open={Boolean(waState)}
+        customer={waState?.customer || null}
+        initialTemplate={waState?.template || 'MONTHLY_REMINDER'}
+        onClose={() => setWaState(null)}
+      />
     </div>
   );
 };

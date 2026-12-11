@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { ArrowLeft, Edit, FileText, MessageSquare, Power } from 'lucide-react';
 import { apiFetch } from '../../lib/api.ts';
 import { formatDateDDMMYYYY, formatDateTimeIST, formatINR, formatMonthLabel } from '../../shared/date.ts';
+import { type WhatsAppTemplateId } from '../../shared/whatsapp.ts';
 import { StatusText } from '../../components/ui/StatusText.tsx';
 import { ConfirmDialog } from '../../components/ui/ConfirmDialog.tsx';
 import { WhatsAppComposerModal } from '../../components/WhatsAppComposerModal.tsx';
@@ -150,6 +151,13 @@ export const CustomerDetailPage: React.FC<{
   const [statusModal, setStatusModal] = useState(false);
   const [newStatus, setNewStatus] = useState('INACTIVE');
   const [waOpen, setWaOpen] = useState(false);
+  const [waTemplate, setWaTemplate] = useState<WhatsAppTemplateId>('MONTHLY_REMINDER');
+  const [waPaymentOverride, setWaPaymentOverride] = useState<{
+    amountPaise: number;
+    method: string;
+    paymentDate: string;
+    receiptNumber: string;
+  } | null>(null);
 
   const load = () => {
     setLoading(true);
@@ -206,12 +214,30 @@ export const CustomerDetailPage: React.FC<{
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            onClick={() => setWaOpen(true)}
+            onClick={() => {
+              setWaPaymentOverride(null);
+              setWaTemplate('MONTHLY_REMINDER');
+              setWaOpen(true);
+            }}
             className="inline-flex items-center gap-2 px-3 py-2 text-xs font-semibold text-emerald-800 bg-emerald-50 border border-emerald-300 rounded-lg hover:bg-emerald-100 cursor-pointer"
           >
             <MessageSquare className="w-4 h-4" />
-            WhatsApp Message
+            WhatsApp Reminder
           </button>
+          {c.payments.some((p) => p.status === 'CONFIRMED' || p.status === 'FLAGGED') && (
+            <button
+              type="button"
+              onClick={() => {
+                setWaPaymentOverride(null);
+                setWaTemplate('PAYMENT_CONFIRMATION');
+                setWaOpen(true);
+              }}
+              className="inline-flex items-center gap-2 px-3 py-2 text-xs font-semibold text-emerald-900 bg-white border border-emerald-300 rounded-lg hover:bg-emerald-50 cursor-pointer"
+            >
+              <MessageSquare className="w-4 h-4 text-emerald-700" />
+              Payment Confirmation
+            </button>
+          )}
           <a
             href={`/api/ledger/invoice-pdf/${c.id}?month=${encodeURIComponent(data.currentLedger.accountingMonth)}`}
             target="_blank"
@@ -620,7 +646,28 @@ export const CustomerDetailPage: React.FC<{
                     </td>
                     <td className="px-4 py-2"><StatusText status={p.status} /></td>
                     <td className={`px-4 py-2 text-right font-mono font-semibold tabular-nums ${['REVERSED', 'CANCELLED', 'REJECTED', 'VOIDED'].includes(p.status) ? 'text-slate-400 line-through' : ''}`}>
-                      {formatINR(p.amountPaise)}
+                      <div className="inline-flex items-center justify-end gap-2">
+                        <span>{formatINR(p.amountPaise)}</span>
+                        {(p.status === 'CONFIRMED' || p.status === 'FLAGGED') && (
+                          <button
+                            type="button"
+                            title="Send WhatsApp Payment Confirmation"
+                            onClick={() => {
+                              setWaPaymentOverride({
+                                amountPaise: p.amountPaise,
+                                method: p.method,
+                                paymentDate: p.paymentDate,
+                                receiptNumber: p.receiptNumber,
+                              });
+                              setWaTemplate('PAYMENT_CONFIRMATION');
+                              setWaOpen(true);
+                            }}
+                            className="p-1 text-emerald-700 bg-emerald-50 border border-emerald-200 rounded hover:bg-emerald-100 cursor-pointer"
+                          >
+                            <MessageSquare className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
                     </td>
                   </tr>
                 ))
@@ -661,7 +708,13 @@ export const CustomerDetailPage: React.FC<{
 
       {(() => {
         const latestValidPayment =
-          c.payments.find((p) => p.status === 'CONFIRMED' || p.status === 'FLAGGED') || c.payments[0];
+          waPaymentOverride ||
+          c.payments.find((p) => p.status === 'CONFIRMED' || p.status === 'FLAGGED') ||
+          c.payments[0];
+        const unpaidMonthLabels = c.invoices
+          .filter((inv) => inv.remainingDuePaise > 0)
+          .sort((a, b) => a.accountingMonth.localeCompare(b.accountingMonth))
+          .map((inv) => formatMonthLabel(inv.accountingMonth));
         const serviceLabel =
           c.cableEnabled && c.internetEnabled
             ? 'Cable TV & Internet'
@@ -671,7 +724,11 @@ export const CustomerDetailPage: React.FC<{
         return (
           <WhatsAppComposerModal
             open={waOpen}
-            onClose={() => setWaOpen(false)}
+            initialTemplate={waTemplate}
+            onClose={() => {
+              setWaOpen(false);
+              setWaPaymentOverride(null);
+            }}
             customer={{
               id: c.id,
               customerCode: c.customerCode,
@@ -680,6 +737,8 @@ export const CustomerDetailPage: React.FC<{
               area: c.area,
               remainingDuePaise: l.cumulativeOutstandingPaise ?? l.remainingDuePaise,
               monthlyBillPaise: l.currentBillPaise,
+              pendingMonthsCount: l.pendingMonthsCount,
+              pendingMonthsLabels: unpaidMonthLabels.length > 0 ? unpaidMonthLabels : null,
               dueDateText: c.nextPaymentDueDate ? formatDateDDMMYYYY(c.nextPaymentDueDate) : null,
               lastPaymentAmountPaise: latestValidPayment?.amountPaise ?? null,
               lastPaymentMethod: latestValidPayment?.method ?? null,

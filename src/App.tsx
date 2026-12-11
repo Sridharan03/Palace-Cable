@@ -23,10 +23,11 @@ import { IndianCalendarPage } from './pages/owner/IndianCalendarPage.tsx';
 import { AuditLogsPage, NotificationsPage } from './pages/owner/NotificationsAndAuditPages.tsx';
 import {
   BackupRestorePage,
-  BusinessSettingsPage,
   UserManagementPage,
 } from './pages/owner/SettingsAndUsersPages.tsx';
+import { OwnerSettingsHub } from './pages/owner/OwnerSettingsHub.tsx';
 import { WhatsAppPage } from './pages/owner/WhatsAppPage.tsx';
+import { CollectPaymentPage } from './pages/shared/CollectPaymentPage.tsx';
 import { WorkerLayout } from './pages/worker/WorkerLayout.tsx';
 import { WorkerDashboard } from './pages/worker/WorkerDashboard.tsx';
 import {
@@ -208,6 +209,26 @@ export default function App() {
         return <CustomersPage key={`all-${initialService}`} initialService={initialService} onNavigate={navigate} />;
       }
 
+      if (segments[0] === 'owner' && segments[1] === 'collect' && segments.length === 3) {
+        const cid = parseNumericParam(segments[2]);
+        const svcParam = (searchParams.get('service') || '').toUpperCase();
+        const initialService = svcParam === 'CABLE' || svcParam === 'INTERNET' ? svcParam : undefined;
+        return (
+          <CollectPaymentPage
+            role="OWNER"
+            initialCustomerId={cid || undefined}
+            initialService={initialService}
+            onNavigate={navigate}
+          />
+        );
+      }
+
+      if (pathname === '/owner/collect') {
+        const svcParam = (searchParams.get('service') || '').toUpperCase();
+        const initialService = svcParam === 'CABLE' || svcParam === 'INTERNET' ? svcParam : undefined;
+        return <CollectPaymentPage role="OWNER" initialService={initialService} onNavigate={navigate} />;
+      }
+
       if (pathname === '/owner/plans') {
         return <ServicePlansPage />;
       }
@@ -287,8 +308,12 @@ export default function App() {
       }
 
       if (pathname === '/owner/outstanding') {
+        const svcParam = (searchParams.get('service') || 'ALL').toUpperCase();
+        const initialService = svcParam === 'CABLE' || svcParam === 'INTERNET' ? svcParam : 'ALL';
         return (
           <OutstandingPaymentsPage
+            initialService={initialService}
+            onNavigate={navigate}
             onOpenStatement={(customerId, month) =>
               navigate(`/owner/statement/${customerId}?month=${encodeURIComponent(month)}`)
             }
@@ -334,7 +359,12 @@ export default function App() {
       }
 
       if (pathname === '/owner/settings') {
-        return <BusinessSettingsPage onUpdated={refreshSession} />;
+        const validTabs = ['sync', 'business', 'users', 'plans', 'workers', 'whatsapp', 'import', 'audit'] as const;
+        const tabParam = searchParams.get('tab') || 'sync';
+        const initialTab = (validTabs as readonly string[]).includes(tabParam)
+          ? (tabParam as (typeof validTabs)[number])
+          : 'sync';
+        return <OwnerSettingsHub initialTab={initialTab} onNavigate={navigate} onUpdated={refreshSession} />;
       }
 
       if (pathname === '/owner/users') {
@@ -384,8 +414,18 @@ export default function App() {
 
   // Worker Portal
   const renderWorkerContent = () => {
+    if (pathname === '/worker/cable-customers') {
+      return <WorkerCustomerSearch key="worker-cable" initialService="CABLE" onNavigate={navigate} />;
+    }
+
+    if (pathname === '/worker/internet-customers') {
+      return <WorkerCustomerSearch key="worker-internet" initialService="INTERNET" onNavigate={navigate} />;
+    }
+
     if (pathname === '/worker/search') {
-      return <WorkerCustomerSearch onNavigate={navigate} />;
+      const svcParam = (searchParams.get('service') || 'ALL').toUpperCase();
+      const initialService = svcParam === 'CABLE' || svcParam === 'INTERNET' ? svcParam : 'ALL';
+      return <WorkerCustomerSearch key={`worker-${initialService}`} initialService={initialService} onNavigate={navigate} />;
     }
 
     if (segments[0] === 'worker' && segments[1] === 'customers' && segments.length === 3) {
@@ -397,11 +437,15 @@ export default function App() {
 
     if (segments[0] === 'worker' && segments[1] === 'collect' && segments.length === 3) {
       const cid = parseNumericParam(segments[2]);
-      return <WorkerRecordPaymentPage initialCustomerId={cid || undefined} onNavigate={navigate} />;
+      const svcParam = (searchParams.get('service') || 'ALL').toUpperCase();
+      const initialService = svcParam === 'CABLE' || svcParam === 'INTERNET' ? svcParam : 'ALL';
+      return <WorkerRecordPaymentPage initialCustomerId={cid || undefined} initialService={initialService} onNavigate={navigate} />;
     }
 
     if (pathname === '/worker/collect') {
-      return <WorkerRecordPaymentPage onNavigate={navigate} />;
+      const svcParam = (searchParams.get('service') || 'ALL').toUpperCase();
+      const initialService = svcParam === 'CABLE' || svcParam === 'INTERNET' ? svcParam : 'ALL';
+      return <WorkerRecordPaymentPage initialService={initialService} onNavigate={navigate} />;
     }
 
     if (segments[0] === 'worker' && segments[1] === 'receipt' && segments.length === 3) {
@@ -432,7 +476,9 @@ export default function App() {
     }
 
     if (pathname === '/worker/pending') {
-      return <WorkerPendingCollections onNavigate={navigate} />;
+      const svcParam = (searchParams.get('service') || 'ALL').toUpperCase();
+      const initialService = svcParam === 'CABLE' || svcParam === 'INTERNET' ? svcParam : 'ALL';
+      return <WorkerPendingCollections initialService={initialService} onNavigate={navigate} />;
     }
 
     if (pathname === '/worker/whatsapp') {

@@ -250,7 +250,7 @@ export const OwnerDashboard: React.FC<{
 
         <button
           type="button"
-          onClick={() => onNavigate('/owner/customers?service=CABLE')}
+          onClick={() => onNavigate('/owner/cable-customers')}
           className="text-left bg-white border border-slate-200 rounded-xl p-4 hover:border-slate-300 transition-colors cursor-pointer"
         >
           <p className="text-xs text-slate-500">Cable Customers</p>
@@ -264,7 +264,7 @@ export const OwnerDashboard: React.FC<{
 
         <button
           type="button"
-          onClick={() => onNavigate('/owner/customers?service=INTERNET')}
+          onClick={() => onNavigate('/owner/internet-customers')}
           className="text-left bg-white border border-slate-200 rounded-xl p-4 hover:border-slate-300 transition-colors cursor-pointer"
         >
           <p className="text-xs text-slate-500">Internet Customers</p>
@@ -355,15 +355,19 @@ export const OwnerDashboard: React.FC<{
               </thead>
               <tbody className="divide-y divide-slate-100">
                 {[
-                  { name: 'Cable TV', s: cable },
-                  { name: 'Internet', s: internet },
-                ].map(({ name, s }) => {
+                  { name: 'Cable TV', path: '/owner/cable-customers', s: cable },
+                  { name: 'Internet', path: '/owner/internet-customers', s: internet },
+                ].map(({ name, path, s }) => {
                   const currPending = s.currentMonthPendingPaise ?? s.outstandingPaise;
                   const currPaid = s.currentMonthPaidPaise ?? Math.max(0, s.billedPaise - currPending);
                   const priorPending = s.priorMonthsPendingPaise ?? Math.max(0, s.outstandingPaise - currPending);
                   return (
-                    <tr key={name} className="hover:bg-slate-50">
-                      <td className="px-4 py-3 font-semibold text-slate-900">{name}</td>
+                    <tr
+                      key={name}
+                      onClick={() => onNavigate(path)}
+                      className="hover:bg-slate-50 cursor-pointer"
+                    >
+                      <td className="px-4 py-3 font-semibold text-blue-700 hover:underline">{name} →</td>
                       <td className="px-4 py-3 text-right font-mono text-slate-700 tabular-nums">
                         {s.activeCustomers} / {s.totalCustomers}
                       </td>

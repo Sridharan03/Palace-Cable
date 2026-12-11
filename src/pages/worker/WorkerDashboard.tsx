@@ -5,7 +5,9 @@ import {
   IndianRupee,
   RefreshCw,
   Send,
+  Tv,
   Users,
+  Wifi,
 } from 'lucide-react';
 import { apiFetch } from '../../lib/api.ts';
 import { formatDateTimeIST, formatINR, getISTParts } from '../../shared/date.ts';
@@ -282,7 +284,23 @@ export const WorkerDashboard: React.FC<{ onNavigate: (path: string) => void }> =
       </div>
 
       {/* Quick Actions */}
-      <div className="grid grid-cols-2 gap-3">
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+        <button
+          type="button"
+          onClick={() => onNavigate('/worker/cable-customers')}
+          className="min-h-[48px] bg-white border border-slate-200 rounded-xl px-4 py-3 flex items-center justify-center gap-2 text-sm font-semibold text-slate-800 hover:bg-slate-50 cursor-pointer"
+        >
+          <Tv className="w-4 h-4 text-slate-700" />
+          Cable TV ({kpis.totalCableConnections ?? 0})
+        </button>
+        <button
+          type="button"
+          onClick={() => onNavigate('/worker/internet-customers')}
+          className="min-h-[48px] bg-white border border-slate-200 rounded-xl px-4 py-3 flex items-center justify-center gap-2 text-sm font-semibold text-blue-700 hover:bg-blue-50 cursor-pointer"
+        >
+          <Wifi className="w-4 h-4 text-blue-700" />
+          Internet ({kpis.totalInternetConnections ?? 0})
+        </button>
         <button
           type="button"
           onClick={() => onNavigate('/worker/pending')}
@@ -297,7 +315,7 @@ export const WorkerDashboard: React.FC<{ onNavigate: (path: string) => void }> =
           className="min-h-[48px] bg-white border border-slate-200 rounded-xl px-4 py-3 flex items-center justify-center gap-2 text-sm font-semibold text-slate-800 hover:bg-slate-50 cursor-pointer"
         >
           <Users className="w-4 h-4 text-blue-700" />
-          Find Customer
+          All Customers
         </button>
       </div>
 

@@ -1,10 +1,12 @@
 import React, { useEffect, useState } from 'react';
-import { CheckCircle2, Clock, IndianRupee, Layers, Search, Tv, Wifi } from 'lucide-react';
+import { CheckCircle2, Clock, IndianRupee, Layers, MessageSquare, Search, Tv, Wifi } from 'lucide-react';
 import { apiFetch } from '../../lib/api.ts';
 import { formatDateDDMMYYYY, formatINR, formatMonthLabel, getISTParts } from '../../shared/date.ts';
+import { type WhatsAppCustomerContext, type WhatsAppTemplateId } from '../../shared/whatsapp.ts';
 import { useOnlineStatus } from '../../hooks/useOnlineStatus.ts';
 import { enqueueOfflineCollection } from '../../lib/offlineQueue.ts';
 import { ReceiptView } from '../../components/ReceiptView.tsx';
+import { WhatsAppComposerModal } from '../../components/WhatsAppComposerModal.tsx';
 
 type ServiceFilter = 'ALL' | 'CABLE' | 'INTERNET';
 
@@ -46,15 +48,20 @@ interface SelectedCustomer {
 
 export const WorkerRecordPaymentPage: React.FC<{
   initialCustomerId?: number;
+  initialService?: ServiceFilter;
   onNavigate: (path: string) => void;
-}> = ({ initialCustomerId, onNavigate }) => {
+}> = ({ initialCustomerId, initialService = 'ALL', onNavigate }) => {
   const isOnline = useOnlineStatus();
   const ist = getISTParts();
 
-  const [service, setService] = useState<ServiceFilter>('ALL');
+  const [service, setService] = useState<ServiceFilter>(initialService);
   const [query, setQuery] = useState('');
   const [results, setResults] = useState<SelectedCustomer[]>([]);
   const [selected, setSelected] = useState<SelectedCustomer | null>(null);
+
+  useEffect(() => {
+    setService(initialService);
+  }, [initialService]);
 
   const [amountRupees, setAmountRupees] = useState<string>('');
   const [method, setMethod] = useState<'CASH' | 'UPI'>('CASH');
@@ -67,8 +74,14 @@ export const WorkerRecordPaymentPage: React.FC<{
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
   const [successPaymentId, setSuccessPaymentId] = useState<number | null>(null);
+  const [successReceiptNo, setSuccessReceiptNo] = useState<string | null>(null);
+  const [successPaidPaise, setSuccessPaidPaise] = useState<number>(0);
   const [successPendingReceipt, setSuccessPendingReceipt] = useState<string | null>(null);
   const [queuedNotice, setQueuedNotice] = useState(false);
+  const [waState, setWaState] = useState<{
+    customer: WhatsAppCustomerContext;
+    template: WhatsAppTemplateId;
+  } | null>(null);
 
   useEffect(() => {
     if (initialCustomerId) {
@@ -242,6 +255,8 @@ export const WorkerRecordPaymentPage: React.FC<{
         setSuccessPendingReceipt(res.payment.receiptNumber);
       } else {
         setSuccessPaymentId(res.payment.id);
+        setSuccessReceiptNo(res.payment.receiptNumber);
+        setSuccessPaidPaise(Math.round(amt * 100));
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to record payment');
@@ -308,6 +323,15 @@ export const WorkerRecordPaymentPage: React.FC<{
   }
 
   if (successPaymentId) {
+    const svcLabel =
+      selected?.cableEnabled && selected?.internetEnabled
+        ? 'Cable TV & Internet'
+        : selected?.internetEnabled
+        ? 'Internet Broadband'
+        : 'Cable TV';
+    const remainingAfter = selected
+      ? Math.max(0, selected.remainingDuePaise - successPaidPaise)
+      : 0;
     return (
       <div className="space-y-4">
         <div className="no-print bg-emerald-50 border border-emerald-200 rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3">
@@ -318,24 +342,62 @@ export const WorkerRecordPaymentPage: React.FC<{
               <p className="text-xs text-emerald-800">Saved to central database and visible to Owner.</p>
             </div>
           </div>
-          <button
-            type="button"
-            onClick={() => {
-              setSuccessPaymentId(null);
-              setSelected(null);
-              setAmountRupees('');
-              setUpiReference('');
-              setRemarks('');
-              setRequiresApproval(false);
-              setIdempotencyKey(crypto.randomUUID());
-            }}
-            className="min-h-[44px] px-4 py-2 bg-emerald-700 text-white text-xs font-semibold rounded-xl cursor-pointer"
-          >
-            Record Next Payment
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            {selected && (
+              <button
+                type="button"
+                onClick={() =>
+                  setWaState({
+                    template: 'PAYMENT_CONFIRMATION',
+                    customer: {
+                      id: selected.id,
+                      customerCode: selected.customerCode,
+                      name: selected.name,
+                      mobile: selected.mobile,
+                      area: selected.area,
+                      remainingDuePaise: remainingAfter,
+                      lastPaymentAmountPaise: successPaidPaise,
+                      lastPaymentMethod: method,
+                      lastPaymentDateText: formatDateDDMMYYYY(paymentDate),
+                      receiptNumber: successReceiptNo,
+                      serviceLabel: svcLabel,
+                    },
+                  })
+                }
+                className="min-h-[44px] inline-flex items-center gap-1.5 px-4 py-2 bg-white border border-emerald-300 text-emerald-800 text-xs font-semibold rounded-xl hover:bg-emerald-100 cursor-pointer"
+              >
+                <MessageSquare className="w-4 h-4" />
+                Send WhatsApp Confirmation
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                setSuccessPaymentId(null);
+                setSuccessReceiptNo(null);
+                setSuccessPaidPaise(0);
+                setSelected(null);
+                setAmountRupees('');
+                setUpiReference('');
+                setRemarks('');
+                setRequiresApproval(false);
+                setIdempotencyKey(crypto.randomUUID());
+              }}
+              className="min-h-[44px] px-4 py-2 bg-emerald-700 text-white text-xs font-semibold rounded-xl cursor-pointer"
+            >
+              Record Next Payment
+            </button>
+          </div>
         </div>
 
         <ReceiptView paymentId={successPaymentId} />
+
+        <WhatsAppComposerModal
+          open={Boolean(waState)}
+          customer={waState?.customer || null}
+          initialTemplate={waState?.template || 'PAYMENT_CONFIRMATION'}
+          onClose={() => setWaState(null)}
+        />
       </div>
     );
   }
@@ -453,13 +515,45 @@ export const WorkerRecordPaymentPage: React.FC<{
                   : ''}
               </p>
             </div>
-            <button
-              type="button"
-              onClick={() => setSelected(null)}
-              className="text-xs font-semibold text-blue-700 hover:underline cursor-pointer"
-            >
-              Change
-            </button>
+            <div className="flex items-center gap-2.5 shrink-0">
+              <button
+                type="button"
+                onClick={() =>
+                  setWaState({
+                    template: 'MONTHLY_REMINDER',
+                    customer: {
+                      id: selected.id,
+                      customerCode: selected.customerCode,
+                      name: selected.name,
+                      mobile: selected.mobile,
+                      area: selected.area,
+                      remainingDuePaise: selected.remainingDuePaise,
+                      monthlyBillPaise: selected.monthlyBillPaise,
+                      pendingMonthsCount: selected.pendingMonthsCount,
+                      pendingMonthsLabels: selected.pendingMonthsList?.map((m) => m.monthLabel) || null,
+                      dueDateText: selected.nextPaymentDueDate ? formatDateDDMMYYYY(selected.nextPaymentDueDate) : null,
+                      serviceLabel:
+                        selected.cableEnabled && selected.internetEnabled
+                          ? 'Cable TV & Internet'
+                          : selected.internetEnabled
+                          ? 'Internet Broadband'
+                          : 'Cable TV',
+                    },
+                  })
+                }
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-emerald-800 bg-emerald-50 border border-emerald-300 rounded-lg hover:bg-emerald-100 cursor-pointer"
+              >
+                <MessageSquare className="w-3.5 h-3.5" />
+                WhatsApp
+              </button>
+              <button
+                type="button"
+                onClick={() => setSelected(null)}
+                className="text-xs font-semibold text-blue-700 hover:underline cursor-pointer"
+              >
+                Change
+              </button>
+            </div>
           </div>
 
           <div className="grid grid-cols-2 gap-3 p-3 bg-slate-50 rounded-xl text-xs">
@@ -764,6 +858,13 @@ export const WorkerRecordPaymentPage: React.FC<{
           </button>
         </form>
       )}
+
+      <WhatsAppComposerModal
+        open={Boolean(waState)}
+        customer={waState?.customer || null}
+        initialTemplate={waState?.template || 'MONTHLY_REMINDER'}
+        onClose={() => setWaState(null)}
+      />
     </div>
   );
 };

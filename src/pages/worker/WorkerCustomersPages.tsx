@@ -48,9 +48,12 @@ interface WorkerCustomer {
   } | null;
 }
 
-export const WorkerCustomerSearch: React.FC<{ onNavigate: (path: string) => void }> = ({ onNavigate }) => {
+export const WorkerCustomerSearch: React.FC<{
+  initialService?: ServiceFilter;
+  onNavigate: (path: string) => void;
+}> = ({ initialService = 'ALL', onNavigate }) => {
   const [search, setSearch] = useState('');
-  const [service, setService] = useState<ServiceFilter>('ALL');
+  const [service, setService] = useState<ServiceFilter>(initialService);
   const [area, setArea] = useState('ALL');
   const [areas, setAreas] = useState<string[]>([]);
   const [customers, setCustomers] = useState<WorkerCustomer[]>([]);
@@ -59,6 +62,10 @@ export const WorkerCustomerSearch: React.FC<{ onNavigate: (path: string) => void
   const [error, setError] = useState('');
   const [reloadTick, setReloadTick] = useState(0);
   const [waCustomer, setWaCustomer] = useState<WhatsAppCustomerContext | null>(null);
+
+  useEffect(() => {
+    setService(initialService);
+  }, [initialService]);
 
   useEffect(() => {
     apiFetch<{ areas: string[] }>('/api/customers/areas').then((r) => setAreas(r.areas)).catch(() => {});
@@ -82,14 +89,52 @@ export const WorkerCustomerSearch: React.FC<{ onNavigate: (path: string) => void
       .finally(() => setLoading(false));
   }, [search, service, area, reloadTick]);
 
+  const sectionTitle =
+    service === 'CABLE'
+      ? `Cable TV Customers (${customers.length})`
+      : service === 'INTERNET'
+      ? `Internet Broadband Customers (${customers.length})`
+      : `All Customers (${customers.length})`;
+
   return (
     <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h1 className="text-lg font-bold text-slate-900">{sectionTitle}</h1>
+          <p className="text-xs text-slate-500">
+            {service === 'CABLE'
+              ? 'Cable TV subscribers, Set-Top Box numbers, and pending dues'
+              : service === 'INTERNET'
+              ? 'Internet Broadband subscribers, plans, usernames, and pending dues'
+              : 'All Cable TV & Internet customers assigned for collection'}
+          </p>
+        </div>
+        {service !== 'ALL' && (
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => onNavigate(`/worker/pending?service=${service}`)}
+              className="px-3 py-1.5 text-xs font-semibold text-red-700 bg-red-50 border border-red-200 rounded-xl hover:bg-red-100 cursor-pointer"
+            >
+              {service === 'CABLE' ? 'Cable' : 'Internet'} Pending List →
+            </button>
+            <button
+              type="button"
+              onClick={() => onNavigate(`/worker/collect?service=${service}`)}
+              className="px-3 py-1.5 text-xs font-semibold text-white bg-blue-700 rounded-xl hover:bg-blue-800 cursor-pointer"
+            >
+              Collect {service === 'CABLE' ? 'Cable' : 'Internet'}
+            </button>
+          </div>
+        )}
+      </div>
+
       <div className="bg-white border border-slate-200 rounded-2xl p-4 space-y-3">
         <div className="flex flex-wrap items-center gap-1.5">
           {[
-            { id: 'ALL' as const, label: `All (${counts.all})`, Icon: Layers },
-            { id: 'CABLE' as const, label: `Cable TV (${counts.cable})`, Icon: Tv },
-            { id: 'INTERNET' as const, label: `Internet (${counts.internet})`, Icon: Wifi },
+            { id: 'CABLE' as const, path: '/worker/cable-customers', label: `Cable TV (${counts.cable})`, Icon: Tv },
+            { id: 'INTERNET' as const, path: '/worker/internet-customers', label: `Internet (${counts.internet})`, Icon: Wifi },
+            { id: 'ALL' as const, path: '/worker/search', label: `All (${counts.all})`, Icon: Layers },
           ].map((tab) => {
             const Icon = tab.Icon;
             const active = service === tab.id;
@@ -97,7 +142,10 @@ export const WorkerCustomerSearch: React.FC<{ onNavigate: (path: string) => void
               <button
                 key={tab.id}
                 type="button"
-                onClick={() => setService(tab.id)}
+                onClick={() => {
+                  setService(tab.id);
+                  onNavigate(tab.path);
+                }}
                 className={`min-h-[38px] inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-xl cursor-pointer ${
                   active
                     ? tab.id === 'INTERNET'
@@ -555,10 +603,17 @@ export const WorkerCustomerDetail: React.FC<{
   );
 };
 
-export const WorkerPendingCollections: React.FC<{ onNavigate: (path: string) => void }> = ({ onNavigate }) => {
-  const [service, setService] = useState<ServiceFilter>('ALL');
+export const WorkerPendingCollections: React.FC<{
+  initialService?: ServiceFilter;
+  onNavigate: (path: string) => void;
+}> = ({ initialService = 'ALL', onNavigate }) => {
+  const [service, setService] = useState<ServiceFilter>(initialService);
   const [statusTab, setStatusTab] = useState<'ALL' | 'ALL_OUTSTANDING' | 'PAID'>('ALL');
   const [search, setSearch] = useState('');
+
+  useEffect(() => {
+    setService(initialService);
+  }, [initialService]);
   const [records, setRecords] = useState<Array<{
     customerId: number;
     customerCode: string;

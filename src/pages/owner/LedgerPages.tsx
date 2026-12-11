@@ -6,6 +6,7 @@ import {
   FileText,
   IndianRupee,
   Layers,
+  MessageSquare,
   Plus,
   RefreshCw,
   Search,
@@ -16,7 +17,9 @@ import {
 } from 'lucide-react';
 import { apiFetch, downloadFile } from '../../lib/api.ts';
 import { formatINR, formatMonthLabel, getISTParts } from '../../shared/date.ts';
+import { type WhatsAppCustomerContext } from '../../shared/whatsapp.ts';
 import { StatusText } from '../../components/ui/StatusText.tsx';
+import { WhatsAppComposerModal } from '../../components/WhatsAppComposerModal.tsx';
 
 type ServiceFilter = 'ALL' | 'CABLE' | 'INTERNET';
 
@@ -426,11 +429,13 @@ export const MonthlyAccountsPage: React.FC<{
 };
 
 export const OutstandingPaymentsPage: React.FC<{
+  initialService?: ServiceFilter;
+  onNavigate?: (path: string) => void;
   onOpenStatement: (customerId: number, month: string) => void;
   onPaymentRecorded: (paymentId: number) => void;
-}> = ({ onOpenStatement, onPaymentRecorded }) => {
+}> = ({ initialService = 'ALL', onNavigate, onOpenStatement, onPaymentRecorded }) => {
   const [month] = useState(getISTParts().yearMonth);
-  const [service, setService] = useState<ServiceFilter>('ALL');
+  const [service, setService] = useState<ServiceFilter>(initialService);
   const [filter, setFilter] = useState('ALL_OUTSTANDING');
   const [area, setArea] = useState('ALL');
   const [search, setSearch] = useState('');
@@ -449,15 +454,25 @@ export const OutstandingPaymentsPage: React.FC<{
     setTopBoxNo?: string | null;
     internetPlanName?: string | null;
     internetUsername?: string | null;
+    serviceLabel?: string;
     monthlyAmountPaise: number;
     previousDuePaise: number;
     totalPayablePaise: number;
     totalPaidPaise: number;
     remainingDuePaise: number;
     pendingMonths?: number;
+    pendingMonthsList?: Array<{
+      accountingMonth: string;
+      monthLabel: string;
+      remainingDuePaise: number;
+    }>;
     oldestUnpaidMonth?: string | null;
     creditBalancePaise: number;
     lastPaymentDate: string;
+    lastPaymentAmountPaise?: number | null;
+    lastPaymentMethod?: string | null;
+    nextPaymentDueDate?: string | null;
+    dueDate?: string;
     status: string;
   }>>([]);
   const [totalOutstandingPaise, setTotalOutstandingPaise] = useState(0);
@@ -470,6 +485,7 @@ export const OutstandingPaymentsPage: React.FC<{
   });
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+  const [waCustomer, setWaCustomer] = useState<WhatsAppCustomerContext | null>(null);
 
   const [payModal, setPayModal] = useState<(typeof records)[0] | null>(null);
   const [payAmount, setPayAmount] = useState(0);
@@ -477,6 +493,10 @@ export const OutstandingPaymentsPage: React.FC<{
   const [upiRef, setUpiRef] = useState('');
   const [payRemarks, setPayRemarks] = useState('');
   const [paying, setPaying] = useState(false);
+
+  useEffect(() => {
+    setService(initialService);
+  }, [initialService]);
 
   useEffect(() => {
     apiFetch<{ areas: string[] }>('/api/customers/areas').then((r) => setAreas(r.areas)).catch(() => {});
@@ -604,13 +624,23 @@ export const OutstandingPaymentsPage: React.FC<{
             );
           })}
         </div>
-        <div className="flex flex-wrap items-center gap-4 text-xs font-mono">
+        <div className="flex flex-wrap items-center gap-3 text-xs font-mono">
           <span>
             Cable Due: <strong className="text-red-700">{formatINR(serviceBreakdown.cableOutstandingPaise)}</strong>
           </span>
           <span>
             Internet Due: <strong className="text-blue-700">{formatINR(serviceBreakdown.internetOutstandingPaise)}</strong>
           </span>
+          {onNavigate && (
+            <button
+              type="button"
+              onClick={() => onNavigate('/owner/whatsapp')}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 font-sans text-xs font-semibold text-emerald-800 bg-emerald-50 border border-emerald-300 rounded-lg hover:bg-emerald-100 cursor-pointer"
+            >
+              <MessageSquare className="w-3.5 h-3.5" />
+              WhatsApp Queue →
+            </button>
+          )}
         </div>
       </div>
 
@@ -688,6 +718,38 @@ export const OutstandingPaymentsPage: React.FC<{
                   <td className="px-4 py-2.5 text-right whitespace-nowrap space-x-1.5">
                     <button
                       type="button"
+                      onClick={() =>
+                        setWaCustomer({
+                          id: r.customerId,
+                          customerCode: r.customerCode,
+                          name: r.customerName,
+                          mobile: r.mobile,
+                          area: r.area,
+                          remainingDuePaise: r.remainingDuePaise,
+                          monthlyBillPaise: r.monthlyAmountPaise,
+                          pendingMonthsCount: r.pendingMonths,
+                          pendingMonthsLabels: r.pendingMonthsList?.map((pm) => pm.monthLabel) || null,
+                          dueDateText: r.nextPaymentDueDate || r.dueDate || null,
+                          lastPaymentAmountPaise: r.lastPaymentAmountPaise ?? null,
+                          lastPaymentMethod: r.lastPaymentMethod ?? null,
+                          lastPaymentDateText: r.lastPaymentDate !== '—' ? r.lastPaymentDate : null,
+                          serviceLabel:
+                            r.serviceLabel ||
+                            (r.cableEnabled && r.internetEnabled
+                              ? 'Cable TV & Internet'
+                              : r.internetEnabled
+                              ? 'Internet Broadband'
+                              : 'Cable TV'),
+                        })
+                      }
+                      className="inline-flex items-center gap-1 px-2 py-1 text-emerald-800 bg-emerald-50 border border-emerald-300 rounded hover:bg-emerald-100 cursor-pointer"
+                      title="Open WhatsApp Reminder"
+                    >
+                      <MessageSquare className="w-3 h-3" />
+                      WhatsApp
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => onOpenStatement(r.customerId, month)}
                       className="px-2 py-1 border border-slate-300 rounded hover:bg-slate-50 cursor-pointer"
                     >
@@ -759,6 +821,13 @@ export const OutstandingPaymentsPage: React.FC<{
           </form>
         </div>
       )}
+
+      <WhatsAppComposerModal
+        open={Boolean(waCustomer)}
+        customer={waCustomer}
+        initialTemplate="MONTHLY_REMINDER"
+        onClose={() => setWaCustomer(null)}
+      />
     </div>
   );
 };

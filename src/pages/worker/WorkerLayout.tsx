@@ -5,7 +5,10 @@ import {
   LayoutDashboard,
   LogOut,
   Menu,
+  MessageSquare,
+  Tv,
   Users,
+  Wifi,
   X,
 } from 'lucide-react';
 import { BrandLogo } from '../../components/BrandLogo.tsx';
@@ -14,15 +17,29 @@ import { formatDateDDMMYYYY, getISTParts } from '../../shared/date.ts';
 
 export const WORKER_MAIN_NAV = [
   { path: '/worker/dashboard', label: 'Dashboard', Icon: LayoutDashboard },
-  { path: '/worker/search', label: 'Customers', Icon: Users },
+  { path: '/worker/cable-customers', label: 'Cable TV', Icon: Tv },
+  { path: '/worker/internet-customers', label: 'Internet', Icon: Wifi },
+  { path: '/worker/search', label: 'All Customers', Icon: Users },
   { path: '/worker/collect', label: 'Collect Payment', Icon: IndianRupee },
+  { path: '/worker/pending', label: 'Pending', Icon: AlertCircle },
+  { path: '/worker/whatsapp', label: 'WhatsApp', Icon: MessageSquare },
+] as const;
+
+export const WORKER_MOBILE_NAV = [
+  { path: '/worker/dashboard', label: 'Dashboard', Icon: LayoutDashboard },
+  { path: '/worker/cable-customers', label: 'Cable TV', Icon: Tv },
+  { path: '/worker/internet-customers', label: 'Internet', Icon: Wifi },
+  { path: '/worker/collect', label: 'Collect', Icon: IndianRupee },
   { path: '/worker/pending', label: 'Pending', Icon: AlertCircle },
 ] as const;
 
 function getWorkerActiveLabel(currentPath: string): string {
-  if (currentPath.startsWith('/worker/search') || currentPath.startsWith('/worker/customers')) return 'Customers';
+  if (currentPath.startsWith('/worker/cable-customers')) return 'Cable TV';
+  if (currentPath.startsWith('/worker/internet-customers')) return 'Internet';
+  if (currentPath.startsWith('/worker/search') || currentPath.startsWith('/worker/customers')) return 'All Customers';
   if (currentPath.startsWith('/worker/collect')) return 'Collect Payment';
   if (currentPath.startsWith('/worker/pending')) return 'Pending';
+  if (currentPath.startsWith('/worker/whatsapp')) return 'WhatsApp';
   if (currentPath.startsWith('/worker/receipt')) return 'Payment Receipt';
   return 'Dashboard';
 }
@@ -40,9 +57,12 @@ export const WorkerLayout: React.FC<{
 
   const isNavActive = (path: string) => {
     if (path === '/worker/dashboard') return currentPath === '/worker/dashboard' || currentPath === '/worker';
+    if (path === '/worker/cable-customers') return currentPath.startsWith('/worker/cable-customers');
+    if (path === '/worker/internet-customers') return currentPath.startsWith('/worker/internet-customers');
     if (path === '/worker/search') {
       return currentPath.startsWith('/worker/search') || currentPath.startsWith('/worker/customers');
     }
+    if (path === '/worker/whatsapp') return currentPath.startsWith('/worker/whatsapp');
     return currentPath.startsWith(path);
   };
 
@@ -174,12 +194,11 @@ export const WorkerLayout: React.FC<{
 
         <main className="flex-1 p-4 sm:p-6 max-w-5xl w-full mx-auto">{children}</main>
 
-        {/* Mobile Bottom 4-Tab Bar */}
-        <nav className="no-print lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-white border-t border-slate-200 grid grid-cols-4 h-16">
-          {WORKER_MAIN_NAV.map((tab) => {
+        {/* Mobile Bottom 5-Tab Bar */}
+        <nav className="no-print lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-white border-t border-slate-200 grid grid-cols-5 h-16">
+          {WORKER_MOBILE_NAV.map((tab) => {
             const Icon = tab.Icon;
             const active = isNavActive(tab.path);
-            const shortLabel = tab.label === 'Collect Payment' ? 'Collect' : tab.label;
             return (
               <button
                 key={tab.path}
@@ -190,7 +209,7 @@ export const WorkerLayout: React.FC<{
                 }`}
               >
                 <Icon className="w-5 h-5" />
-                <span className="text-[11px]">{shortLabel}</span>
+                <span className="text-[11px] truncate">{tab.label}</span>
               </button>
             );
           })}
