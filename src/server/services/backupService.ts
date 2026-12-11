@@ -1,6 +1,8 @@
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
+import { Readable } from 'stream';
+import { google } from 'googleapis';
 import { getPrisma, isUsingMockDatabase } from '../db.ts';
 import { createNotification, writeAuditLog } from '../audit.ts';
 import { getISTParts } from '../../shared/date.ts';
@@ -41,6 +43,14 @@ const SERIAL_TABLES = [
   'HistoricalImportEntry',
 ] as const;
 
+function shouldWriteLocalDiskCopy(): boolean {
+  // Never rely on Render's temporary filesystem in production
+  if (process.env.NODE_ENV === 'production' || process.env.RENDER === 'true') {
+    return process.env.ENABLE_LOCAL_BACKUP_FILES === 'true';
+  }
+  return process.env.ENABLE_LOCAL_BACKUP_FILES === 'true';
+}
+
 export function ensureBackupDir(): string {
   if (!fs.existsSync(BACKUP_DIR)) {
     fs.mkdirSync(BACKUP_DIR, { recursive: true });
@@ -56,6 +66,239 @@ export function resolveConfinedBackupPath(filename: string): string {
     throw new Error('Invalid backup filename');
   }
   return resolved;
+}
+
+// =========================================================================
+// Independent Off-Site Cloud Backup Storage (Google Drive & S3/R2)
+// Completely independent of Render's ephemeral local filesystem
+// =========================================================================
+
+function normalizePrivateKey(raw?: string): string {
+  if (!raw) return '';
+  let key = raw.trim();
+  if ((key.startsWith('"') && key.endsWith('"')) || (key.startsWith("'") && key.endsWith("'"))) {
+    key = key.slice(1, -1);
+  }
+  return key.replace(/\\n/g, '\n').trim();
+}
+
+function getGoogleDriveBackupConfig() {
+  const folderId = (process.env.GOOGLE_DRIVE_BACKUP_FOLDER_ID || '').trim();
+  const clientEmail = (process.env.GOOGLE_SERVICE_ACCOUNT_EMAIL || '').trim();
+  const privateKey = normalizePrivateKey(process.env.GOOGLE_PRIVATE_KEY);
+  const configured = Boolean(
+    folderId &&
+      clientEmail.includes('@') &&
+      privateKey.length > 50 &&
+      privateKey.includes('BEGIN') &&
+      privateKey.includes('PRIVATE KEY')
+  );
+  return { configured, folderId, clientEmail, privateKey };
+}
+
+function getS3BackupConfig() {
+  const endpoint = (process.env.BACKUP_S3_ENDPOINT || '').trim().replace(/\/+$/, '');
+  const bucket = (process.env.BACKUP_S3_BUCKET || '').trim();
+  const region = (process.env.BACKUP_S3_REGION || 'auto').trim();
+  const accessKeyId = (process.env.BACKUP_S3_ACCESS_KEY_ID || '').trim();
+  const secretAccessKey = (process.env.BACKUP_S3_SECRET_ACCESS_KEY || '').trim();
+  const prefix = (process.env.BACKUP_S3_PREFIX || 'cablenet-backups').trim().replace(/^\/+|\/+$/g, '');
+  const configured = Boolean(endpoint && bucket && accessKeyId && secretAccessKey);
+  return { configured, endpoint, bucket, region, accessKeyId, secretAccessKey, prefix };
+}
+
+export function getExternalBackupStorageStatus() {
+  const drive = getGoogleDriveBackupConfig();
+  const s3 = getS3BackupConfig();
+  const localDiskEnabled = shouldWriteLocalDiskCopy();
+  return {
+    postgresSnapshotStore: true,
+    ephemeralRenderDiskDisabled: !localDiskEnabled,
+    googleDrive: {
+      configured: drive.configured,
+      folderConfigured: Boolean(drive.folderId),
+    },
+    s3Compatible: {
+      configured: s3.configured,
+      bucket: s3.configured ? s3.bucket : null,
+      region: s3.configured ? s3.region : null,
+    },
+  };
+}
+
+function hmacSha256(key: Buffer | string, data: string): Buffer {
+  return crypto.createHmac('sha256', key).update(data, 'utf8').digest();
+}
+
+function sha256Hex(data: Buffer | string): string {
+  return crypto.createHash('sha256').update(data).digest('hex');
+}
+
+async function signedS3Request(params: {
+  method: 'PUT' | 'GET';
+  objectKey: string;
+  body?: Buffer;
+  contentType?: string;
+}): Promise<Response> {
+  const cfg = getS3BackupConfig();
+  const encodedKey = params.objectKey
+    .split('/')
+    .map((seg) => encodeURIComponent(seg))
+    .join('/');
+  const urlObj = new URL(`${cfg.endpoint}/${encodeURIComponent(cfg.bucket)}/${encodedKey}`);
+  const now = new Date();
+  const amzDate = now.toISOString().replace(/[:-]|\.\d{3}/g, '');
+  const dateStamp = amzDate.slice(0, 8);
+  const payloadHash = sha256Hex(params.body || Buffer.alloc(0));
+
+  const canonicalHeadersList: Array<[string, string]> = [
+    ['host', urlObj.host],
+    ['x-amz-content-sha256', payloadHash],
+    ['x-amz-date', amzDate],
+  ];
+  if (params.contentType) {
+    canonicalHeadersList.push(['content-type', params.contentType]);
+  }
+  canonicalHeadersList.sort((a, b) => a[0].localeCompare(b[0]));
+
+  const canonicalHeaders = canonicalHeadersList.map(([k, v]) => `${k}:${v}\n`).join('');
+  const signedHeaders = canonicalHeadersList.map(([k]) => k).join(';');
+  const canonicalRequest = [
+    params.method,
+    urlObj.pathname,
+    '',
+    canonicalHeaders,
+    signedHeaders,
+    payloadHash,
+  ].join('\n');
+
+  const credentialScope = `${dateStamp}/${cfg.region}/s3/aws4_request`;
+  const stringToSign = [
+    'AWS4-HMAC-SHA256',
+    amzDate,
+    credentialScope,
+    sha256Hex(canonicalRequest),
+  ].join('\n');
+
+  const kDate = hmacSha256(`AWS4${cfg.secretAccessKey}`, dateStamp);
+  const kRegion = hmacSha256(kDate, cfg.region);
+  const kService = hmacSha256(kRegion, 's3');
+  const kSigning = hmacSha256(kService, 'aws4_request');
+  const signature = crypto.createHmac('sha256', kSigning).update(stringToSign, 'utf8').digest('hex');
+
+  const headers: Record<string, string> = {
+    'x-amz-content-sha256': payloadHash,
+    'x-amz-date': amzDate,
+    Authorization: `AWS4-HMAC-SHA256 Credential=${cfg.accessKeyId}/${credentialScope}, SignedHeaders=${signedHeaders}, Signature=${signature}`,
+  };
+  if (params.contentType) {
+    headers['content-type'] = params.contentType;
+  }
+
+  return fetch(urlObj.toString(), {
+    method: params.method,
+    headers,
+    body: params.body ? new Uint8Array(params.body) : undefined,
+    signal: AbortSignal.timeout(30_000),
+  });
+}
+
+async function uploadBackupToGoogleDrive(filename: string, payloadBuf: Buffer): Promise<{ uploaded: boolean; fileId?: string; error?: string }> {
+  const cfg = getGoogleDriveBackupConfig();
+  if (!cfg.configured) return { uploaded: false };
+
+  try {
+    const auth = new google.auth.JWT({
+      email: cfg.clientEmail,
+      key: cfg.privateKey,
+      scopes: ['https://www.googleapis.com/auth/drive.file'],
+    });
+    const drive = google.drive({ version: 'v3', auth });
+    const res = await drive.files.create({
+      requestBody: {
+        name: filename,
+        parents: [cfg.folderId],
+        mimeType: 'application/json',
+      },
+      media: {
+        mimeType: 'application/json',
+        body: Readable.from(payloadBuf),
+      },
+      fields: 'id, name',
+      supportsAllDrives: true,
+    });
+    return { uploaded: true, fileId: res.data.id || undefined };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.warn('[Backup] Google Drive off-site upload failed:', msg);
+    return { uploaded: false, error: msg.slice(0, 200) };
+  }
+}
+
+async function fetchBackupFromGoogleDrive(filename: string): Promise<string | null> {
+  const cfg = getGoogleDriveBackupConfig();
+  if (!cfg.configured) return null;
+  try {
+    const auth = new google.auth.JWT({
+      email: cfg.clientEmail,
+      key: cfg.privateKey,
+      scopes: ['https://www.googleapis.com/auth/drive.readonly'],
+    });
+    const drive = google.drive({ version: 'v3', auth });
+    const safeQueryName = path.basename(filename).replace(/'/g, "\\'");
+    const listRes = await drive.files.list({
+      q: `name = '${safeQueryName}' and '${cfg.folderId}' in parents and trashed = false`,
+      fields: 'files(id, name)',
+      pageSize: 1,
+      supportsAllDrives: true,
+      includeItemsFromAllDrives: true,
+    });
+    const fileId = listRes.data.files?.[0]?.id;
+    if (!fileId) return null;
+    const dlRes = await drive.files.get(
+      { fileId, alt: 'media', supportsAllDrives: true },
+      { responseType: 'text' }
+    );
+    return typeof dlRes.data === 'string' ? dlRes.data : JSON.stringify(dlRes.data);
+  } catch {
+    return null;
+  }
+}
+
+async function uploadBackupToS3(filename: string, payloadBuf: Buffer): Promise<{ uploaded: boolean; key?: string; error?: string }> {
+  const cfg = getS3BackupConfig();
+  if (!cfg.configured) return { uploaded: false };
+  const objectKey = cfg.prefix ? `${cfg.prefix}/${path.basename(filename)}` : path.basename(filename);
+  try {
+    const resp = await signedS3Request({
+      method: 'PUT',
+      objectKey,
+      body: payloadBuf,
+      contentType: 'application/json',
+    });
+    if (!resp.ok) {
+      const txt = await resp.text().catch(() => '');
+      return { uploaded: false, error: `HTTP ${resp.status}: ${txt.slice(0, 140)}` };
+    }
+    return { uploaded: true, key: objectKey };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.warn('[Backup] S3/R2 off-site upload failed:', msg);
+    return { uploaded: false, error: msg.slice(0, 200) };
+  }
+}
+
+async function fetchBackupFromS3(filename: string): Promise<string | null> {
+  const cfg = getS3BackupConfig();
+  if (!cfg.configured) return null;
+  const objectKey = cfg.prefix ? `${cfg.prefix}/${path.basename(filename)}` : path.basename(filename);
+  try {
+    const resp = await signedS3Request({ method: 'GET', objectKey });
+    if (!resp.ok) return null;
+    return await resp.text();
+  } catch {
+    return null;
+  }
 }
 
 export async function exportAllTablesSnapshot() {
@@ -208,14 +451,30 @@ export async function createDatabaseBackup(
   const checksum = crypto.createHash('sha256').update(fileBuf).digest('hex');
   const sizeBytes = fileBuf.length;
 
-  // Best-effort local disk copy (optional convenience; PostgreSQL snapshotData is primary durable store)
-  try {
-    const dir = ensureBackupDir();
-    const destPath = path.resolve(dir, filename);
-    fs.writeFileSync(destPath, fileBuf);
-  } catch (diskErr) {
-    console.warn('[Backup] Local disk write skipped (using PostgreSQL snapshot storage):', diskErr instanceof Error ? diskErr.message : diskErr);
+  // Upload to configured independent off-site cloud storage targets (away from Render temp disk)
+  const [driveRes, s3Res] = await Promise.all([
+    uploadBackupToGoogleDrive(filename, fileBuf),
+    uploadBackupToS3(filename, fileBuf),
+  ]);
+
+  const storageTags: string[] = ['PostgreSQL'];
+  if (driveRes.uploaded) storageTags.push('Google Drive');
+  if (s3Res.uploaded) storageTags.push('S3/R2');
+
+  // Optional local disk write ONLY if explicitly enabled outside Render/production
+  if (shouldWriteLocalDiskCopy()) {
+    try {
+      const dir = ensureBackupDir();
+      const destPath = path.resolve(dir, filename);
+      fs.writeFileSync(destPath, fileBuf);
+      storageTags.push('Local Disk');
+    } catch {
+      // ignore optional disk errors
+    }
   }
+
+  const baseNote = notes || 'PostgreSQL JSON snapshot backup';
+  const enrichedNote = `${baseNote} [Stored: ${storageTags.join(' + ')}]`;
 
   const prisma = getPrisma();
   const record = await prisma.backupRecord.create({
@@ -225,7 +484,7 @@ export async function createDatabaseBackup(
       checksum,
       status: 'COMPLETED',
       createdById: actorId,
-      notes: notes || 'PostgreSQL JSON snapshot backup',
+      notes: enrichedNote,
       snapshotData: payload,
     },
     select: {
@@ -240,7 +499,7 @@ export async function createDatabaseBackup(
     },
   });
 
-  // Keep the latest MAX_STORED_DB_SNAPSHOTS payloads in PostgreSQL (preserving all metadata history rows forever)
+  // Retain latest MAX_STORED_DB_SNAPSHOTS payloads in PostgreSQL (metadata history rows kept forever)
   try {
     const storedSnapshots = await prisma.backupRecord.findMany({
       where: { status: 'COMPLETED', snapshotData: { not: null } },
@@ -264,13 +523,21 @@ export async function createDatabaseBackup(
     actionType: 'BACKUP_CREATED',
     entityType: 'BackupRecord',
     entityId: record.id,
-    newData: { filename, sizeBytes, checksum, counts: snapshot.counts, storedInPostgres: true },
+    newData: {
+      filename,
+      sizeBytes,
+      checksum,
+      counts: snapshot.counts,
+      storageTargets: storageTags,
+      googleDriveUploaded: driveRes.uploaded,
+      s3Uploaded: s3Res.uploaded,
+    },
   });
 
   await createNotification({
     targetRole: 'OWNER',
     title: actorId ? 'Database Backup Completed' : 'Automatic Scheduled Backup Completed',
-    message: `PostgreSQL snapshot ${filename} (${(sizeBytes / 1024).toFixed(1)} KB) saved permanently.`,
+    message: `Snapshot ${filename} (${(sizeBytes / 1024).toFixed(1)} KB) stored safely in ${storageTags.join(' + ')}.`,
     category: 'BACKUP',
     linkPath: '/owner/backup',
   });
@@ -289,10 +556,20 @@ export async function createDatabaseBackup(
     }
   }
 
-  return { ...record, hasStoredPayload: true };
+  return {
+    ...record,
+    hasStoredPayload: true,
+    storageTargets: storageTags,
+    offsiteStatus: {
+      googleDrive: driveRes,
+      s3: s3Res,
+    },
+  };
 }
 
-export async function getBackupPayloadByFilename(filename: string): Promise<{ filename: string; payload: string } | null> {
+export async function getBackupPayloadByFilename(
+  filename: string
+): Promise<{ filename: string; payload: string; source: 'POSTGRESQL' | 'S3' | 'GOOGLE_DRIVE' | 'LOCAL_DISK' } | null> {
   const safeName = path.basename(filename);
   const prisma = getPrisma();
   const dbRecord = await prisma.backupRecord.findUnique({
@@ -301,13 +578,26 @@ export async function getBackupPayloadByFilename(filename: string): Promise<{ fi
   });
 
   if (dbRecord?.snapshotData) {
-    return { filename: dbRecord.filename, payload: dbRecord.snapshotData };
+    return { filename: dbRecord.filename, payload: dbRecord.snapshotData, source: 'POSTGRESQL' };
   }
 
+  // Try independent off-site object storage (S3/R2)
+  const s3Payload = await fetchBackupFromS3(safeName);
+  if (s3Payload) {
+    return { filename: safeName, payload: s3Payload, source: 'S3' };
+  }
+
+  // Try independent off-site Google Drive folder
+  const drivePayload = await fetchBackupFromGoogleDrive(safeName);
+  if (drivePayload) {
+    return { filename: safeName, payload: drivePayload, source: 'GOOGLE_DRIVE' };
+  }
+
+  // Legacy local disk fallback (only if file exists)
   try {
     const resolved = resolveConfinedBackupPath(safeName);
     if (fs.existsSync(resolved)) {
-      return { filename: safeName, payload: fs.readFileSync(resolved, 'utf8') };
+      return { filename: safeName, payload: fs.readFileSync(resolved, 'utf8'), source: 'LOCAL_DISK' };
     }
   } catch {
     // ignore invalid path
@@ -382,8 +672,19 @@ export function validateBackupSnapshotJson(rawJson: string): SnapshotPayload {
     throw new Error('Invalid backup file format. Expected a valid .json PostgreSQL snapshot.');
   }
 
-  if (!parsed || parsed.format !== SNAPSHOT_FORMAT || !parsed.tables || !Array.isArray(parsed.tables.User) || !Array.isArray(parsed.tables.Customer)) {
+  if (
+    !parsed ||
+    parsed.format !== SNAPSHOT_FORMAT ||
+    !parsed.tables ||
+    !Array.isArray(parsed.tables.Role) ||
+    !Array.isArray(parsed.tables.User) ||
+    !Array.isArray(parsed.tables.Customer)
+  ) {
     throw new Error('Uploaded JSON file is not a valid CableNet Manager PostgreSQL snapshot.');
+  }
+
+  if (parsed.tables.Role.length === 0 || parsed.tables.User.length === 0) {
+    throw new Error('Snapshot is missing required Role/User accounts and cannot be restored.');
   }
 
   if (parsed.dataChecksum) {
@@ -396,21 +697,19 @@ export function validateBackupSnapshotJson(rawJson: string): SnapshotPayload {
   return parsed;
 }
 
-export function validateBackupSnapshotFile(filePath: string): SnapshotPayload {
-  const headBuf = Buffer.alloc(16);
-  const fd = fs.openSync(filePath, 'r');
-  try {
-    fs.readSync(fd, headBuf, 0, 16, 0);
-  } finally {
-    fs.closeSync(fd);
-  }
-  if (headBuf.toString('utf8', 0, 15) === 'SQLite format 3') {
-    throw new Error(
-      'SQLite .db files are not supported. Upload a valid CableNet Manager .json PostgreSQL snapshot file.'
-    );
-  }
-
-  return validateBackupSnapshotJson(fs.readFileSync(filePath, 'utf8'));
+export async function previewBackupSnapshotJson(rawJson: string) {
+  const snapshot = validateBackupSnapshotJson(rawJson);
+  const current = await exportAllTablesSnapshot();
+  return {
+    valid: true,
+    format: snapshot.format,
+    version: snapshot.version,
+    exportedAt: snapshot.exportedAt,
+    checksumVerified: Boolean(snapshot.dataChecksum),
+    tableCount: Object.keys(snapshot.tables).length,
+    snapshotCounts: snapshot.counts,
+    currentCounts: current.counts,
+  };
 }
 
 export async function restoreFromBackupJson(rawJson: string, actorId: number, originalName: string) {
@@ -425,6 +724,7 @@ export async function restoreFromBackupJson(rawJson: string, actorId: number, or
 
   const prisma = getPrisma();
   const t = snapshot.tables;
+  const restoredCounts: Record<string, number> = {};
 
   await prisma.$transaction(
     async (tx) => {
@@ -502,6 +802,7 @@ export async function restoreFromBackupJson(rawJson: string, actorId: number, or
 
       for (const [tableName, fn] of insertOrder) {
         const rows = reviveRows(tableName, (t as Record<string, unknown>)[tableName]);
+        restoredCounts[tableName] = rows.length;
         if (rows.length > 0) {
           await fn(rows as never[]);
         }
@@ -519,6 +820,10 @@ export async function restoreFromBackupJson(rawJson: string, actorId: number, or
     { maxWait: 10000, timeout: 120000 }
   );
 
+  // Verify whether actorId exists in the restored User table before attaching FK references
+  const actorExists = await prisma.user.findUnique({ where: { id: actorId }, select: { id: true } });
+  const safeActorId = actorExists ? actorId : null;
+
   // Re-attach the pre-restore safety backup record into PostgreSQL so it is never lost by restore!
   if (safetyPayload?.payload) {
     const safeBuf = Buffer.from(safetyPayload.payload, 'utf8');
@@ -529,7 +834,7 @@ export async function restoreFromBackupJson(rawJson: string, actorId: number, or
           sizeBytes: safeBuf.length,
           checksum: crypto.createHash('sha256').update(safeBuf).digest('hex'),
           status: 'COMPLETED',
-          createdById: actorId,
+          createdById: safeActorId,
           notes: `Pre-restore safety snapshot before restoring ${originalName}`,
           snapshotData: safetyPayload.payload,
         },
@@ -546,26 +851,36 @@ export async function restoreFromBackupJson(rawJson: string, actorId: number, or
       sizeBytes: fileBuf.length,
       checksum,
       status: 'RESTORED',
-      createdById: actorId,
+      createdById: safeActorId,
       notes: `PostgreSQL database restored from ${originalName}`,
     },
   });
 
   await writeAuditLog({
-    userId: actorId,
+    userId: safeActorId,
     userRole: 'OWNER',
     actionType: 'BACKUP_RESTORED',
     entityType: 'Database',
     entityId: originalName,
+    newData: { restoredCounts, safetyBackupFilename: safetyBackup.filename },
     reason: `Restored PostgreSQL database from ${originalName}`,
   });
 
-  return { restored: true, filename: originalName };
+  return {
+    restored: true,
+    filename: originalName,
+    safetyBackupFilename: safetyBackup.filename,
+    restoredCounts,
+  };
 }
 
-export async function restoreFromBackupFile(sourcePath: string, actorId: number, originalName: string) {
-  validateBackupSnapshotFile(sourcePath);
-  const rawJson = fs.readFileSync(sourcePath, 'utf8');
+export async function restoreFromBackupBuffer(buffer: Buffer, actorId: number, originalName: string) {
+  if (buffer.subarray(0, 15).toString('utf8') === 'SQLite format 3') {
+    throw new Error(
+      'SQLite .db files are not supported. Upload a valid CableNet Manager .json PostgreSQL snapshot file.'
+    );
+  }
+  const rawJson = buffer.toString('utf8');
   return restoreFromBackupJson(rawJson, actorId, originalName);
 }
 
@@ -573,7 +888,7 @@ export async function runScheduledBackupIfDue(force = false): Promise<{
   ran: boolean;
   reason: string;
   schedule: string;
-  backup?: { id: number; filename: string; sizeBytes: number };
+  backup?: { id: number; filename: string; sizeBytes: number; storageTargets: string[] };
 }> {
   const prisma = getPrisma();
   const settings = await prisma.businessSettings.findUnique({
@@ -626,7 +941,12 @@ export async function runScheduledBackupIfDue(force = false): Promise<{
     ran: true,
     reason: `Created ${schedule.toLowerCase()} PostgreSQL snapshot ${record.filename}.`,
     schedule,
-    backup: { id: record.id, filename: record.filename, sizeBytes: record.sizeBytes },
+    backup: {
+      id: record.id,
+      filename: record.filename,
+      sizeBytes: record.sizeBytes,
+      storageTargets: record.storageTargets,
+    },
   };
 }
 
@@ -656,11 +976,9 @@ export function startAutomaticBackupScheduler() {
   };
 
   console.log('[Auto Backup Scheduler] Started (Asia/Kolkata)');
-  // Run initial check 25s after startup (catch-up if Render slept past midnight)
   setTimeout(() => {
     void tick();
   }, 25_000);
-  // Check every 30 minutes
   backupSchedulerTimer = setInterval(() => {
     void tick();
   }, 30 * 60 * 1000);

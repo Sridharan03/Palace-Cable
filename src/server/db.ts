@@ -29,10 +29,8 @@ export function isPostgresConfigured(): boolean {
 }
 
 export function isStrictPostgresMode(): boolean {
+  if (process.env.NODE_ENV === 'production') return true;
   if (process.env.REQUIRE_DB_ON_STARTUP === 'true') return true;
-  if (process.env.NODE_ENV === 'production' && process.env.ALLOW_MOCK_DB !== 'true') {
-    return true;
-  }
   return false;
 }
 

@@ -542,12 +542,22 @@ export async function ensureProductionBootstrap() {
     return { bootstrapped: false, reason: 'Users already exist; no records modified.' };
   }
 
-  const ownerPass = process.env.SEED_OWNER_PASSWORD || 'Owner@1234';
-  const workerPass = process.env.SEED_WORKER_PASSWORD || 'Worker@1234';
-  const [ownerHash, workerHash] = await Promise.all([
-    bcrypt.hash(ownerPass, 10),
-    bcrypt.hash(workerPass, 10),
-  ]);
+  const isProduction = process.env.NODE_ENV === 'production';
+  const envOwnerPass = (process.env.SEED_OWNER_PASSWORD || '').trim();
+  const envWorkerPass = (process.env.SEED_WORKER_PASSWORD || '').trim();
+
+  // In production, never seed hardcoded weak default passwords.
+  // Either use configured SEED_OWNER_PASSWORD / SEED_WORKER_PASSWORD or allow the Owner
+  // to claim the initial account via the one-time First-Run Owner Setup screen.
+  if (isProduction && !envOwnerPass) {
+    console.warn(
+      '[CableNet Security] Empty production database with SEED_OWNER_PASSWORD unset. Initial Owner account must be claimed via the one-time First-Run Setup screen on the login page.'
+    );
+    return { bootstrapped: true, demoCustomersSeeded: 0, awaitingOwnerSetup: true };
+  }
+
+  const ownerPass = envOwnerPass || 'Owner@1234';
+  const ownerHash = await bcrypt.hash(ownerPass, 12);
 
   await prisma.user.create({
     data: {
@@ -561,17 +571,21 @@ export async function ensureProductionBootstrap() {
     },
   });
 
-  await prisma.user.create({
-    data: {
-      username: 'worker',
-      email: 'worker@cablenet.in',
-      fullName: 'Balaji',
-      phone: '+91 98450 67890',
-      passwordHash: workerHash,
-      roleId: workerRole.id,
-      isActive: true,
-    },
-  });
+  if (!isProduction || envWorkerPass) {
+    const workerPass = envWorkerPass || 'Worker@1234';
+    const workerHash = await bcrypt.hash(workerPass, 12);
+    await prisma.user.create({
+      data: {
+        username: 'worker',
+        email: 'worker@cablenet.in',
+        fullName: 'Balaji',
+        phone: '+91 98450 67890',
+        passwordHash: workerHash,
+        roleId: workerRole.id,
+        isActive: true,
+      },
+    });
+  }
 
   return { bootstrapped: true, demoCustomersSeeded: 0 };
 }

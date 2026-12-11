@@ -227,13 +227,20 @@ router.get('/owner', requireAuth, requireRole('OWNER'), async (req: AuthedReques
     ] = await Promise.all([
       prisma.customer.findMany({ where: { isDeleted: false } }),
       prisma.invoice.findMany({
-        where: { accountingMonth: currMonth, customer: { isDeleted: false } },
+        where: {
+          accountingMonth: currMonth,
+          status: { notIn: ['DEACTIVATED', 'CANCELLED'] },
+          isDeactivatedInHistory: false,
+          customer: { isDeleted: false },
+        },
         include: { customer: { select: customerSummarySelect } },
       }),
       prisma.invoice.findMany({
         where: {
           accountingMonth: { lte: currMonth },
           remainingDuePaise: { gt: 0 },
+          status: { notIn: ['DEACTIVATED', 'CANCELLED'] },
+          isDeactivatedInHistory: false,
           customer: { isDeleted: false },
         },
         include: { customer: { select: customerSummarySelect } },
@@ -311,6 +318,7 @@ router.get('/owner', requireAuth, requireRole('OWNER'), async (req: AuthedReques
       prisma.invoice.findMany({
         where: {
           accountingMonth: { lt: currMonth },
+          status: { not: 'CANCELLED' },
           customer: { isDeleted: false },
         },
         include: { customer: { select: customerSummarySelect } },
@@ -443,7 +451,13 @@ router.get('/owner', requireAuth, requireRole('OWNER'), async (req: AuthedReques
         (s, inv) => s + getInvoiceMetricsForService(inv, svc).billedPaise,
         0
       );
+      const currentMonthPendingPaise = svcInvoices.reduce(
+        (s, inv) => s + getInvoiceMetricsForService(inv, svc).remainingPaise,
+        0
+      );
+      const currentMonthPaidPaise = Math.max(0, billedPaise - currentMonthPendingPaise);
       const outstandingPaise = svcPendingList.reduce((s, r) => s + r.totalOutstandingPaise, 0);
+      const priorMonthsPendingPaise = Math.max(0, outstandingPaise - currentMonthPendingPaise);
       const collectedTodayPaise = svcTodayPayments.reduce(
         (s, p) => s + getPaymentAmountForService(p.amountPaise, p.customer, svc),
         0
@@ -471,6 +485,9 @@ router.get('/owner', requireAuth, requireRole('OWNER'), async (req: AuthedReques
         activeAmountPaise,
         inactiveAmountPaise,
         billedPaise,
+        currentMonthPaidPaise,
+        currentMonthPendingPaise,
+        priorMonthsPendingPaise,
         collectedThisMonthPaise,
         collectedTodayPaise,
         periodTotalPaise,
@@ -538,7 +555,13 @@ router.get('/owner', requireAuth, requireRole('OWNER'), async (req: AuthedReques
       (s, i) => s + getInvoiceMetricsForService(i, service).billedPaise,
       0
     );
+    const currentMonthPendingPaise = currInvoices.reduce(
+      (s, i) => s + getInvoiceMetricsForService(i, service).remainingPaise,
+      0
+    );
+    const currentMonthPaidPaise = Math.max(0, monthlyBillingValuePaise - currentMonthPendingPaise);
     const totalOutstandingPaise = cumulativePendingAll.reduce((s, r) => s + r.totalOutstandingPaise, 0);
+    const priorMonthsPendingPaise = Math.max(0, totalOutstandingPaise - currentMonthPendingPaise);
     const todaysCollectionsPaise = todayPayments.reduce(
       (s, p) => s + getPaymentAmountForService(p.amountPaise, p.customer, service),
       0
@@ -938,6 +961,9 @@ router.get('/owner', requireAuth, requireRole('OWNER'), async (req: AuthedReques
         activeAmountPaise,
         inactiveAmountPaise,
         monthlyBillingValuePaise,
+        currentMonthPaidPaise,
+        currentMonthPendingPaise,
+        priorMonthsPendingPaise,
         todaysCollectionsPaise,
         thisMonthCollectionsPaise,
         totalOutstandingPaise,
@@ -1029,11 +1055,14 @@ router.get('/worker', requireAuth, async (req: AuthedRequest, res) => {
           status: { in: ['CONFIRMED', 'FLAGGED'] },
         },
         include: { customer: { select: custSelect } },
+        orderBy: [{ paymentDate: 'desc' }, { id: 'desc' }],
       }),
       prisma.invoice.findMany({
         where: {
           accountingMonth: { lte: currMonth },
           remainingDuePaise: { gt: 0 },
+          status: { notIn: ['DEACTIVATED', 'CANCELLED'] },
+          isDeactivatedInHistory: false,
           customer: { isDeleted: false },
         },
         select: {
@@ -1176,6 +1205,8 @@ router.get('/worker', requireAuth, async (req: AuthedRequest, res) => {
       kpis: {
         totalCustomers: svcCustomers.length,
         activeCustomers: svcActive.length,
+        totalCableConnections: allCustomers.filter((c) => c.cableEnabled).length,
+        totalInternetConnections: allCustomers.filter((c) => c.internetEnabled).length,
         totalPlanAmountPaise,
         activeAmountPaise,
         totalOutstandingPaise,
@@ -1203,7 +1234,7 @@ router.get('/worker', requireAuth, async (req: AuthedRequest, res) => {
         verifiedBy: session?.verifiedBy || null,
         notes: session?.notes || null,
       },
-      recentCollections: todayPayments.slice(0, 12),
+      recentCollections: (todayPayments.length > 0 ? todayPayments : monthPayments).slice(0, 12),
     });
   } catch (err) {
     if (isDatabaseConnectionError(err)) {

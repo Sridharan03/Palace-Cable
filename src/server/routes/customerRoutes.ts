@@ -147,7 +147,10 @@ async function syncCurrentMonthInvoiceAndSubscriptionsTx(
   const currentBillPaise = cableChargePaise + internetChargePaise + inv.adjustmentPaise;
   const totalPayablePaise = openingBalancePaise + currentBillPaise;
   const remainingDuePaise = Math.max(0, totalPayablePaise - inv.paidAmountPaise - inv.creditAppliedPaise);
-  const invStatus = computeInvoiceStatus(remainingDuePaise, inv.paidAmountPaise, inv.creditAppliedPaise, inv.dueDate);
+  const invStatus =
+    !isActive && totalPayablePaise === 0 && inv.paidAmountPaise === 0 && inv.creditAppliedPaise === 0
+      ? 'DEACTIVATED'
+      : computeInvoiceStatus(remainingDuePaise, inv.paidAmountPaise, inv.creditAppliedPaise, inv.dueDate);
 
   await tx.invoice.update({
     where: { id: inv.id },
@@ -821,6 +824,8 @@ router.get('/', requireAuth, async (req, res) => {
             customerId: { in: customerIds },
             accountingMonth: { lte: currMonth },
             remainingDuePaise: { gt: 0 },
+            status: { notIn: ['DEACTIVATED', 'CANCELLED'] },
+            isDeactivatedInHistory: false,
           },
           orderBy: [{ accountingMonth: 'asc' }, { id: 'asc' }],
           select: {
@@ -850,23 +855,30 @@ router.get('/', requireAuth, async (req, res) => {
     const inv = c.invoices[0];
     const custUnpaid = unpaidByCust.get(c.id) || [];
     const creditPaise = c.credits.reduce((s, cr) => s + cr.remainingPaise, 0);
-    const monthlyBillPaise = (c.cableEnabled ? c.cableChargePaise : 0) + (c.internetEnabled ? c.internetChargePaise : 0);
-    const currentMonthDuePaise = inv ? inv.remainingDuePaise : monthlyBillPaise + c.openingBalancePaise;
+    const isActive = c.status === 'ACTIVE';
+    const planMonthlyPaise =
+      (c.cableEnabled ? c.cableChargePaise : 0) + (c.internetEnabled ? c.internetChargePaise : 0);
+    const monthlyBillPaise = isActive ? planMonthlyPaise : 0;
+    const invValidDue =
+      inv && inv.status !== 'DEACTIVATED' && inv.status !== 'CANCELLED' ? inv.remainingDuePaise : 0;
+    const fallbackUnbilledDue = isActive ? monthlyBillPaise + c.openingBalancePaise : 0;
+    const currentMonthDuePaise = inv ? invValidDue : fallbackUnbilledDue;
     const cumulativeOutstandingPaise =
       custUnpaid.length > 0
         ? custUnpaid.reduce((s, u) => s + u.remainingDuePaise, 0)
         : inv
-        ? inv.remainingDuePaise
-        : monthlyBillPaise + c.openingBalancePaise;
+        ? invValidDue
+        : fallbackUnbilledDue;
 
     const pendingMonthsList = buildPendingMonthsList(custUnpaid, {
-      monthlyBillPaise,
-      fallbackMonth: !inv && custUnpaid.length === 0 ? currMonth : undefined,
-      totalRemainingDuePaise: !inv && custUnpaid.length === 0 ? cumulativeOutstandingPaise : undefined,
+      monthlyBillPaise: monthlyBillPaise || planMonthlyPaise,
+      fallbackMonth: !inv && custUnpaid.length === 0 && fallbackUnbilledDue > 0 ? currMonth : undefined,
+      totalRemainingDuePaise:
+        !inv && custUnpaid.length === 0 && fallbackUnbilledDue > 0 ? cumulativeOutstandingPaise : undefined,
     });
 
     const paidAmountPaise = inv ? inv.paidAmountPaise : 0;
-    const totalPayablePaise = inv ? inv.totalPayablePaise : monthlyBillPaise + c.openingBalancePaise;
+    const totalPayablePaise = inv ? inv.totalPayablePaise : fallbackUnbilledDue;
     const prevPay = latestPayMap.get(c.id);
 
     return {
@@ -883,7 +895,9 @@ router.get('/', requireAuth, async (req, res) => {
       oldestUnpaidMonth: pendingMonthsList[0]?.accountingMonth ?? null,
       creditPaise,
       invoiceStatus:
-        pendingMonthsList.length > 1 && cumulativeOutstandingPaise > 0
+        !isActive && cumulativeOutstandingPaise === 0
+          ? 'DEACTIVATED'
+          : pendingMonthsList.length > 1 && cumulativeOutstandingPaise > 0
           ? 'OVERDUE'
           : inv?.status || (cumulativeOutstandingPaise === 0 ? 'PAID' : 'UNPAID'),
       previousPayment: prevPay

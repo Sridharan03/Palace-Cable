@@ -1,24 +1,37 @@
 import { Router } from 'express';
 import bcrypt from 'bcryptjs';
-import fs from 'fs';
 import multer from 'multer';
 import { z } from 'zod';
 import { getPrisma } from '../db.ts';
-import { requireAuth, requireRole, type AuthedRequest } from '../auth.ts';
+import {
+  BCRYPT_ROUNDS,
+  requireAuth,
+  requireRole,
+  validatePasswordStrength,
+  type AuthedRequest,
+} from '../auth.ts';
 import { createNotification, writeAuditLog } from '../audit.ts';
 import { getISTParts, istDateRangeToUTC, istMonthRangeToUTC, rupeesToPaise } from '../../shared/date.ts';
 import { approvePendingPaymentTx, flagOrCorrectOrVoidPaymentTx } from '../services/ledgerService.ts';
 import {
   createDatabaseBackup,
-  ensureBackupDir,
   exportAllTablesSnapshot,
   getBackupPayloadByFilename,
-  restoreFromBackupFile,
+  getExternalBackupStorageStatus,
+  previewBackupSnapshotJson,
+  restoreFromBackupBuffer,
   restoreFromBackupJson,
 } from '../services/backupService.ts';
+import {
+  inspectDatabaseIntegrity,
+  safeMigrateMissingRecords,
+} from '../services/dataIntegrityService.ts';
 
 const router = Router();
-const backupUpload = multer({ dest: ensureBackupDir(), limits: { fileSize: 100 * 1024 * 1024 } });
+const backupUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 100 * 1024 * 1024 },
+});
 
 // Notifications accessible to authenticated Owner or Worker (scoped by role/userId)
 router.get('/notifications', requireAuth, async (req: AuthedRequest, res) => {
@@ -39,10 +52,22 @@ router.get('/notifications', requireAuth, async (req: AuthedRequest, res) => {
   return res.json({ notifications, unreadCount });
 });
 
-router.post('/notifications/:id/read', requireAuth, async (req, res) => {
+router.post('/notifications/:id/read', requireAuth, async (req: AuthedRequest, res) => {
   const id = Number(req.params.id);
   const prisma = getPrisma();
-  await prisma.notification.update({ where: { id }, data: { isRead: true } }).catch(() => {});
+  const role = req.authUser!.role;
+  const userId = req.authUser!.id;
+  await prisma.notification
+    .updateMany({
+      where: {
+        id,
+        ...(role === 'OWNER'
+          ? { OR: [{ targetRole: 'OWNER' }, { targetRole: 'ALL' }, { userId }] }
+          : { OR: [{ userId }, { targetRole: 'ALL' }, { AND: [{ targetRole: 'WORKER' }, { userId: null }] }] }),
+      },
+      data: { isRead: true },
+    })
+    .catch(() => {});
   return res.json({ ok: true });
 });
 
@@ -478,6 +503,8 @@ router.get('/users', requireAuth, requireRole('OWNER'), async (_req, res) => {
       fullName: true,
       phone: true,
       isActive: true,
+      failedLoginAttempts: true,
+      lockedUntil: true,
       lastLoginAt: true,
       createdAt: true,
       role: { select: { name: true } },
@@ -489,7 +516,12 @@ router.get('/users', requireAuth, requireRole('OWNER'), async (_req, res) => {
 
 router.post('/users', requireAuth, requireRole('OWNER'), async (req: AuthedRequest, res) => {
   const schema = z.object({
-    username: z.string().trim().min(3),
+    username: z
+      .string()
+      .trim()
+      .min(3)
+      .max(40)
+      .regex(/^[a-zA-Z0-9._-]+$/, 'Username may only contain letters, numbers, dots, underscores, and hyphens'),
     email: z.string().trim().email(),
     fullName: z.string().trim().min(2),
     phone: z.string().trim().optional().nullable(),
@@ -498,6 +530,9 @@ router.post('/users', requireAuth, requireRole('OWNER'), async (req: AuthedReque
   });
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid user data' });
+
+  const strength = validatePasswordStrength(parsed.data.password);
+  if (!strength.ok) return res.status(400).json({ error: strength.error });
 
   const prisma = getPrisma();
   const d = parsed.data;
@@ -509,7 +544,7 @@ router.post('/users', requireAuth, requireRole('OWNER'), async (req: AuthedReque
   const roleRow = await prisma.role.findUnique({ where: { name: d.role } });
   if (!roleRow) return res.status(400).json({ error: 'Invalid role' });
 
-  const passwordHash = await bcrypt.hash(d.password, 10);
+  const passwordHash = await bcrypt.hash(d.password, BCRYPT_ROUNDS);
   const created = await prisma.user.create({
     data: {
       username: d.username.toLowerCase(),
@@ -562,7 +597,25 @@ router.put('/users/:id', requireAuth, requireRole('OWNER'), async (req: AuthedRe
   const updated = await prisma.user.update({
     where: { id },
     data: { fullName: parsed.data.fullName, phone: parsed.data.phone || null, isActive: parsed.data.isActive },
+    select: {
+      id: true,
+      username: true,
+      email: true,
+      fullName: true,
+      phone: true,
+      isActive: true,
+      failedLoginAttempts: true,
+      lockedUntil: true,
+      lastLoginAt: true,
+      createdAt: true,
+      role: { select: { name: true } },
+    },
   });
+
+  // Immediately revoke all active sessions if user was deactivated
+  if (!parsed.data.isActive) {
+    await prisma.session.deleteMany({ where: { userId: id } });
+  }
 
   await writeAuditLog({
     userId: req.authUser!.id,
@@ -574,7 +627,7 @@ router.put('/users/:id', requireAuth, requireRole('OWNER'), async (req: AuthedRe
     ipAddress: req.ip,
   });
 
-  return res.json({ user: updated });
+  return res.json({ user: { ...updated, role: updated.role.name } });
 });
 
 router.post('/users/:id/reset-password', requireAuth, requireRole('OWNER'), async (req: AuthedRequest, res) => {
@@ -583,8 +636,11 @@ router.post('/users/:id/reset-password', requireAuth, requireRole('OWNER'), asyn
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'Password must be at least 8 characters.' });
 
+  const strength = validatePasswordStrength(parsed.data.newPassword);
+  if (!strength.ok) return res.status(400).json({ error: strength.error });
+
   const prisma = getPrisma();
-  const hash = await bcrypt.hash(parsed.data.newPassword, 10);
+  const hash = await bcrypt.hash(parsed.data.newPassword, BCRYPT_ROUNDS);
   await prisma.$transaction([
     prisma.user.update({ where: { id }, data: { passwordHash: hash, failedLoginAttempts: 0, lockedUntil: null } }),
     prisma.session.deleteMany({ where: { userId: id } }),
@@ -599,7 +655,48 @@ router.post('/users/:id/reset-password', requireAuth, requireRole('OWNER'), asyn
     ipAddress: req.ip,
   });
 
-  return res.json({ message: 'User password updated successfully.' });
+  return res.json({ message: 'User password updated and active sessions signed out.' });
+});
+
+router.post('/users/:id/revoke-sessions', requireAuth, requireRole('OWNER'), async (req: AuthedRequest, res) => {
+  const id = Number(req.params.id);
+  const prisma = getPrisma();
+  await prisma.$transaction([
+    prisma.session.deleteMany({
+      where: id === req.authUser!.id ? { userId: id, id: { not: req.authUser!.sessionId } } : { userId: id },
+    }),
+    prisma.user.update({ where: { id }, data: { failedLoginAttempts: 0, lockedUntil: null } }),
+  ]);
+
+  await writeAuditLog({
+    userId: req.authUser!.id,
+    userRole: 'OWNER',
+    actionType: 'USER_SESSIONS_REVOKED',
+    entityType: 'User',
+    entityId: id,
+    ipAddress: req.ip,
+  });
+
+  return res.json({ message: 'Sessions revoked and account lock cleared.' });
+});
+
+// Neon Data Integrity & Safe Additive Migration (OWNER ONLY)
+router.get('/data-integrity', requireAuth, requireRole('OWNER'), async (_req, res) => {
+  try {
+    const report = await inspectDatabaseIntegrity();
+    return res.json({ report });
+  } catch (err) {
+    return res.status(500).json({ error: err instanceof Error ? err.message : 'Integrity check failed' });
+  }
+});
+
+router.post('/data-integrity/migrate-missing', requireAuth, requireRole('OWNER'), async (req: AuthedRequest, res) => {
+  try {
+    const result = await safeMigrateMissingRecords(req.authUser!.id, req.ip);
+    return res.json(result);
+  } catch (err) {
+    return res.status(500).json({ error: err instanceof Error ? err.message : 'Migration failed' });
+  }
 });
 
 // Backup & Restore (OWNER ONLY)
@@ -642,6 +739,7 @@ router.get('/backups', requireAuth, requireRole('OWNER'), async (_req, res) => {
   return res.json({
     backups,
     autoBackupSchedule: settings?.autoBackupSchedule || 'DAILY',
+    storageStatus: getExternalBackupStorageStatus(),
   });
 });
 
@@ -701,14 +799,23 @@ router.post('/backups/:filename/restore', requireAuth, requireRole('OWNER'), asy
   }
 });
 
+router.post('/backups/preview-restore', requireAuth, requireRole('OWNER'), backupUpload.single('file'), async (req: AuthedRequest, res) => {
+  try {
+    const rawJson = req.file ? req.file.buffer.toString('utf8') : typeof req.body?.rawJson === 'string' ? req.body.rawJson : '';
+    if (!rawJson) return res.status(400).json({ error: 'Please upload a valid .json snapshot backup file.' });
+    const preview = await previewBackupSnapshotJson(rawJson);
+    return res.json({ preview });
+  } catch (err) {
+    return res.status(400).json({ error: err instanceof Error ? err.message : 'Snapshot validation failed' });
+  }
+});
+
 router.post('/backups/upload-restore', requireAuth, requireRole('OWNER'), backupUpload.single('file'), async (req: AuthedRequest, res) => {
   if (!req.file) return res.status(400).json({ error: 'Please upload a valid .json snapshot backup file' });
   try {
-    const result = await restoreFromBackupFile(req.file.path, req.authUser!.id, req.file.originalname);
-    fs.unlinkSync(req.file.path);
+    const result = await restoreFromBackupBuffer(req.file.buffer, req.authUser!.id, req.file.originalname);
     return res.json(result);
   } catch (err) {
-    if (fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path);
     return res.status(400).json({ error: err instanceof Error ? err.message : 'Restore failed' });
   }
 });

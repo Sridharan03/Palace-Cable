@@ -193,15 +193,27 @@ export const CustomersPage: React.FC<{
         header: isCableOnly ? 'Cable Charge' : isInternetOnly ? 'Internet Charge' : 'Monthly Bill',
         cell: ({ row }) => {
           const c = row.original;
+          const isActive = c.status === 'ACTIVE';
           const displayAmount = isCableOnly
             ? c.cableChargePaise
             : isInternetOnly
             ? c.internetChargePaise
-            : c.monthlyBillPaise;
+            : isActive
+            ? c.monthlyBillPaise
+            : (c.cableEnabled ? c.cableChargePaise : 0) + (c.internetEnabled ? c.internetChargePaise : 0);
           return (
-            <span className="font-mono font-semibold text-slate-900 tabular-nums">
-              {formatINR(displayAmount)}
-            </span>
+            <div>
+              <span
+                className={`font-mono font-semibold tabular-nums ${
+                  isActive ? 'text-slate-900' : 'text-slate-400 line-through'
+                }`}
+              >
+                {formatINR(displayAmount)}
+              </span>
+              {!isActive && (
+                <div className="text-[10px] font-medium text-slate-500">Not billed ({c.status.toLowerCase()})</div>
+              )}
+            </div>
           );
         },
       },

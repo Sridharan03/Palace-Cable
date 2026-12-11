@@ -466,6 +466,8 @@ function interpretHistoricalCell(params: {
   rawAmountCol: string;
   matchedCustomer: CandidateCustomer | null;
   serviceType: HistoricalServiceType;
+  isSparseMonth?: boolean;
+  deactivatedInEarlierMonth?: boolean;
 }): {
   collectorTag: 'B' | 'N' | null;
   collectorName: 'Balaji' | 'Nitheesh' | null;
@@ -477,9 +479,18 @@ function interpretHistoricalCell(params: {
   needsManualReview: boolean;
   reviewReason: string | null;
   isDeactivated: boolean;
+  shouldSkipByDefault: boolean;
   notes: string | null;
 } {
-  const { rawMonthValue, rawPaymentCode, rawAmountCol, matchedCustomer, serviceType } = params;
+  const {
+    rawMonthValue,
+    rawPaymentCode,
+    rawAmountCol,
+    matchedCustomer,
+    serviceType,
+    isSparseMonth = false,
+    deactivatedInEarlierMonth = false,
+  } = params;
   const val = String(rawMonthValue || '').trim();
   const valUpper = val.toUpperCase();
   const collector = resolveCollector(rawPaymentCode, rawAmountCol, val);
@@ -489,15 +500,25 @@ function interpretHistoricalCell(params: {
       ? matchedCustomer.cableChargePaise
       : matchedCustomer.internetChargePaise
     : 0;
+  const customerIsInactive =
+    matchedCustomer?.status === 'DISCONNECTED' || matchedCustomer?.status === 'INACTIVE';
 
   const extraNote =
     rawAmountCol && parsePositiveRupeesToPaise(rawAmountCol) === null && !['P', 'PAID', 'DA'].includes(rawAmountCol.trim().toUpperCase())
       ? `Sheet note: ${rawAmountCol.trim()}`
       : null;
 
-  // 1. DA => Deactivated (NOT a payment; also applies if row Amount column itself is marked DA and month cell is blank)
+  // 1. DA => Deactivated (also carry forward DA across subsequent blank months and respect already-DISCONNECTED/INACTIVE customers on blank cells)
   const amountColUpper = rawAmountCol.trim().toUpperCase();
-  if (valUpper === 'DA' || valUpper === 'DEACTIVATED' || (val === '' && (amountColUpper === 'DA' || amountColUpper === 'DEACTIVATED'))) {
+  if (
+    valUpper === 'DA' ||
+    valUpper === 'DEACTIVATED' ||
+    (val === '' &&
+      (amountColUpper === 'DA' ||
+        amountColUpper === 'DEACTIVATED' ||
+        deactivatedInEarlierMonth ||
+        customerIsInactive))
+  ) {
     return {
       collectorTag: collector.collectorTag,
       collectorName: collector.collectorName,
@@ -509,12 +530,36 @@ function interpretHistoricalCell(params: {
       needsManualReview: false,
       reviewReason: null,
       isDeactivated: true,
-      notes: extraNote || 'Deactivated customer (DA) in historical sheet — not a payment',
+      shouldSkipByDefault: false,
+      notes:
+        extraNote ||
+        (deactivatedInEarlierMonth || customerIsInactive
+          ? 'Inactive/deactivated customer — blank month carried as DA (₹0 due)'
+          : 'Deactivated customer (DA) in historical sheet — not a payment'),
     };
   }
 
-  // 2. Blank => Unpaid (never a zero payment!)
+  // 2. Blank => In sparse/unentered months (<25% populated), auto-skip blank cells so unrecorded months never fabricate huge fake pending balances.
   if (val === '') {
+    if (isSparseMonth) {
+      return {
+        collectorTag: collector.collectorTag,
+        collectorName: collector.collectorName,
+        interpretedStatus: 'NEEDS_REVIEW',
+        amountSource: 'SPARSE_MONTH_BLANK_SKIPPED',
+        originalBillPaise: 0,
+        paidAmountPaise: 0,
+        remainingDuePaise: 0,
+        needsManualReview: false,
+        reviewReason: null,
+        isDeactivated: false,
+        shouldSkipByDefault: true,
+        notes:
+          extraNote ||
+          'Blank cell in partially-recorded month (<25% entries recorded) — auto-skipped to avoid false pending balance',
+      };
+    }
+
     const establishedPaise =
       customerChargePaise > 0
         ? customerChargePaise
@@ -536,6 +581,7 @@ function interpretHistoricalCell(params: {
           ? 'Blank cell (Unpaid), but customer monthly charge is ₹0 / missing — Amount requires manual review'
           : 'Blank cell (Unpaid), and customer is unmatched with no numeric Amount — requires manual review',
         isDeactivated: false,
+        shouldSkipByDefault: false,
         notes: extraNote,
       };
     }
@@ -551,6 +597,7 @@ function interpretHistoricalCell(params: {
       needsManualReview: false,
       reviewReason: null,
       isDeactivated: false,
+      shouldSkipByDefault: false,
       notes: extraNote,
     };
   }
@@ -569,6 +616,7 @@ function interpretHistoricalCell(params: {
         needsManualReview: false,
         reviewReason: null,
         isDeactivated: false,
+        shouldSkipByDefault: false,
         notes: extraNote,
       };
     }
@@ -585,6 +633,7 @@ function interpretHistoricalCell(params: {
         needsManualReview: false,
         reviewReason: null,
         isDeactivated: false,
+        shouldSkipByDefault: false,
         notes: 'Existing customer monthly charge – fallback',
       };
     }
@@ -600,6 +649,7 @@ function interpretHistoricalCell(params: {
       needsManualReview: true,
       reviewReason: 'Amount requires manual review (marked Paid/P without numeric amount or positive customer charge)',
       isDeactivated: false,
+      shouldSkipByDefault: false,
       notes: 'Amount requires manual review',
     };
   }
@@ -619,6 +669,7 @@ function interpretHistoricalCell(params: {
         needsManualReview: true,
         reviewReason: 'Zero numeric cell ("0") recorded — verify whether unpaid or waived',
         isDeactivated: false,
+        shouldSkipByDefault: false,
         notes: extraNote,
       };
     }
@@ -630,8 +681,11 @@ function interpretHistoricalCell(params: {
         ? customerChargePaise
         : numericPaise;
 
-    // If cell payment is less than reference bill, preserve remaining balance; otherwise cell amount is the full billed+paid charge
-    const originalBillPaise = numericPaise < referenceBill ? referenceBill : numericPaise;
+    // If the recorded payment matches the customer's current monthly rate (rate revision, e.g. ₹320 -> ₹300),
+    // treat it as a full payment with ₹0 remaining due rather than fabricating a phantom partial balance.
+    const matchesCurrentCustomerRate = customerChargePaise > 0 && numericPaise === customerChargePaise;
+    const originalBillPaise =
+      matchesCurrentCustomerRate || numericPaise >= referenceBill ? numericPaise : referenceBill;
     const paidAmountPaise = numericPaise;
     const remainingDuePaise = Math.max(0, originalBillPaise - paidAmountPaise);
 
@@ -646,6 +700,7 @@ function interpretHistoricalCell(params: {
       needsManualReview: false,
       reviewReason: null,
       isDeactivated: false,
+      shouldSkipByDefault: false,
       notes: extraNote,
     };
   }
@@ -662,6 +717,7 @@ function interpretHistoricalCell(params: {
     needsManualReview: true,
     reviewReason: `Unclear monthly value "${val}"${collector.collectorName ? ` (collector: ${collector.collectorName})` : ''} without confirmed Paid status or numeric amount — requires manual review`,
     isDeactivated: false,
+    shouldSkipByDefault: false,
     notes: extraNote,
   };
 }
@@ -712,6 +768,24 @@ export async function createHistoricalPreviewFromGrid(params: {
     existingInvoices.map((inv) => `${inv.customerId}:${inv.accountingMonth}:${inv.serviceScope}`)
   );
 
+  // Detect sparse/unentered historical months (<25% non-blank entries across parsed rows)
+  // so blank cells in unentered months never fabricate blanket unpaid pending balances.
+  const monthCellStats = new Map<string, { total: number; filled: number }>();
+  for (const row of parsed.rows) {
+    for (const cell of row.cells) {
+      const stat = monthCellStats.get(cell.accountingMonth) || { total: 0, filled: 0 };
+      stat.total += 1;
+      if (String(cell.rawValue || '').trim().length > 0) stat.filled += 1;
+      monthCellStats.set(cell.accountingMonth, stat);
+    }
+  }
+  const sparseMonths = new Set<string>();
+  for (const [m, stat] of monthCellStats.entries()) {
+    if (stat.total >= 5 && stat.filled / stat.total < 0.25) {
+      sparseMonths.add(m);
+    }
+  }
+
   const seenBatchCustMonths = new Set<string>();
   const batchCode = `HIST-${params.serviceType.slice(0, 3)}-${Date.now()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
 
@@ -734,14 +808,25 @@ export async function createHistoricalPreviewFromGrid(params: {
     else if (match.matchStatus === 'DUPLICATE_CANDIDATE') duplicateRowSet.add(row.rowNumber);
     else unmatchedRowSet.add(row.rowNumber);
 
-    for (const cell of row.cells) {
+    let deactivatedInEarlierMonth = false;
+    const chronologicalCells = [...row.cells].sort((a, b) => a.accountingMonth.localeCompare(b.accountingMonth));
+
+    for (const cell of chronologicalCells) {
       const interp = interpretHistoricalCell({
         rawMonthValue: cell.rawValue,
         rawPaymentCode: row.paymentCode,
         rawAmountCol: row.amountCol,
         matchedCustomer: match.matchedCustomer,
         serviceType: params.serviceType,
+        isSparseMonth: sparseMonths.has(cell.accountingMonth),
+        deactivatedInEarlierMonth,
       });
+
+      if (interp.isDeactivated) {
+        deactivatedInEarlierMonth = true;
+      } else if (interp.interpretedStatus === 'PAID') {
+        deactivatedInEarlierMonth = false;
+      }
 
       const custId = match.matchedCustomer?.id ?? null;
       let existingBillConflict = false;
@@ -767,13 +852,14 @@ export async function createHistoricalPreviewFromGrid(params: {
         }
       }
 
-      if (interp.interpretedStatus === 'PAID') paidCellsCount++;
-      else if (interp.interpretedStatus === 'UNPAID') unpaidCellsCount++;
-      else if (interp.interpretedStatus === 'DEACTIVATED') deactivatedCount++;
-
-      if (needsManualReview) manualReviewCount++;
-      if (interp.amountSource === 'CUSTOMER_MONTHLY_FALLBACK') fallbackAmountCount++;
-      totalOutstandingPaise += interp.remainingDuePaise;
+      if (!interp.shouldSkipByDefault) {
+        if (interp.interpretedStatus === 'PAID') paidCellsCount++;
+        else if (interp.interpretedStatus === 'UNPAID') unpaidCellsCount++;
+        else if (interp.interpretedStatus === 'DEACTIVATED') deactivatedCount++;
+        if (needsManualReview) manualReviewCount++;
+        if (interp.amountSource === 'CUSTOMER_MONTHLY_FALLBACK') fallbackAmountCount++;
+        totalOutstandingPaise += interp.remainingDuePaise;
+      }
 
       entryRows.push({
         batchId: 0, // filled below
@@ -817,7 +903,7 @@ export async function createHistoricalPreviewFromGrid(params: {
         reviewReason,
         isDeactivated: interp.isDeactivated,
         existingBillConflict,
-        skipImport: false,
+        skipImport: interp.shouldSkipByDefault,
         importOutcome: 'PENDING',
         notes: conflictNote,
       });
@@ -923,12 +1009,14 @@ async function recalculateBatchCountersTx(tx: Prisma.TransactionClient, batchId:
     else if (e.matchStatus === 'DUPLICATE_CANDIDATE') dupRows.add(e.rowNumber);
     else unmatchedRows.add(e.rowNumber);
 
-    if (e.interpretedStatus === 'PAID') paidCellsCount++;
-    else if (e.interpretedStatus === 'UNPAID') unpaidCellsCount++;
-    else if (e.interpretedStatus === 'DEACTIVATED') deactivatedCount++;
-    if (e.needsManualReview && !e.skipImport) manualReviewCount++;
-    if (e.amountSource === 'CUSTOMER_MONTHLY_FALLBACK') fallbackAmountCount++;
-    if (!e.skipImport) totalOutstandingPaise += e.remainingDuePaise;
+    if (!e.skipImport) {
+      if (e.interpretedStatus === 'PAID') paidCellsCount++;
+      else if (e.interpretedStatus === 'UNPAID') unpaidCellsCount++;
+      else if (e.interpretedStatus === 'DEACTIVATED') deactivatedCount++;
+      if (e.needsManualReview) manualReviewCount++;
+      if (e.amountSource === 'CUSTOMER_MONTHLY_FALLBACK') fallbackAmountCount++;
+      totalOutstandingPaise += e.remainingDuePaise;
+    }
   }
 
   return tx.historicalImportBatch.update({
@@ -1721,6 +1809,8 @@ export async function getHistoricalReportsData(filters?: {
     prisma.invoice.findMany({
       where: {
         remainingDuePaise: { gt: 0 },
+        status: { notIn: ['DEACTIVATED', 'CANCELLED'] },
+        isDeactivatedInHistory: false,
         customer: { isDeleted: false },
       },
       include: {
@@ -1817,6 +1907,7 @@ export async function getHistoricalReportsData(filters?: {
   >();
 
   for (const inv of filteredInvoices) {
+    if (inv.status === 'CANCELLED') continue;
     const key = `${inv.accountingMonth}:${inv.historicalServiceType || inv.serviceScope}`;
     const existing = monthMap.get(key) || {
       accountingMonth: inv.accountingMonth,

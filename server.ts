@@ -48,6 +48,7 @@ import calendarRoutes from './src/server/routes/calendarRoutes.ts';
 import historicalImportRoutes from './src/server/routes/historicalImportRoutes.ts';
 import { catchUpMonthlyCycle, startMonthlyCycleScheduler } from './src/server/services/monthlyResetService.ts';
 import { startAutomaticBackupScheduler } from './src/server/services/backupService.ts';
+import { runStartupSafeBillingReconciliation } from './src/server/services/reconciliationService.ts';
 import {
   getGoogleSheetsConfigStatus,
   reconcileGoogleSheetsOnStartup,
@@ -186,9 +187,14 @@ async function startServer() {
   app.use(express.urlencoded({ extended: true }));
 
   // Basic security headers & CSRF origin check on /api mutations
-  app.use((_req, res, next) => {
+  app.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    const proto = String(req.headers['x-forwarded-proto'] || '').toLowerCase();
+    if (isProduction && (req.secure || proto.includes('https'))) {
+      res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    }
     next();
   });
 
@@ -372,15 +378,26 @@ async function startServer() {
       `CableNet Manager server running on http://0.0.0.0:${PORT} (Database: ${dbLabel})`
     );
     if (databaseReady) {
-      void catchUpMonthlyCycle().catch((err) => {
-        console.error('[Monthly Cycle] Startup catch-up error:', err);
-      });
+      void (async () => {
+        try {
+          await catchUpMonthlyCycle();
+        } catch (err) {
+          console.error('[Monthly Cycle] Startup catch-up error:', err);
+        }
+        try {
+          await runStartupSafeBillingReconciliation();
+        } catch (err) {
+          console.error('[Billing Reconciliation] Startup reconciliation error:', err);
+        }
+        try {
+          await reconcileGoogleSheetsOnStartup();
+        } catch (err) {
+          console.error('[GoogleSheets] Startup reconciliation error:', err);
+        }
+      })();
       startMonthlyCycleScheduler();
       startAutomaticBackupScheduler();
       startGoogleSheetsSyncWorker();
-      void reconcileGoogleSheetsOnStartup().catch((err) => {
-        console.error('[GoogleSheets] Startup reconciliation error:', err);
-      });
     }
   });
 }

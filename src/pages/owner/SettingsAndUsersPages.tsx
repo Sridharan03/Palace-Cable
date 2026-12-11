@@ -180,6 +180,8 @@ interface UserRow {
   phone: string | null;
   role: 'OWNER' | 'WORKER';
   isActive: boolean;
+  failedLoginAttempts?: number;
+  lockedUntil?: string | null;
   lastLoginAt: string | null;
 }
 
@@ -240,9 +242,21 @@ export const UserManagementPage: React.FC = () => {
       });
       setResetTarget(null);
       setNewPassword('');
-      setMsg(`Password reset for ${resetTarget.fullName}.`);
+      setMsg(`Password reset and active sessions cleared for ${resetTarget.fullName}.`);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Reset failed');
+    }
+  };
+
+  const handleRevokeSessions = async (u: UserRow) => {
+    setError('');
+    setMsg('');
+    try {
+      await apiFetch(`/api/admin/users/${u.id}/revoke-sessions`, { method: 'POST', body: JSON.stringify({}) });
+      setMsg(`Signed out active devices and cleared any login lock for ${u.fullName}.`);
+      load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to revoke sessions');
     }
   };
 
@@ -324,6 +338,13 @@ export const UserManagementPage: React.FC = () => {
                     >
                       <KeyRound className="w-3 h-3" />
                       Reset Password
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleRevokeSessions(u)}
+                      className="px-2.5 py-1 border border-slate-300 rounded hover:bg-slate-50 cursor-pointer"
+                    >
+                      Sign Out / Unlock
                     </button>
                     <button
                       type="button"
@@ -451,6 +472,38 @@ interface RecoveryPreviewData {
 export const BackupRestorePage: React.FC = () => {
   const [backups, setBackups] = useState<BackupRow[]>([]);
   const [autoBackupSchedule, setAutoBackupSchedule] = useState<string>('DAILY');
+  const [storageStatus, setStorageStatus] = useState<{
+    postgresSnapshotStore: boolean;
+    ephemeralRenderDiskDisabled: boolean;
+    googleDrive: { configured: boolean; folderConfigured: boolean };
+    s3Compatible: { configured: boolean; bucket: string | null; region: string | null };
+  } | null>(null);
+  const [integrityReport, setIntegrityReport] = useState<{
+    provider: string;
+    persistent: boolean;
+    counts: {
+      customers: number;
+      activeCustomers: number;
+      cableCustomers: number;
+      internetCustomers: number;
+      payments: number;
+      confirmedPayments: number;
+      invoices: number;
+      monthlyClosings: number;
+    };
+    financials: { totalConfirmedCollectedPaise: number; totalOutstandingPaise: number };
+    datasetVerification: {
+      expectedCableDatasetCount: number;
+      missingCableRecordsCount: number;
+      expectedInternetDatasetCount: number;
+      missingInternetRecordsCount: number;
+    };
+    integrityChecks: {
+      activeCustomersMissingCurrentMonthInvoice: number;
+      allChecksPassed: boolean;
+    };
+  } | null>(null);
+  const [migratingMissing, setMigratingMissing] = useState(false);
   const [sheetsStatus, setSheetsStatus] = useState<GoogleSheetsStatusResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -466,13 +519,25 @@ export const BackupRestorePage: React.FC = () => {
   const load = async () => {
     setLoading(true);
     try {
-      const [backupRes, sheetsRes] = await Promise.all([
-        apiFetch<{ backups: BackupRow[]; autoBackupSchedule?: string }>('/api/admin/backups'),
+      const [backupRes, sheetsRes, integrityRes] = await Promise.all([
+        apiFetch<{
+          backups: BackupRow[];
+          autoBackupSchedule?: string;
+          storageStatus?: {
+            postgresSnapshotStore: boolean;
+            ephemeralRenderDiskDisabled: boolean;
+            googleDrive: { configured: boolean; folderConfigured: boolean };
+            s3Compatible: { configured: boolean; bucket: string | null; region: string | null };
+          };
+        }>('/api/admin/backups'),
         apiFetch<GoogleSheetsStatusResponse>('/api/admin/google-sheets/status').catch(() => null),
+        apiFetch<{ report: typeof integrityReport }>('/api/admin/data-integrity').catch(() => null),
       ]);
       setBackups(backupRes.backups);
       if (backupRes.autoBackupSchedule) setAutoBackupSchedule(backupRes.autoBackupSchedule);
+      if (backupRes.storageStatus) setStorageStatus(backupRes.storageStatus);
       if (sheetsRes) setSheetsStatus(sheetsRes);
+      if (integrityRes?.report) setIntegrityReport(integrityRes.report);
     } finally {
       setLoading(false);
     }
@@ -491,6 +556,27 @@ export const BackupRestorePage: React.FC = () => {
     }
   };
 
+  const handleSafeMigrateMissing = async () => {
+    setMigratingMissing(true);
+    setError('');
+    setMsg('');
+    try {
+      const res = await apiFetch<{
+        insertedCableCount: number;
+        insertedInternetCount: number;
+        generatedInvoicesCount: number;
+      }>('/api/admin/data-integrity/migrate-missing', { method: 'POST', body: JSON.stringify({}) });
+      setMsg(
+        `Safe additive migration complete: added ${res.insertedCableCount} Cable customer(s), ${res.insertedInternetCount} Internet customer(s), and ${res.generatedInvoicesCount} missing current-month invoice(s). Zero existing records were modified.`
+      );
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Migration failed');
+    } finally {
+      setMigratingMissing(false);
+    }
+  };
+
   const handleTestSheetsConnection = async () => {
     setSheetsBusy('test');
     setSheetsMsg('');
@@ -504,7 +590,7 @@ export const BackupRestorePage: React.FC = () => {
       const createdMsg =
         res.createdTabs.length > 0
           ? ` Created missing tabs: ${res.createdTabs.join(', ')}.`
-          : ' All 6 required backup tabs already exist.';
+          : ' All 13 required business backup tabs already exist.';
       setSheetsMsg(`Connected to "${res.spreadsheetTitle}".${createdMsg}`);
       await refreshSheetsOnly();
     } catch (err) {
@@ -701,7 +787,7 @@ export const BackupRestorePage: React.FC = () => {
               className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer disabled:opacity-50"
             >
               <Wrench className="w-3.5 h-3.5" />
-              <span>{sheetsBusy === 'test' ? 'Testing...' : 'Test & Ensure 6 Tabs'}</span>
+              <span>{sheetsBusy === 'test' ? 'Testing...' : 'Test & Ensure 13 Tabs'}</span>
             </button>
             <button
               type="button"
@@ -1063,6 +1149,86 @@ export const BackupRestorePage: React.FC = () => {
 
         {msg && <div className="rounded-lg bg-emerald-50 border border-emerald-200 p-3 text-xs text-emerald-800">{msg}</div>}
         {error && <div className="rounded-lg bg-red-50 border border-red-200 p-3 text-xs text-red-700">{error}</div>}
+
+        {/* Off-site Storage Readiness & Neon Integrity Audit */}
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          {storageStatus && (
+            <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-2 text-xs">
+              <div className="flex items-center justify-between">
+                <h3 className="font-semibold text-slate-900">Independent Backup Storage Targets</h3>
+                <span className="text-[11px] font-medium text-emerald-700">Render temp disk disabled</span>
+              </div>
+              <div className="grid grid-cols-2 gap-2 pt-1">
+                <div className="rounded-lg bg-slate-50 border border-slate-200 px-3 py-2">
+                  <p className="text-slate-500">PostgreSQL Snapshots</p>
+                  <p className="font-semibold text-emerald-700 mt-0.5">Active (Latest 14)</p>
+                </div>
+                <div className="rounded-lg bg-slate-50 border border-slate-200 px-3 py-2">
+                  <p className="text-slate-500">Google Sheets Ledger</p>
+                  <p className={`font-semibold mt-0.5 ${cfg?.configured ? 'text-emerald-700' : 'text-amber-700'}`}>
+                    {cfg?.configured ? 'Active (13 Tabs)' : 'Env Vars Needed'}
+                  </p>
+                </div>
+                <div className="rounded-lg bg-slate-50 border border-slate-200 px-3 py-2">
+                  <p className="text-slate-500">Google Drive Off-Site</p>
+                  <p className={`font-semibold mt-0.5 ${storageStatus.googleDrive.configured ? 'text-emerald-700' : 'text-slate-600'}`}>
+                    {storageStatus.googleDrive.configured ? 'Connected' : 'Optional (Set Folder ID)'}
+                  </p>
+                </div>
+                <div className="rounded-lg bg-slate-50 border border-slate-200 px-3 py-2">
+                  <p className="text-slate-500">S3 / Cloudflare R2</p>
+                  <p className={`font-semibold mt-0.5 ${storageStatus.s3Compatible.configured ? 'text-emerald-700' : 'text-slate-600'}`}>
+                    {storageStatus.s3Compatible.configured ? `Bucket: ${storageStatus.s3Compatible.bucket}` : 'Optional (Set S3 Env)'}
+                  </p>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {integrityReport && (
+            <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-2 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="font-semibold text-slate-900">PostgreSQL Record Verification ({integrityReport.provider})</h3>
+                <span className={`font-semibold ${integrityReport.integrityChecks.allChecksPassed ? 'text-emerald-700' : 'text-amber-700'}`}>
+                  {integrityReport.integrityChecks.allChecksPassed ? 'All Verified' : 'Missing Records Found'}
+                </span>
+              </div>
+              <div className="grid grid-cols-3 gap-2 pt-1 font-mono">
+                <div className="rounded-lg bg-slate-50 border border-slate-200 px-2.5 py-2">
+                  <p className="font-sans text-[11px] text-slate-500">Customers</p>
+                  <p className="font-bold text-slate-900">{integrityReport.counts.customers}</p>
+                </div>
+                <div className="rounded-lg bg-slate-50 border border-slate-200 px-2.5 py-2">
+                  <p className="font-sans text-[11px] text-slate-500">Payments</p>
+                  <p className="font-bold text-slate-900">{integrityReport.counts.confirmedPayments}</p>
+                </div>
+                <div className="rounded-lg bg-slate-50 border border-slate-200 px-2.5 py-2">
+                  <p className="font-sans text-[11px] text-slate-500">Collected</p>
+                  <p className="font-bold text-emerald-700">{formatINR(integrityReport.financials.totalConfirmedCollectedPaise)}</p>
+                </div>
+              </div>
+              {(integrityReport.datasetVerification.missingCableRecordsCount > 0 ||
+                integrityReport.datasetVerification.missingInternetRecordsCount > 0 ||
+                integrityReport.integrityChecks.activeCustomersMissingCurrentMonthInvoice > 0) && (
+                <div className="pt-1 flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-amber-800">
+                    Missing: {integrityReport.datasetVerification.missingCableRecordsCount} Cable,{' '}
+                    {integrityReport.datasetVerification.missingInternetRecordsCount} Internet,{' '}
+                    {integrityReport.integrityChecks.activeCustomersMissingCurrentMonthInvoice} current invoices
+                  </span>
+                  <button
+                    type="button"
+                    disabled={migratingMissing}
+                    onClick={handleSafeMigrateMissing}
+                    className="px-3 py-1.5 text-xs font-semibold text-white bg-amber-600 rounded-lg hover:bg-amber-700 cursor-pointer disabled:opacity-50"
+                  >
+                    {migratingMissing ? 'Migrating...' : 'Safely Add Missing Records'}
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
 
         <div className="bg-white border border-slate-200 rounded-xl overflow-x-auto">
           <table className="w-full text-left text-xs">

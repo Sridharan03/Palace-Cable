@@ -1,35 +1,31 @@
-import React, { useEffect, useState } from 'react';
+import React, { useState } from 'react';
 import {
   AlertCircle,
-  Bell,
-  CalendarCheck,
-  History,
-  Home,
   IndianRupee,
+  LayoutDashboard,
   LogOut,
   Menu,
-  MessageSquare,
-  Search,
-  Sparkles,
-  User,
+  Users,
   X,
 } from 'lucide-react';
 import { BrandLogo } from '../../components/BrandLogo.tsx';
-import { PWAInstallButton } from '../../components/PWAInstallButton.tsx';
 import { useAuth } from '../../context/AuthContext.tsx';
-import { apiFetch } from '../../lib/api.ts';
+import { formatDateDDMMYYYY, getISTParts } from '../../shared/date.ts';
 
-export const WORKER_NAV_ITEMS = [
-  { path: '/worker/dashboard', label: 'Worker Dashboard', Icon: Home },
-  { path: '/worker/pending', label: 'Monthly Pending', Icon: AlertCircle },
-  { path: '/worker/collect', label: 'Record Collection', Icon: IndianRupee },
-  { path: '/worker/search', label: 'Customer Search', Icon: Search },
-  { path: '/worker/whatsapp', label: 'WhatsApp Pending', Icon: MessageSquare },
-  { path: '/worker/today', label: "Today's Collections", Icon: CalendarCheck },
-  { path: '/worker/history', label: 'Payment History', Icon: History },
-  { path: '/worker/notifications', label: 'Notifications', Icon: Bell },
-  { path: '/worker/profile', label: 'My Profile', Icon: User },
-];
+export const WORKER_MAIN_NAV = [
+  { path: '/worker/dashboard', label: 'Dashboard', Icon: LayoutDashboard },
+  { path: '/worker/search', label: 'Customers', Icon: Users },
+  { path: '/worker/collect', label: 'Collect Payment', Icon: IndianRupee },
+  { path: '/worker/pending', label: 'Pending', Icon: AlertCircle },
+] as const;
+
+function getWorkerActiveLabel(currentPath: string): string {
+  if (currentPath.startsWith('/worker/search') || currentPath.startsWith('/worker/customers')) return 'Customers';
+  if (currentPath.startsWith('/worker/collect')) return 'Collect Payment';
+  if (currentPath.startsWith('/worker/pending')) return 'Pending';
+  if (currentPath.startsWith('/worker/receipt')) return 'Payment Receipt';
+  return 'Dashboard';
+}
 
 export const WorkerLayout: React.FC<{
   currentPath: string;
@@ -38,35 +34,51 @@ export const WorkerLayout: React.FC<{
 }> = ({ currentPath, onNavigate, children }) => {
   const { user, business, logout } = useAuth();
   const [drawerOpen, setDrawerOpen] = useState(false);
-  const [unreadCount, setUnreadCount] = useState(0);
+  const ist = getISTParts();
 
-  useEffect(() => {
-    apiFetch<{ unreadCount: number }>('/api/admin/notifications')
-      .then((r) => setUnreadCount(r.unreadCount))
-      .catch(() => {});
-  }, [currentPath]);
+  const activeLabel = getWorkerActiveLabel(currentPath);
 
-  const activeLabel = WORKER_NAV_ITEMS.find((i) => currentPath.startsWith(i.path))?.label || 'Field Collection';
+  const isNavActive = (path: string) => {
+    if (path === '/worker/dashboard') return currentPath === '/worker/dashboard' || currentPath === '/worker';
+    if (path === '/worker/search') {
+      return currentPath.startsWith('/worker/search') || currentPath.startsWith('/worker/customers');
+    }
+    return currentPath.startsWith(path);
+  };
 
   const renderSidebarContent = () => (
-    <div className="flex flex-col h-full bg-slate-900 text-slate-200 w-64">
-      <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between">
-        <div className="flex items-center gap-2.5 min-w-0">
-          <BrandLogo size={30} dark />
+    <div className="flex flex-col h-full bg-white border-r border-slate-200 w-60">
+      <div className="px-5 h-14 border-b border-slate-200 flex items-center justify-between">
+        <button
+          type="button"
+          onClick={() => {
+            onNavigate('/worker/dashboard');
+            setDrawerOpen(false);
+          }}
+          className="flex items-center gap-2.5 min-w-0 cursor-pointer text-left"
+        >
+          <BrandLogo size={28} />
           <div className="min-w-0">
-            <p className="text-sm font-bold text-white truncate">{business?.businessName || 'CableNet Manager'}</p>
-            <p className="text-[11px] text-slate-400">Field Worker Portal</p>
+            <p className="text-sm font-bold text-slate-900 truncate">
+              {business?.businessName || 'CableNet Manager'}
+            </p>
+            <p className="text-[11px] text-slate-500">Field Worker</p>
           </div>
-        </div>
-        <button type="button" onClick={() => setDrawerOpen(false)} className="lg:hidden text-slate-400 hover:text-white p-1">
+        </button>
+        <button
+          type="button"
+          onClick={() => setDrawerOpen(false)}
+          className="lg:hidden text-slate-400 hover:text-slate-700 p-1 cursor-pointer"
+          aria-label="Close navigation"
+        >
           <X className="w-5 h-5" />
         </button>
       </div>
 
-      <nav className="flex-1 overflow-y-auto px-3 py-4 space-y-1">
-        {WORKER_NAV_ITEMS.map((item) => {
+      <nav className="flex-1 px-3 py-4 space-y-1">
+        {WORKER_MAIN_NAV.map((item) => {
           const Icon = item.Icon;
-          const active = currentPath.startsWith(item.path);
+          const active = isNavActive(item.path);
           return (
             <button
               key={item.path}
@@ -75,31 +87,28 @@ export const WorkerLayout: React.FC<{
                 onNavigate(item.path);
                 setDrawerOpen(false);
               }}
-              className={`w-full min-h-[44px] flex items-center justify-between px-3 py-2.5 rounded-xl text-sm font-medium transition-colors cursor-pointer ${
-                active ? 'bg-blue-700 text-white' : 'text-slate-300 hover:bg-slate-800 hover:text-white'
+              className={`w-full min-h-[44px] flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                active
+                  ? 'bg-blue-700 text-white'
+                  : 'text-slate-700 hover:bg-slate-100 hover:text-slate-900'
               }`}
             >
-              <span className="flex items-center gap-3">
-                <Icon className="w-4 h-4 shrink-0" />
-                <span>{item.label}</span>
-              </span>
-              {item.path === '/worker/notifications' && unreadCount > 0 && (
-                <span className="font-mono text-xs font-bold text-amber-300">{unreadCount}</span>
-              )}
+              <Icon className="w-4 h-4 shrink-0" />
+              <span>{item.label}</span>
             </button>
           );
         })}
       </nav>
 
-      <div className="p-4 border-t border-slate-800 flex items-center justify-between gap-2">
+      <div className="p-4 border-t border-slate-200 flex items-center justify-between gap-2">
         <div className="min-w-0">
-          <p className="text-xs font-semibold text-white truncate">{user?.fullName}</p>
-          <p className="text-[11px] text-slate-400 truncate">@{user?.username}</p>
+          <p className="text-xs font-semibold text-slate-900 truncate">{user?.fullName}</p>
+          <p className="text-[11px] text-slate-500 truncate">Worker Account</p>
         </div>
         <button
           type="button"
           onClick={logout}
-          className="p-2 text-slate-400 hover:text-white hover:bg-slate-800 rounded-lg cursor-pointer"
+          className="p-2 text-slate-500 hover:text-slate-900 hover:bg-slate-100 rounded-lg cursor-pointer shrink-0"
           title="Sign Out"
         >
           <LogOut className="w-4 h-4" />
@@ -111,68 +120,66 @@ export const WorkerLayout: React.FC<{
   return (
     <div className="min-h-screen bg-slate-50 flex">
       {/* Desktop Sidebar */}
-      <aside className="no-print hidden lg:block shrink-0">{renderSidebarContent()}</aside>
+      <aside className="no-print hidden lg:block shrink-0 sticky top-0 h-screen">
+        {renderSidebarContent()}
+      </aside>
 
       {/* Mobile Drawer */}
       {drawerOpen && (
         <div className="no-print fixed inset-0 z-50 lg:hidden flex">
-          <div className="fixed inset-0 bg-slate-900/50" onClick={() => setDrawerOpen(false)} />
-          <div className="relative z-10">{renderSidebarContent()}</div>
+          <div className="fixed inset-0 bg-slate-900/40" onClick={() => setDrawerOpen(false)} />
+          <div className="relative z-10 h-full">{renderSidebarContent()}</div>
         </div>
       )}
 
-      <div className="flex-1 min-w-0 flex flex-col pb-20 lg:pb-0">
-        {/* Compact Top Bar (<= 52px) */}
-        <header className="no-print sticky top-0 z-30 bg-white/95 backdrop-blur-md border-b border-slate-200 px-4 h-[52px] flex items-center justify-between gap-3">
+      <div className="flex-1 min-w-0 flex flex-col pb-16 lg:pb-0">
+        <header className="no-print sticky top-0 z-30 bg-white border-b border-slate-200 px-4 sm:px-6 h-14 flex items-center justify-between gap-3">
           <div className="flex items-center gap-2.5 min-w-0">
             <button
               type="button"
               onClick={() => setDrawerOpen(true)}
-              className="lg:hidden min-w-[40px] min-h-[40px] flex items-center justify-center text-slate-700 rounded-lg hover:bg-slate-100 cursor-pointer"
+              className="lg:hidden p-2 text-slate-600 hover:text-slate-900 rounded-lg border border-slate-200 cursor-pointer shrink-0"
               aria-label="Open menu"
             >
-              <Menu className="w-5 h-5" />
+              <Menu className="w-4 h-4" />
             </button>
             <span className="text-sm font-bold text-slate-900 truncate">{activeLabel}</span>
+            <span className="hidden sm:inline text-slate-300">/</span>
+            <span className="hidden sm:inline text-xs text-slate-500 font-mono whitespace-nowrap">
+              {formatDateDDMMYYYY(new Date())} ({ist.yearMonth})
+            </span>
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
+            {!currentPath.startsWith('/worker/collect') && (
+              <button
+                type="button"
+                onClick={() => onNavigate('/worker/collect')}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <IndianRupee className="w-3.5 h-3.5" />
+                Collect Payment
+              </button>
+            )}
             <button
               type="button"
-              onClick={() => window.dispatchEvent(new CustomEvent('cablenet:open-ai'))}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold text-blue-700 bg-blue-50 border border-blue-200 rounded-lg hover:bg-blue-100 cursor-pointer whitespace-nowrap"
+              onClick={logout}
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 border border-slate-200 rounded-lg hover:bg-slate-50 cursor-pointer whitespace-nowrap shrink-0"
             >
-              <Sparkles className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">AI</span>
-            </button>
-            <PWAInstallButton compact />
-            <button
-              type="button"
-              onClick={() => onNavigate('/worker/notifications')}
-              className="relative min-w-[40px] min-h-[40px] flex items-center justify-center text-slate-700 rounded-lg hover:bg-slate-100 cursor-pointer"
-              aria-label="Notifications"
-            >
-              <Bell className="w-4 h-4" />
-              {unreadCount > 0 && (
-                <span className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-red-600" />
-              )}
+              <LogOut className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Sign Out</span>
             </button>
           </div>
         </header>
 
-        <main className="flex-1 p-4 sm:p-6 max-w-6xl w-full mx-auto">{children}</main>
+        <main className="flex-1 p-4 sm:p-6 max-w-5xl w-full mx-auto">{children}</main>
 
-        {/* Mobile Bottom 5-Tab Thumb Bar */}
-        <nav className="no-print lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 backdrop-blur-md border-t border-slate-200 grid grid-cols-5 h-16">
-          {[
-            { path: '/worker/dashboard', label: 'Home', Icon: Home },
-            { path: '/worker/pending', label: 'Pending', Icon: AlertCircle },
-            { path: '/worker/collect', label: 'Collect', Icon: IndianRupee },
-            { path: '/worker/search', label: 'Search', Icon: Search },
-            { path: '/worker/today', label: 'Today', Icon: CalendarCheck },
-          ].map((tab) => {
+        {/* Mobile Bottom 4-Tab Bar */}
+        <nav className="no-print lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-white border-t border-slate-200 grid grid-cols-4 h-16">
+          {WORKER_MAIN_NAV.map((tab) => {
             const Icon = tab.Icon;
-            const active = currentPath.startsWith(tab.path);
+            const active = isNavActive(tab.path);
+            const shortLabel = tab.label === 'Collect Payment' ? 'Collect' : tab.label;
             return (
               <button
                 key={tab.path}
@@ -183,7 +190,7 @@ export const WorkerLayout: React.FC<{
                 }`}
               >
                 <Icon className="w-5 h-5" />
-                <span className="text-[11px]">{tab.label}</span>
+                <span className="text-[11px]">{shortLabel}</span>
               </button>
             );
           })}

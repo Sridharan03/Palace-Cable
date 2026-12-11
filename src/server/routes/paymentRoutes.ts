@@ -20,11 +20,13 @@ import {
   rejectPaymentReversalTx,
   requestPaymentReversalTx,
 } from '../services/ledgerService.ts';
+import { syncPaymentImmediatelyWithFallback } from '../services/googleSheetsService.ts';
 
 const router = Router();
 
 const createPaymentSchema = z.object({
   customerId: z.number().int().positive(),
+  serviceType: z.enum(['CABLE', 'INTERNET', 'BOTH']).optional(),
   amountRupees: z.number().positive('Amount must be greater than ₹0'),
   method: z.enum(['CASH', 'UPI']),
   upiReference: z.string().trim().optional().nullable(),
@@ -513,6 +515,16 @@ router.post('/', requireAuth, async (req: AuthedRequest, res) => {
       }
     }
 
+    const cleanRemarks = d.remarks?.trim() || null;
+    const serviceTag =
+      d.serviceType && d.serviceType !== 'BOTH'
+        ? `[${d.serviceType === 'CABLE' ? 'Cable' : 'Internet'}]`
+        : null;
+    const finalRemarks =
+      serviceTag && cleanRemarks && !cleanRemarks.includes(serviceTag)
+        ? `${serviceTag} ${cleanRemarks}`
+        : cleanRemarks || (serviceTag ? `${serviceTag} payment` : null);
+
     const result = await recordPaymentTx({
       customerId: d.customerId,
       collectedById: req.authUser!.id,
@@ -522,13 +534,36 @@ router.post('/', requireAuth, async (req: AuthedRequest, res) => {
       method: d.method,
       upiReference: d.upiReference,
       paymentDate: parsedDate,
-      remarks: d.remarks,
+      remarks: finalRemarks,
       idempotencyKey: d.idempotencyKey,
       requiresApproval: Boolean(d.requiresApproval),
       ipAddress: req.ip,
     });
 
-    return res.status(result.duplicate ? 200 : 201).json(result);
+    const updatedBalance = result.payment
+      ? await getCustomerCurrentBalance(result.payment.customerId, result.payment.accountingMonth)
+      : null;
+
+    const sheetsSync =
+      !result.duplicate && result.payment
+        ? await syncPaymentImmediatelyWithFallback(result.payment.id)
+        : null;
+
+    return res.status(result.duplicate ? 200 : 201).json({
+      ...result,
+      updatedBalance: updatedBalance
+        ? {
+            remainingDuePaise: updatedBalance.remainingDuePaise,
+            pendingMonthsCount: updatedBalance.pendingMonthsCount,
+            creditBalancePaise: updatedBalance.creditBalancePaise,
+            status:
+              updatedBalance.remainingDuePaise <= 0
+                ? 'PAID'
+                : 'PARTIAL',
+          }
+        : null,
+      sheetsSync,
+    });
   } catch (err) {
     return res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to record payment' });
   }

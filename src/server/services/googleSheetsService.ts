@@ -11,9 +11,15 @@ export const GOOGLE_SHEET_TABS = [
   'Customer Master',
   'Monthly Billing History',
   'Payment History',
+  'Daily Collections',
   'Monthly Summary',
+  'Monthly Closings',
   'Pending Customers',
   'Payment Reversals',
+  'Adjustments & Credits',
+  'Service Plans',
+  'Business & Staff',
+  'Audit Trail',
   'Backup Log',
 ] as const;
 
@@ -49,8 +55,22 @@ function normalizePrivateKey(raw?: string): string {
   return key.replace(/\\n/g, '\n').trim();
 }
 
+export function extractGoogleSpreadsheetId(raw?: string): string {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return '';
+  const urlMatch = trimmed.match(/\/spreadsheets\/d\/([a-zA-Z0-9-_]+)/);
+  if (urlMatch && urlMatch[1]) {
+    return urlMatch[1].trim();
+  }
+  const idParamMatch = trimmed.match(/[?&]id=([a-zA-Z0-9-_]+)/);
+  if (idParamMatch && idParamMatch[1]) {
+    return idParamMatch[1].trim();
+  }
+  return trimmed.replace(/^["']|["']$/g, '').trim();
+}
+
 function getEnvCredentials() {
-  const spreadsheetId = (process.env.GOOGLE_SHEETS_SPREADSHEET_ID || '').trim();
+  const spreadsheetId = extractGoogleSpreadsheetId(process.env.GOOGLE_SHEETS_SPREADSHEET_ID);
   let clientEmail = (process.env.GOOGLE_SERVICE_ACCOUNT_EMAIL || '').trim();
   let privateKey = normalizePrivateKey(process.env.GOOGLE_PRIVATE_KEY);
   let authMethod: 'ENV_VARS' | 'CREDENTIALS_FILE' | 'NONE' =
@@ -208,7 +228,7 @@ export async function readHistoricalGoogleSheet(params: {
   spreadsheetId: string;
   sheetTabName?: string;
 }): Promise<HistoricalSheetReadResult> {
-  const cleanId = String(params.spreadsheetId || '').trim();
+  const cleanId = extractGoogleSpreadsheetId(params.spreadsheetId);
   if (!cleanId) {
     throw new Error('Google Spreadsheet ID is required.');
   }
@@ -433,6 +453,12 @@ const HEADERS: Record<GoogleSheetTabName, string[]> = {
     'Last Payment Date (IST)',
     'Next Payment Due Date (IST)',
     'Last Synced (IST)',
+    'Set-Top Box No',
+    'Cable Connection No',
+    'Internet Username',
+    'Internet Plan',
+    'Assigned Worker',
+    'Remarks',
   ],
   'Monthly Billing History': [
     'Invoice ID',
@@ -459,15 +485,20 @@ const HEADERS: Record<GoogleSheetTabName, string[]> = {
     'Customer Code',
     'Customer Name',
     'Payment Date (IST)',
-    'Accounting Month',
-    'Amount (INR)',
+    'Billing Month',
+    'Amount Paid (INR)',
     'Payment Method',
     'UPI Reference',
     'Payment Status',
-    'Collected By Worker',
+    'Entered By',
     'Created Date (IST)',
     'Cancellation / Reversal Status',
     'Cancellation / Reversal Reason',
+    'Mobile Number',
+    'Service Type',
+    'Remaining Balance (INR)',
+    'Entered By Role',
+    'Remarks',
   ],
   'Monthly Summary': [
     'Accounting Month (YYYY-MM)',
@@ -516,6 +547,83 @@ const HEADERS: Record<GoogleSheetTabName, string[]> = {
     'Reviewed By',
     'Event Date (IST)',
   ],
+  'Daily Collections': [
+    'Session Key',
+    'Collection Date (IST)',
+    'Worker ID',
+    'Worker Name',
+    'Cash Total (INR)',
+    'UPI Total (INR)',
+    'Total Collected (INR)',
+    'Transaction Count',
+    'Session Status',
+    'Submitted At (IST)',
+    'Verified By',
+    'Verified At (IST)',
+    'Notes',
+  ],
+  'Monthly Closings': [
+    'Accounting Month',
+    'Closing Status',
+    'Total Customers',
+    'Active Customers',
+    'Cable Connections',
+    'Internet Connections',
+    'Opening Outstanding (INR)',
+    'Monthly Billing (INR)',
+    'Adjustments (INR)',
+    'Cash Collected (INR)',
+    'UPI Collected (INR)',
+    'Total Collections (INR)',
+    'Credits Applied (INR)',
+    'Closing Outstanding (INR)',
+    'Approved By',
+    'Finalized At (IST)',
+  ],
+  'Adjustments & Credits': [
+    'Record Key',
+    'Category',
+    'Customer ID',
+    'Customer Code',
+    'Customer Name',
+    'Accounting Month',
+    'Type / Status',
+    'Amount (INR)',
+    'Remaining Credit (INR)',
+    'Reason / Notes',
+    'Created By',
+    'Event Date (IST)',
+  ],
+  'Service Plans': [
+    'Plan ID',
+    'Service Type',
+    'Plan Name',
+    'Speed',
+    'Monthly Price (INR)',
+    'Active',
+    'Description',
+    'Updated At (IST)',
+  ],
+  'Business & Staff': [
+    'Record Key',
+    'Section',
+    'Name / Setting',
+    'Identifier / Value',
+    'Role / Scope',
+    'Contact / Details',
+    'Status',
+    'Last Updated / Login (IST)',
+  ],
+  'Audit Trail': [
+    'Event ID',
+    'Timestamp (IST)',
+    'User Role',
+    'Actor',
+    'Action Type',
+    'Entity Type',
+    'Entity ID',
+    'Reason',
+  ],
   'Backup Log': [
     'Log ID',
     'Timestamp (IST)',
@@ -559,11 +667,14 @@ export async function ensureRequiredTabsExist(gw?: SheetsGateway): Promise<{
     await gateway.addSheets(missingTabs);
   }
 
-  // Ensure row 1 header exists on each tab (never overwriting non-empty data)
+  // Ensure row 1 header exists (and extends if new trailing columns were added) without overwriting data
   for (const tab of GOOGLE_SHEET_TABS) {
     const existingHeader = await gateway.getValues(`${quoteTab(tab)}!A1:Z1`);
     const firstRow = existingHeader[0] || [];
-    if (firstRow.length === 0 || firstRow.every((cell) => cell.trim() === '')) {
+    if (
+      firstRow.length < HEADERS[tab].length ||
+      firstRow.every((cell) => cell.trim() === '')
+    ) {
       await gateway.updateValues(`${quoteTab(tab)}!A1`, [HEADERS[tab]]);
     }
   }
@@ -577,7 +688,7 @@ export async function ensureRequiredTabsExist(gw?: SheetsGateway): Promise<{
 
 async function syncCustomerMasterRows(gw: SheetsGateway, customerIds?: number[]): Promise<number> {
   const prisma = getPrisma();
-  const existingRows = await gw.getValues(`${quoteTab('Customer Master')}!A1:Q`);
+  const existingRows = await gw.getValues(`${quoteTab('Customer Master')}!A1:W`);
   const rowMap = new Map<string, { rowNum: number; values: string[] }>();
   for (let i = 1; i < existingRows.length; i++) {
     const idKey = String(existingRows[i][0] || '').trim();
@@ -591,6 +702,9 @@ async function syncCustomerMasterRows(gw: SheetsGateway, customerIds?: number[])
       isDeleted: false,
       ...(customerIds && customerIds.length > 0 ? { id: { in: customerIds } } : {}),
     },
+    include: {
+      assignedWorker: { select: { fullName: true } },
+    },
     orderBy: { id: 'asc' },
   });
 
@@ -600,8 +714,6 @@ async function syncCustomerMasterRows(gw: SheetsGateway, customerIds?: number[])
 
   for (const c of customers) {
     const existing = rowMap.get(String(c.id));
-    // Protect against accidentally overwriting valid positive monthly charges in sheet with 0
-    // if an anomalous zero were ever encountered on an enabled service
     let cablePaise = c.cableChargePaise;
     let internetPaise = c.internetChargePaise;
     if (existing) {
@@ -636,13 +748,21 @@ async function syncCustomerMasterRows(gw: SheetsGateway, customerIds?: number[])
       c.lastPaymentDate ? formatDateDDMMYYYY(c.lastPaymentDate) : '—',
       c.nextPaymentDueDate ? formatDateDDMMYYYY(c.nextPaymentDueDate) : '—',
       syncedAt,
+      c.setTopBoxNo || '',
+      c.cableConnectionNo || '',
+      c.internetUsername || '',
+      c.internetPlanName || '',
+      c.assignedWorker?.fullName || '',
+      c.remarks || '',
     ];
 
     if (existing) {
-      // Compare excluding column Q (timestamp) so unchanged rows aren't rewritten unnecessarily
-      if (!rowsEqual(existing.values.slice(0, 16), row.slice(0, 16))) {
+      // Compare excluding column Q (timestamp index 16)
+      const existingComparable = [...existing.values.slice(0, 16), ...existing.values.slice(17, 23)];
+      const nextComparable = [...row.slice(0, 16), ...row.slice(17, 23)];
+      if (!rowsEqual(existingComparable, nextComparable)) {
         updates.push({
-          range: `${quoteTab('Customer Master')}!A${existing.rowNum}:Q${existing.rowNum}`,
+          range: `${quoteTab('Customer Master')}!A${existing.rowNum}:W${existing.rowNum}`,
           values: [row],
         });
       }
@@ -652,7 +772,7 @@ async function syncCustomerMasterRows(gw: SheetsGateway, customerIds?: number[])
   }
 
   await gw.batchUpdateValues(updates);
-  await gw.appendValues(`${quoteTab('Customer Master')}!A:Q`, appends);
+  await gw.appendValues(`${quoteTab('Customer Master')}!A:W`, appends);
 
   return updates.length + appends.length;
 }
@@ -751,24 +871,67 @@ async function syncMonthlyBillingHistoryRows(
 
 async function syncPaymentHistoryRows(gw: SheetsGateway, paymentIds?: number[]): Promise<number> {
   const prisma = getPrisma();
-  const existingRows = await gw.getValues(`${quoteTab('Payment History')}!A1:P`);
-  const rowMap = new Map<string, { rowNum: number; values: string[] }>();
+  const currMonth = getISTParts().yearMonth;
+  const existingRows = await gw.getValues(`${quoteTab('Payment History')}!A1:U`);
+  const rowByPaymentId = new Map<string, { rowNum: number; values: string[] }>();
+  const rowByTxnId = new Map<string, { rowNum: number; values: string[] }>();
+  const rowByReceipt = new Map<string, { rowNum: number; values: string[] }>();
   for (let i = 1; i < existingRows.length; i++) {
     const idKey = String(existingRows[i][0] || '').trim();
-    if (idKey) {
-      rowMap.set(idKey, { rowNum: i + 1, values: existingRows[i] });
-    }
+    const txnKey = String(existingRows[i][1] || '').trim();
+    const rcpKey = String(existingRows[i][2] || '').trim();
+    const entry = { rowNum: i + 1, values: existingRows[i] };
+    if (idKey) rowByPaymentId.set(idKey, entry);
+    if (txnKey) rowByTxnId.set(txnKey, entry);
+    if (rcpKey) rowByReceipt.set(rcpKey, entry);
   }
 
   const payments = await prisma.payment.findMany({
     where: paymentIds && paymentIds.length > 0 ? { id: { in: paymentIds } } : undefined,
     include: {
-      customer: { select: { id: true, customerCode: true, name: true } },
-      collectedBy: { select: { fullName: true } },
+      customer: {
+        select: {
+          id: true,
+          customerCode: true,
+          name: true,
+          mobile: true,
+          cableEnabled: true,
+          internetEnabled: true,
+        },
+      },
+      collectedBy: {
+        select: {
+          fullName: true,
+          role: { select: { name: true } },
+        },
+      },
       reversals: { orderBy: { createdAt: 'desc' }, take: 1 },
     },
     orderBy: { id: 'asc' },
   });
+
+  const targetCustomerIds = Array.from(new Set(payments.map((p) => p.customerId)));
+  const unpaidInvoices =
+    targetCustomerIds.length > 0
+      ? await prisma.invoice.findMany({
+          where: {
+            customerId: { in: targetCustomerIds },
+            accountingMonth: { lte: currMonth },
+            remainingDuePaise: { gt: 0 },
+            status: { notIn: ['DEACTIVATED', 'CANCELLED'] },
+            isDeactivatedInHistory: false,
+          },
+          select: { customerId: true, remainingDuePaise: true },
+        })
+      : [];
+
+  const remainingByCustomer = new Map<number, number>();
+  for (const inv of unpaidInvoices) {
+    remainingByCustomer.set(
+      inv.customerId,
+      (remainingByCustomer.get(inv.customerId) || 0) + inv.remainingDuePaise
+    );
+  }
 
   const updates: Array<{ range: string; values: SheetCellValue[][] }> = [];
   const appends: SheetCellValue[][] = [];
@@ -776,6 +939,21 @@ async function syncPaymentHistoryRows(gw: SheetsGateway, paymentIds?: number[]):
   for (const p of payments) {
     const latestRev = p.reversals[0];
     const reasonText = p.reversalReason || p.cancelReason || latestRev?.reason || p.flagReason || '';
+    const custRemainingPaise = remainingByCustomer.get(p.customerId) || 0;
+    const serviceTypeLabel =
+      p.customer.cableEnabled && p.customer.internetEnabled
+        ? 'Cable + Internet'
+        : p.customer.internetEnabled
+        ? 'Internet'
+        : 'Cable';
+    const paymentStatusLabel =
+      p.status === 'CONFIRMED' || p.status === 'FLAGGED'
+        ? custRemainingPaise > 0
+          ? 'PARTIAL'
+          : 'PAID'
+        : p.status;
+    const enteredByRole = p.collectedBy?.role?.name || 'STAFF';
+
     const row: SheetCellValue[] = [
       String(p.id),
       p.transactionId,
@@ -788,18 +966,26 @@ async function syncPaymentHistoryRows(gw: SheetsGateway, paymentIds?: number[]):
       paiseToInrNumber(p.amountPaise),
       p.method,
       p.upiReference || '',
-      p.status,
+      paymentStatusLabel,
       p.collectedBy?.fullName || '',
       formatDateTimeIST(p.createdAt),
       p.reversalStatus || 'NONE',
       reasonText,
+      p.customer.mobile || '',
+      serviceTypeLabel,
+      paiseToInrNumber(custRemainingPaise),
+      enteredByRole,
+      p.remarks || '',
     ];
 
-    const existing = rowMap.get(String(p.id));
+    const existing =
+      rowByPaymentId.get(String(p.id)) ||
+      rowByTxnId.get(p.transactionId) ||
+      rowByReceipt.get(p.receiptNumber);
     if (existing) {
       if (!rowsEqual(existing.values, row)) {
         updates.push({
-          range: `${quoteTab('Payment History')}!A${existing.rowNum}:P${existing.rowNum}`,
+          range: `${quoteTab('Payment History')}!A${existing.rowNum}:U${existing.rowNum}`,
           values: [row],
         });
       }
@@ -809,7 +995,7 @@ async function syncPaymentHistoryRows(gw: SheetsGateway, paymentIds?: number[]):
   }
 
   await gw.batchUpdateValues(updates);
-  await gw.appendValues(`${quoteTab('Payment History')}!A:P`, appends);
+  await gw.appendValues(`${quoteTab('Payment History')}!A:U`, appends);
 
   return updates.length + appends.length;
 }
@@ -870,6 +1056,8 @@ async function syncMonthlySummaryRows(gw: SheetsGateway, targetMonths?: string[]
         where: {
           accountingMonth: { lte: month },
           remainingDuePaise: { gt: 0 },
+          status: { notIn: ['DEACTIVATED', 'CANCELLED'] },
+          isDeactivatedInHistory: false,
           customer: { isDeleted: false },
         },
         select: { customerId: true, remainingDuePaise: true },
@@ -965,6 +1153,8 @@ async function syncPendingCustomersTab(gw: SheetsGateway): Promise<number> {
     where: {
       accountingMonth: { lte: currMonth },
       remainingDuePaise: { gt: 0 },
+      status: { notIn: ['DEACTIVATED', 'CANCELLED'] },
+      isDeactivatedInHistory: false,
       customer: { isDeleted: false },
     },
     include: { customer: true },
@@ -1164,6 +1354,377 @@ async function syncPaymentReversalsRows(gw: SheetsGateway): Promise<number> {
   return updates.length + appends.length;
 }
 
+async function syncDailyCollectionsRows(gw: SheetsGateway): Promise<number> {
+  const prisma = getPrisma();
+  const existingRows = await gw.getValues(`${quoteTab('Daily Collections')}!A1:M`);
+  const rowMap = new Map<string, { rowNum: number; values: string[] }>();
+  for (let i = 1; i < existingRows.length; i++) {
+    const key = String(existingRows[i][0] || '').trim();
+    if (key) rowMap.set(key, { rowNum: i + 1, values: existingRows[i] });
+  }
+
+  const sessions = await prisma.collectionSession.findMany({
+    include: {
+      worker: { select: { id: true, fullName: true } },
+      verifiedBy: { select: { fullName: true } },
+    },
+    orderBy: [{ sessionDate: 'asc' }, { workerId: 'asc' }],
+  });
+
+  const updates: Array<{ range: string; values: SheetCellValue[][] }> = [];
+  const appends: SheetCellValue[][] = [];
+
+  for (const s of sessions) {
+    const key = `SESS-${s.id}`;
+    const totalPaise = s.cashTotalPaise + s.upiTotalPaise;
+    const row: SheetCellValue[] = [
+      key,
+      s.sessionDate,
+      String(s.workerId),
+      s.worker?.fullName || '',
+      paiseToInrNumber(s.cashTotalPaise),
+      paiseToInrNumber(s.upiTotalPaise),
+      paiseToInrNumber(totalPaise),
+      s.transactionCount,
+      s.status,
+      s.submittedAt ? formatDateTimeIST(s.submittedAt) : '—',
+      s.verifiedBy?.fullName || '—',
+      s.verifiedAt ? formatDateTimeIST(s.verifiedAt) : '—',
+      s.notes || '',
+    ];
+    const existing = rowMap.get(key);
+    if (existing) {
+      if (!rowsEqual(existing.values, row)) {
+        updates.push({
+          range: `${quoteTab('Daily Collections')}!A${existing.rowNum}:M${existing.rowNum}`,
+          values: [row],
+        });
+      }
+    } else {
+      appends.push(row);
+    }
+  }
+
+  await gw.batchUpdateValues(updates);
+  await gw.appendValues(`${quoteTab('Daily Collections')}!A:M`, appends);
+  return updates.length + appends.length;
+}
+
+async function syncMonthlyClosingsRows(gw: SheetsGateway): Promise<number> {
+  const prisma = getPrisma();
+  const existingRows = await gw.getValues(`${quoteTab('Monthly Closings')}!A1:P`);
+  const rowMap = new Map<string, { rowNum: number; values: string[] }>();
+  for (let i = 1; i < existingRows.length; i++) {
+    const key = String(existingRows[i][0] || '').trim();
+    if (key) rowMap.set(key, { rowNum: i + 1, values: existingRows[i] });
+  }
+
+  const closings = await prisma.monthlyClosing.findMany({
+    include: { approvedBy: { select: { fullName: true } } },
+    orderBy: { accountingMonth: 'asc' },
+  });
+
+  const updates: Array<{ range: string; values: SheetCellValue[][] }> = [];
+  const appends: SheetCellValue[][] = [];
+
+  for (const mc of closings) {
+    const row: SheetCellValue[] = [
+      mc.accountingMonth,
+      mc.status,
+      mc.totalCustomers,
+      mc.activeCustomers,
+      mc.cableConnections,
+      mc.internetConnections,
+      paiseToInrNumber(mc.totalOpeningPaise),
+      paiseToInrNumber(mc.totalMonthlyBillingPaise),
+      paiseToInrNumber(mc.totalAdjustmentsPaise),
+      paiseToInrNumber(mc.totalCashPaise),
+      paiseToInrNumber(mc.totalUpiPaise),
+      paiseToInrNumber(mc.totalCollectionsPaise),
+      paiseToInrNumber(mc.totalCreditPaise),
+      paiseToInrNumber(mc.totalClosingOutstandingPaise),
+      mc.approvedBy?.fullName || '—',
+      mc.finalizedAt ? formatDateTimeIST(mc.finalizedAt) : '—',
+    ];
+    const existing = rowMap.get(mc.accountingMonth);
+    if (existing) {
+      if (!rowsEqual(existing.values, row)) {
+        updates.push({
+          range: `${quoteTab('Monthly Closings')}!A${existing.rowNum}:P${existing.rowNum}`,
+          values: [row],
+        });
+      }
+    } else {
+      appends.push(row);
+    }
+  }
+
+  await gw.batchUpdateValues(updates);
+  await gw.appendValues(`${quoteTab('Monthly Closings')}!A:P`, appends);
+  return updates.length + appends.length;
+}
+
+async function syncAdjustmentsAndCreditsRows(gw: SheetsGateway): Promise<number> {
+  const prisma = getPrisma();
+  const existingRows = await gw.getValues(`${quoteTab('Adjustments & Credits')}!A1:L`);
+  const rowMap = new Map<string, { rowNum: number; values: string[] }>();
+  for (let i = 1; i < existingRows.length; i++) {
+    const key = String(existingRows[i][0] || '').trim();
+    if (key) rowMap.set(key, { rowNum: i + 1, values: existingRows[i] });
+  }
+
+  const [adjustments, credits, corrections] = await Promise.all([
+    prisma.accountAdjustment.findMany({
+      include: {
+        customer: { select: { id: true, customerCode: true, name: true } },
+        createdBy: { select: { fullName: true } },
+      },
+      orderBy: { id: 'asc' },
+    }),
+    prisma.customerCredit.findMany({
+      include: {
+        customer: { select: { id: true, customerCode: true, name: true } },
+      },
+      orderBy: { id: 'asc' },
+    }),
+    prisma.correctionRequest.findMany({
+      include: {
+        payment: { include: { customer: { select: { id: true, customerCode: true, name: true } } } },
+        requestedBy: { select: { fullName: true } },
+        reviewedBy: { select: { fullName: true } },
+      },
+      orderBy: { id: 'asc' },
+    }),
+  ]);
+
+  const updates: Array<{ range: string; values: SheetCellValue[][] }> = [];
+  const appends: SheetCellValue[][] = [];
+
+  const upsertRow = (key: string, row: SheetCellValue[]) => {
+    const existing = rowMap.get(key);
+    if (existing) {
+      if (!rowsEqual(existing.values, row)) {
+        updates.push({
+          range: `${quoteTab('Adjustments & Credits')}!A${existing.rowNum}:L${existing.rowNum}`,
+          values: [row],
+        });
+      }
+    } else {
+      appends.push(row);
+    }
+  };
+
+  for (const a of adjustments) {
+    const key = `ADJ-${a.id}`;
+    upsertRow(key, [
+      key,
+      'ADJUSTMENT',
+      String(a.customerId),
+      a.customer?.customerCode || '',
+      a.customer?.name || '',
+      a.accountingMonth,
+      a.adjustmentType,
+      paiseToInrNumber(a.amountPaise),
+      0,
+      a.reason,
+      a.createdBy?.fullName || '',
+      formatDateTimeIST(a.createdAt),
+    ]);
+  }
+
+  for (const c of credits) {
+    const key = `CRD-${c.id}`;
+    upsertRow(key, [
+      key,
+      'CUSTOMER_CREDIT',
+      String(c.customerId),
+      c.customer?.customerCode || '',
+      c.customer?.name || '',
+      getISTParts(c.createdAt).yearMonth,
+      c.remainingPaise > 0 ? 'AVAILABLE' : 'CONSUMED',
+      paiseToInrNumber(c.amountPaise),
+      paiseToInrNumber(c.remainingPaise),
+      c.reason || '',
+      'SYSTEM',
+      formatDateTimeIST(c.createdAt),
+    ]);
+  }
+
+  for (const cr of corrections) {
+    const key = `COR-${cr.id}`;
+    upsertRow(key, [
+      key,
+      'CORRECTION_REQUEST',
+      String(cr.payment?.customerId || ''),
+      cr.payment?.customer?.customerCode || '',
+      cr.payment?.customer?.name || '',
+      cr.payment?.accountingMonth || '',
+      cr.status,
+      paiseToInrNumber(cr.requestedAmountPaise ?? cr.payment?.amountPaise ?? 0),
+      0,
+      `${cr.reason}${cr.reviewNote ? ` | Review: ${cr.reviewNote}` : ''}`,
+      cr.reviewedBy?.fullName || cr.requestedBy?.fullName || '',
+      formatDateTimeIST(cr.reviewedAt || cr.createdAt),
+    ]);
+  }
+
+  await gw.batchUpdateValues(updates);
+  await gw.appendValues(`${quoteTab('Adjustments & Credits')}!A:L`, appends);
+  return updates.length + appends.length;
+}
+
+async function syncServicePlansRows(gw: SheetsGateway): Promise<number> {
+  const prisma = getPrisma();
+  const existingRows = await gw.getValues(`${quoteTab('Service Plans')}!A1:H`);
+  const rowMap = new Map<string, { rowNum: number; values: string[] }>();
+  for (let i = 1; i < existingRows.length; i++) {
+    const key = String(existingRows[i][0] || '').trim();
+    if (key) rowMap.set(key, { rowNum: i + 1, values: existingRows[i] });
+  }
+
+  const plans = await prisma.servicePlan.findMany({ orderBy: { id: 'asc' } });
+  const updates: Array<{ range: string; values: SheetCellValue[][] }> = [];
+  const appends: SheetCellValue[][] = [];
+
+  for (const p of plans) {
+    const key = String(p.id);
+    const row: SheetCellValue[] = [
+      key,
+      p.serviceType,
+      p.name,
+      p.speed || '—',
+      paiseToInrNumber(p.monthlyPricePaise),
+      p.isActive ? 'ACTIVE' : 'INACTIVE',
+      p.description || '',
+      formatDateTimeIST(p.updatedAt),
+    ];
+    const existing = rowMap.get(key);
+    if (existing) {
+      if (!rowsEqual(existing.values.slice(0, 7), row.slice(0, 7))) {
+        updates.push({
+          range: `${quoteTab('Service Plans')}!A${existing.rowNum}:H${existing.rowNum}`,
+          values: [row],
+        });
+      }
+    } else {
+      appends.push(row);
+    }
+  }
+
+  await gw.batchUpdateValues(updates);
+  await gw.appendValues(`${quoteTab('Service Plans')}!A:H`, appends);
+  return updates.length + appends.length;
+}
+
+async function syncBusinessAndStaffRows(gw: SheetsGateway): Promise<number> {
+  const prisma = getPrisma();
+  const existingRows = await gw.getValues(`${quoteTab('Business & Staff')}!A1:H`);
+  const rowMap = new Map<string, { rowNum: number; values: string[] }>();
+  for (let i = 1; i < existingRows.length; i++) {
+    const key = String(existingRows[i][0] || '').trim();
+    if (key) rowMap.set(key, { rowNum: i + 1, values: existingRows[i] });
+  }
+
+  const [settings, users] = await Promise.all([
+    prisma.businessSettings.findUnique({ where: { id: 1 } }),
+    prisma.user.findMany({
+      select: {
+        id: true,
+        username: true,
+        email: true,
+        fullName: true,
+        phone: true,
+        isActive: true,
+        lastLoginAt: true,
+        role: { select: { name: true } },
+      },
+      orderBy: { id: 'asc' },
+    }),
+  ]);
+
+  const updates: Array<{ range: string; values: SheetCellValue[][] }> = [];
+  const appends: SheetCellValue[][] = [];
+
+  const upsertRow = (key: string, row: SheetCellValue[]) => {
+    const existing = rowMap.get(key);
+    if (existing) {
+      if (!rowsEqual(existing.values, row)) {
+        updates.push({
+          range: `${quoteTab('Business & Staff')}!A${existing.rowNum}:H${existing.rowNum}`,
+          values: [row],
+        });
+      }
+    } else {
+      appends.push(row);
+    }
+  };
+
+  if (settings) {
+    upsertRow('BIZ-1', [
+      'BIZ-1',
+      'BUSINESS_SETTINGS',
+      settings.businessName,
+      `FY ${settings.financialYear} | Bill Day ${settings.monthlyBillingDay} | Due Day ${settings.paymentDueDay}`,
+      `${settings.defaultCurrency} (${settings.timezone})`,
+      `${settings.contactNumber}${settings.whatsappBusinessNumber ? ` / WA: ${settings.whatsappBusinessNumber}` : ''} | ${settings.businessAddress}`,
+      `AutoBackup: ${settings.autoBackupSchedule}`,
+      formatDateTimeIST(settings.updatedAt),
+    ]);
+  }
+
+  for (const u of users) {
+    const key = `USER-${u.id}`;
+    upsertRow(key, [
+      key,
+      'STAFF_ACCOUNT',
+      u.fullName,
+      `${u.username} (${u.email})`,
+      u.role.name,
+      u.phone || '—',
+      u.isActive ? 'ACTIVE' : 'INACTIVE',
+      u.lastLoginAt ? formatDateTimeIST(u.lastLoginAt) : 'Never',
+    ]);
+  }
+
+  await gw.batchUpdateValues(updates);
+  await gw.appendValues(`${quoteTab('Business & Staff')}!A:H`, appends);
+  return updates.length + appends.length;
+}
+
+async function syncAuditTrailRows(gw: SheetsGateway): Promise<number> {
+  const prisma = getPrisma();
+  const existingRows = await gw.getValues(`${quoteTab('Audit Trail')}!A1:H`);
+  const existingEventIds = new Set<string>();
+  for (let i = 1; i < existingRows.length; i++) {
+    const key = String(existingRows[i][0] || '').trim();
+    if (key) existingEventIds.add(key);
+  }
+
+  const logs = await prisma.auditLog.findMany({
+    include: { user: { select: { fullName: true, username: true } } },
+    orderBy: { id: 'desc' },
+    take: 500,
+  });
+
+  const appends: SheetCellValue[][] = [];
+  for (const log of logs.reverse()) {
+    if (existingEventIds.has(log.eventId)) continue;
+    appends.push([
+      log.eventId,
+      formatDateTimeIST(log.createdAt),
+      log.userRole,
+      log.user ? `${log.user.fullName} (@${log.user.username})` : 'SYSTEM',
+      log.actionType,
+      log.entityType,
+      log.entityId,
+      (log.reason || '').slice(0, 240),
+    ]);
+  }
+
+  await gw.appendValues(`${quoteTab('Audit Trail')}!A:H`, appends);
+  return appends.length;
+}
+
 async function appendBackupLogEntry(
   gw: SheetsGateway,
   params: {
@@ -1305,6 +1866,7 @@ async function executeSyncJob(gw: SheetsGateway, job: { eventType: string; entit
         rowsSynced += await syncMonthlySummaryRows(gw);
       }
       rowsSynced += await syncPendingCustomersTab(gw);
+      rowsSynced += await syncDailyCollectionsRows(gw);
       break;
     }
 
@@ -1324,6 +1886,7 @@ async function executeSyncJob(gw: SheetsGateway, job: { eventType: string; entit
         rowsSynced += await syncMonthlyBillingHistoryRows(gw);
       }
       rowsSynced += await syncPendingCustomersTab(gw);
+      rowsSynced += await syncDailyCollectionsRows(gw);
       break;
     }
 
@@ -1338,6 +1901,7 @@ async function executeSyncJob(gw: SheetsGateway, job: { eventType: string; entit
         rowsSynced += await syncMonthlySummaryRows(gw, [monthStr]);
       }
       rowsSynced += await syncPendingCustomersTab(gw);
+      rowsSynced += await syncAdjustmentsAndCreditsRows(gw);
       break;
     }
 
@@ -1345,6 +1909,7 @@ async function executeSyncJob(gw: SheetsGateway, job: { eventType: string; entit
       const monthStr = /^\d{4}-\d{2}$/.test(job.entityId) ? job.entityId : getISTParts().yearMonth;
       rowsSynced += await syncMonthlyBillingHistoryRows(gw);
       rowsSynced += await syncMonthlySummaryRows(gw, [monthStr]);
+      rowsSynced += await syncMonthlyClosingsRows(gw);
       rowsSynced += await syncPendingCustomersTab(gw);
       break;
     }
@@ -1354,9 +1919,15 @@ async function executeSyncJob(gw: SheetsGateway, job: { eventType: string; entit
       rowsSynced += await syncCustomerMasterRows(gw);
       rowsSynced += await syncMonthlyBillingHistoryRows(gw);
       rowsSynced += await syncPaymentHistoryRows(gw);
+      rowsSynced += await syncDailyCollectionsRows(gw);
       rowsSynced += await syncMonthlySummaryRows(gw);
+      rowsSynced += await syncMonthlyClosingsRows(gw);
       rowsSynced += await syncPendingCustomersTab(gw);
       rowsSynced += await syncPaymentReversalsRows(gw);
+      rowsSynced += await syncAdjustmentsAndCreditsRows(gw);
+      rowsSynced += await syncServicePlansRows(gw);
+      rowsSynced += await syncBusinessAndStaffRows(gw);
+      rowsSynced += await syncAuditTrailRows(gw);
       break;
     }
   }
@@ -1488,6 +2059,74 @@ export async function processPendingSyncQueue(limit = 15): Promise<{
   return { processed, succeeded, failed };
 }
 
+/**
+ * Attempts a fast synchronous Google Sheets sync right after a payment is saved.
+ * Never throws or rolls back the PostgreSQL payment — if Sheets is unconfigured,
+ * slow (>4.5s), or temporarily unreachable, the persisted job stays in the
+ * automatic retry queue without losing the payment or creating duplicate rows.
+ */
+export async function syncPaymentImmediatelyWithFallback(paymentId: number): Promise<{
+  configured: boolean;
+  synced: boolean;
+  queued: boolean;
+  status: 'SYNCED' | 'QUEUED' | 'UNCONFIGURED';
+  message: string;
+  error?: string | null;
+}> {
+  const cfg = getGoogleSheetsConfigStatus();
+  if (!cfg.configured) {
+    return {
+      configured: false,
+      synced: false,
+      queued: true,
+      status: 'UNCONFIGURED',
+      message: 'Payment saved in PostgreSQL. Connect Google Sheets credentials to enable automatic spreadsheet reporting.',
+    };
+  }
+
+  const dedupeKey = `PAYMENT_UPSERT:${paymentId}`;
+  const prisma = getPrisma();
+
+  try {
+    await Promise.race([
+      processPendingSyncQueue(15),
+      new Promise<void>((resolve) => setTimeout(resolve, 4500)),
+    ]);
+
+    const job = await prisma.googleSheetSyncJob.findUnique({ where: { dedupeKey } });
+    if (job && job.status === 'COMPLETED') {
+      return {
+        configured: true,
+        synced: true,
+        queued: false,
+        status: 'SYNCED',
+        message: 'Payment saved and automatically synced to your connected Google Sheets report.',
+      };
+    }
+
+    return {
+      configured: true,
+      synced: false,
+      queued: true,
+      status: 'QUEUED',
+      message: job?.lastError
+        ? 'Payment saved in PostgreSQL. Google Sheets sync is temporarily unavailable and will retry automatically.'
+        : 'Payment saved in PostgreSQL. Spreadsheet synchronization is running automatically in the background.',
+      error: job?.lastError || null,
+    };
+  } catch (err) {
+    const cleanErr = sanitizeErrorMessage(err);
+    return {
+      configured: true,
+      synced: false,
+      queued: true,
+      status: 'QUEUED',
+      message: 'Payment saved in PostgreSQL. Google Sheets sync queued for automatic retry.',
+      error: cleanErr,
+    };
+  }
+}
+
 export async function runFullGoogleSheetsSync(options: {
   triggeredByName: string;
   actorId?: number | null;
@@ -1513,21 +2152,46 @@ export async function runFullGoogleSheetsSync(options: {
     const customerRows = await syncCustomerMasterRows(gw);
     const billingHistoryRows = await syncMonthlyBillingHistoryRows(gw);
     const paymentRows = await syncPaymentHistoryRows(gw);
+    const dailyCollectionRows = await syncDailyCollectionsRows(gw);
     const monthlyRows = await syncMonthlySummaryRows(gw);
+    const monthlyClosingRows = await syncMonthlyClosingsRows(gw);
     const pendingRows = await syncPendingCustomersTab(gw);
     const reversalRows = await syncPaymentReversalsRows(gw);
+    const adjustmentCreditRows = await syncAdjustmentsAndCreditsRows(gw);
+    const servicePlanRows = await syncServicePlansRows(gw);
+    const businessStaffRows = await syncBusinessAndStaffRows(gw);
+    const auditTrailRows = await syncAuditTrailRows(gw);
 
     const totalRows =
-      customerRows + billingHistoryRows + paymentRows + monthlyRows + pendingRows + reversalRows;
+      customerRows +
+      billingHistoryRows +
+      paymentRows +
+      dailyCollectionRows +
+      monthlyRows +
+      monthlyClosingRows +
+      pendingRows +
+      reversalRows +
+      adjustmentCreditRows +
+      servicePlanRows +
+      businessStaffRows +
+      auditTrailRows;
+
     const summary = {
       spreadsheetTitle: tabsInfo.spreadsheetTitle,
       createdTabs: tabsInfo.createdTabs,
+      tabCount: GOOGLE_SHEET_TABS.length,
       customerRows,
       billingHistoryRows,
       paymentRows,
+      dailyCollectionRows,
       monthlyRows,
+      monthlyClosingRows,
       pendingRows,
       reversalRows,
+      adjustmentCreditRows,
+      servicePlanRows,
+      businessStaffRows,
+      auditTrailRows,
       totalRows,
     };
 
@@ -1537,7 +2201,7 @@ export async function runFullGoogleSheetsSync(options: {
       rowsSynced: totalRows,
       status: 'SUCCESS',
       triggeredBy: options.triggeredByName,
-      notes: options.reason || 'Full database-to-Google-Sheets synchronization',
+      notes: options.reason || 'Full 13-tab database-to-Google-Sheets synchronization',
     });
 
     const prisma = getPrisma();
@@ -1597,7 +2261,7 @@ export async function testGoogleSheetsConnection(actorId?: number | null) {
     rowsSynced: 0,
     status: 'SUCCESS',
     triggeredBy: actorId ? `OWNER#${actorId}` : 'SYSTEM',
-    notes: `Verified access and ensured 7 backup tabs exist (${tabsInfo.createdTabs.length} created).`,
+    notes: `Verified access and ensured all ${GOOGLE_SHEET_TABS.length} backup tabs exist (${tabsInfo.createdTabs.length} created).`,
   });
 
   await updateSyncState({

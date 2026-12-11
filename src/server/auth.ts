@@ -1,6 +1,4 @@
 import crypto from 'crypto';
-import fs from 'fs';
-import path from 'path';
 import type { NextFunction, Request, Response } from 'express';
 import {
   getDatabaseConnectionMessage,
@@ -11,6 +9,22 @@ import {
 } from './db.ts';
 
 export const SESSION_COOKIE_NAME = 'cablenet_session';
+export const BCRYPT_ROUNDS = 12;
+
+// Constant-time fallback hash used when an unknown username/email attempts login
+export const DUMMY_BCRYPT_HASH =
+  '$2a$12$C6UzMDM.H6dfI/f/IKxGhu6S3sW5oW4T2dG5p5T5fX2o1p0e5r8yW';
+
+const DISALLOWED_WEAK_PASSWORDS = new Set([
+  'owner@1234',
+  'worker@1234',
+  'password@123',
+  'admin@123',
+  'admin@1234',
+  'cablenet@123',
+  '12345678',
+  'qwerty123',
+]);
 
 export interface AuthenticatedUser {
   id: number;
@@ -27,20 +41,16 @@ export interface AuthedRequest extends Request {
 }
 
 function resolveSessionSecret(): string {
-  if (process.env.SESSION_SECRET) return process.env.SESSION_SECRET;
-  const secretFile = path.resolve(process.cwd(), 'prisma', '.session_secret');
-  try {
-    if (fs.existsSync(secretFile)) {
-      const existing = fs.readFileSync(secretFile, 'utf8').trim();
-      if (existing.length >= 32) return existing;
-    }
-    const generated = crypto.randomBytes(32).toString('hex');
-    fs.mkdirSync(path.dirname(secretFile), { recursive: true });
-    fs.writeFileSync(secretFile, generated, { mode: 0o600 });
-    return generated;
-  } catch {
-    return crypto.randomBytes(32).toString('hex');
+  const envSecret = (process.env.SESSION_SECRET || '').trim();
+  if (envSecret.length >= 32) {
+    return envSecret;
   }
+  if (process.env.NODE_ENV === 'production') {
+    console.warn(
+      '[CableNet Security] SESSION_SECRET is missing or shorter than 32 characters in production. Using an ephemeral in-memory key — set SESSION_SECRET in environment variables so sessions persist safely across restarts.'
+    );
+  }
+  return crypto.randomBytes(32).toString('hex');
 }
 
 const SESSION_SECRET = resolveSessionSecret();
@@ -53,11 +63,43 @@ export function generateRawToken(): string {
   return crypto.randomBytes(32).toString('hex');
 }
 
+export function validatePasswordStrength(password: string): { ok: boolean; error?: string } {
+  if (typeof password !== 'string' || password.length < 8) {
+    return { ok: false, error: 'Password must be at least 8 characters long.' };
+  }
+  if (password.length > 128) {
+    return { ok: false, error: 'Password must not exceed 128 characters.' };
+  }
+  if (DISALLOWED_WEAK_PASSWORDS.has(password.toLowerCase())) {
+    return {
+      ok: false,
+      error: 'Please choose a unique strong password instead of a default or common password.',
+    };
+  }
+  const hasUpper = /[A-Z]/.test(password);
+  const hasLower = /[a-z]/.test(password);
+  const hasDigit = /\d/.test(password);
+  const hasSymbol = /[^A-Za-z0-9]/.test(password);
+  if (!hasUpper || !hasLower || !hasDigit || !hasSymbol) {
+    return {
+      ok: false,
+      error:
+        'Password must include at least 1 uppercase letter, 1 lowercase letter, 1 number, and 1 special character (e.g. @, #, !, $).',
+    };
+  }
+  return { ok: true };
+}
+
 function isHttpsRequest(req: Request): boolean {
   const proto = String(req.headers['x-forwarded-proto'] || '').toLowerCase();
   const origin = String(req.headers.origin || '').toLowerCase();
   const referer = String(req.headers.referer || '').toLowerCase();
-  return req.secure || proto.includes('https') || origin.startsWith('https://') || referer.startsWith('https://');
+  return (
+    req.secure ||
+    proto.includes('https') ||
+    origin.startsWith('https://') ||
+    referer.startsWith('https://')
+  );
 }
 
 export function setSessionCookie(res: Response, req: Request, rawToken: string, rememberMe: boolean) {
@@ -95,33 +137,63 @@ export function clearSessionCookie(res: Response, req: Request) {
   });
 }
 
-// Rate limiter for login attempts (in-memory sliding window)
+// Rate limiter for login and password reset attempts (in-memory sliding window)
 const loginAttempts = new Map<string, { count: number; resetAt: number }>();
+const resetAttempts = new Map<string, { count: number; resetAt: number }>();
 
-export function checkLoginRateLimit(key: string): { allowed: boolean; retryAfterSec: number } {
+function checkBucketLimit(
+  bucket: Map<string, { count: number; resetAt: number }>,
+  key: string,
+  maxAttempts: number
+): { allowed: boolean; retryAfterSec: number } {
   const now = Date.now();
-  const entry = loginAttempts.get(key);
+  const entry = bucket.get(key);
   if (!entry || entry.resetAt <= now) {
+    if (entry && entry.resetAt <= now) bucket.delete(key);
     return { allowed: true, retryAfterSec: 0 };
   }
-  if (entry.count >= 10) {
+  if (entry.count >= maxAttempts) {
     return { allowed: false, retryAfterSec: Math.ceil((entry.resetAt - now) / 1000) };
   }
   return { allowed: true, retryAfterSec: 0 };
 }
 
-export function recordLoginFailure(key: string) {
+function recordBucketFailure(
+  bucket: Map<string, { count: number; resetAt: number }>,
+  key: string,
+  windowMs: number
+) {
   const now = Date.now();
-  const entry = loginAttempts.get(key);
+  const entry = bucket.get(key);
   if (!entry || entry.resetAt <= now) {
-    loginAttempts.set(key, { count: 1, resetAt: now + 15 * 60 * 1000 });
+    bucket.set(key, { count: 1, resetAt: now + windowMs });
   } else {
     entry.count += 1;
   }
 }
 
+export function checkLoginRateLimit(key: string): { allowed: boolean; retryAfterSec: number } {
+  return checkBucketLimit(loginAttempts, key, 6);
+}
+
+export function recordLoginFailure(key: string) {
+  recordBucketFailure(loginAttempts, key, 15 * 60 * 1000);
+}
+
 export function resetLoginRateLimit(key: string) {
   loginAttempts.delete(key);
+}
+
+export function checkResetRateLimit(key: string): { allowed: boolean; retryAfterSec: number } {
+  return checkBucketLimit(resetAttempts, key, 5);
+}
+
+export function recordResetFailure(key: string) {
+  recordBucketFailure(resetAttempts, key, 15 * 60 * 1000);
+}
+
+export function resetResetRateLimit(key: string) {
+  resetAttempts.delete(key);
 }
 
 // Verify Origin / X-Requested-With on state-changing routes when cookie auth is used
@@ -129,7 +201,6 @@ export function verifyMutationSecurity(req: Request, res: Response, next: NextFu
   if (['GET', 'HEAD', 'OPTIONS'].includes(req.method)) {
     return next();
   }
-  // Allow Bearer-only requests or verified X-Requested-With / matching Origin
   const authHeader = req.headers.authorization;
   if (authHeader?.startsWith('Bearer ')) {
     return next();
@@ -150,8 +221,13 @@ export function verifyMutationSecurity(req: Request, res: Response, next: NextFu
       // invalid origin URL
     }
   }
-  // Allow auth endpoints when invoked from browser
-  if (req.path === '/auth/login' || req.path === '/auth/forgot-password' || req.path === '/auth/reset-password') {
+  // Allow public auth endpoints when invoked from browser
+  if (
+    req.path === '/auth/login' ||
+    req.path === '/auth/setup-owner' ||
+    req.path === '/auth/forgot-password' ||
+    req.path === '/auth/reset-password'
+  ) {
     return next();
   }
   return res.status(403).json({ error: 'Invalid request origin or missing security header' });

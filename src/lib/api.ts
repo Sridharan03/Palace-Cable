@@ -24,23 +24,14 @@ export function subscribeDatabaseStatus(listener: (errorMessage: string | null) 
   return () => window.removeEventListener(DB_STATUS_EVENT, handler);
 }
 
-const FALLBACK_TOKEN_KEY = 'cablenet_iframe_session_fallback';
+let inMemoryFallbackToken: string | null = null;
 
 export function getFallbackSessionToken(): string | null {
-  try {
-    return sessionStorage.getItem(FALLBACK_TOKEN_KEY);
-  } catch {
-    return null;
-  }
+  return inMemoryFallbackToken;
 }
 
 export function setFallbackSessionToken(token: string | null): void {
-  try {
-    if (token) sessionStorage.setItem(FALLBACK_TOKEN_KEY, token);
-    else sessionStorage.removeItem(FALLBACK_TOKEN_KEY);
-  } catch {
-    // ignore storage errors
-  }
+  inMemoryFallbackToken = token;
 }
 
 export async function apiFetch<T>(url: string, options: RequestInit = {}): Promise<T> {

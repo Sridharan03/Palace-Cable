@@ -171,32 +171,38 @@ export async function ensureMonthlyInvoiceForCustomer(
 
 export async function generateMonthlyInvoicesForAllActive(accountingMonth: string) {
   const prisma = getPrisma();
-  const customers = await prisma.customer.findMany({
-    where: {
-      isDeleted: false,
-      status: 'ACTIVE',
-    },
-    select: { id: true },
-  });
+  const [customers, existingInvoices] = await Promise.all([
+    prisma.customer.findMany({
+      where: {
+        isDeleted: false,
+        status: 'ACTIVE',
+      },
+      select: { id: true },
+    }),
+    prisma.invoice.findMany({
+      where: { accountingMonth, serviceScope: 'COMBINED' },
+      select: { customerId: true },
+    }),
+  ]);
+
+  const existingSet = new Set(existingInvoices.map((i) => i.customerId));
+  const missingCustomerIds = customers.map((c) => c.id).filter((id) => !existingSet.has(id));
+  const skippedDuplicateCount = customers.length - missingCustomerIds.length;
 
   let createdCount = 0;
-  let skippedDuplicateCount = 0;
-  await prisma.$transaction(
-    async (tx) => {
-      for (const c of customers) {
-        const existing = await tx.invoice.findUnique({
-          where: { customerId_accountingMonth_serviceScope: { customerId: c.id, accountingMonth, serviceScope: 'COMBINED' } },
-        });
-        if (!existing) {
-          await ensureMonthlyInvoiceForCustomer(tx, c.id, accountingMonth);
+  const CHUNK_SIZE = 25;
+  for (let start = 0; start < missingCustomerIds.length; start += CHUNK_SIZE) {
+    const chunk = missingCustomerIds.slice(start, start + CHUNK_SIZE);
+    await prisma.$transaction(
+      async (tx) => {
+        for (const customerId of chunk) {
+          await ensureMonthlyInvoiceForCustomer(tx, customerId, accountingMonth);
           createdCount++;
-        } else {
-          skippedDuplicateCount++;
         }
-      }
-    },
-    { maxWait: 10000, timeout: 60000 }
-  );
+      },
+      { maxWait: 15000, timeout: 60000 }
+    );
+  }
   return { totalChecked: customers.length, createdCount, skippedDuplicateCount };
 }
 
@@ -283,7 +289,12 @@ async function applyConfirmedPaymentAccountingTx(
 
   // Allocate payment FIFO across ALL unpaid invoices (oldest unpaid bill first, including closed prior months)
   const openInvoices = await tx.invoice.findMany({
-    where: { customerId: customer.id, remainingDuePaise: { gt: 0 } },
+    where: {
+      customerId: customer.id,
+      remainingDuePaise: { gt: 0 },
+      status: { notIn: ['DEACTIVATED', 'CANCELLED'] },
+      isDeactivatedInHistory: false,
+    },
     orderBy: [{ accountingMonth: 'asc' }, { id: 'asc' }],
   });
 
@@ -1522,7 +1533,7 @@ export function buildPendingMonthsList(
   >();
 
   for (const u of unpaidInvoices) {
-    if (u.remainingDuePaise <= 0) continue;
+    if (u.remainingDuePaise <= 0 || u.status === 'DEACTIVATED' || u.status === 'CANCELLED') continue;
     const existing = byMonth.get(u.accountingMonth);
     if (existing) {
       existing.openingBalancePaise += u.openingBalancePaise ?? 0;
@@ -1666,18 +1677,21 @@ export async function getCustomerCurrentBalance(
     (cust.cableEnabled ? cust.cableChargePaise : 0) +
     (cust.internetEnabled ? cust.internetChargePaise : 0);
 
+  const activeInvoices = allInvoices.filter(
+    (i) => i.status !== 'DEACTIVATED' && i.status !== 'CANCELLED' && !i.isDeactivatedInHistory
+  );
   const creditBalancePaise = credits._sum.remainingPaise || 0;
-  const currMonthInvoices = allInvoices.filter((i) => i.accountingMonth === month);
+  const currMonthInvoices = activeInvoices.filter((i) => i.accountingMonth === month);
   const inv = currMonthInvoices.find((i) => i.serviceScope === 'COMBINED') || currMonthInvoices[0];
-  const priorUnpaidInvoices = allInvoices.filter((i) => i.accountingMonth < month && i.remainingDuePaise > 0);
+  const priorUnpaidInvoices = activeInvoices.filter((i) => i.accountingMonth < month && i.remainingDuePaise > 0);
   const priorUnpaidPaise = priorUnpaidInvoices.reduce((s, i) => s + i.remainingDuePaise, 0);
-  const unpaidInvoices = allInvoices.filter((i) => i.remainingDuePaise > 0);
+  const unpaidInvoices = activeInvoices.filter((i) => i.remainingDuePaise > 0);
   const pendingMonthsList = buildPendingMonthsList(unpaidInvoices, {
     monthlyBillPaise: monthlyRatePaise,
   });
 
-  const totalBilledAllMonthsPaise = allInvoices.reduce((s, i) => s + i.totalPayablePaise, 0);
-  const totalPaidAllMonthsPaise = allInvoices.reduce((s, i) => s + i.paidAmountPaise + i.creditAppliedPaise, 0);
+  const totalBilledAllMonthsPaise = activeInvoices.reduce((s, i) => s + i.totalPayablePaise, 0);
+  const totalPaidAllMonthsPaise = activeInvoices.reduce((s, i) => s + i.paidAmountPaise + i.creditAppliedPaise, 0);
 
   if (inv) {
     const cumulativeOutstandingPaise = unpaidInvoices.reduce((s, i) => s + i.remainingDuePaise, 0);
