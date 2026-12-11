@@ -1,6 +1,6 @@
 import { getPrisma } from '../db.ts';
 import { writeAuditLog } from '../audit.ts';
-import { formatMonthLabel, getISTParts } from '../../shared/date.ts';
+import { ACTIVE_PENDING_BASELINE_MONTH, formatMonthLabel, getISTParts } from '../../shared/date.ts';
 import { computeInvoiceStatus } from './ledgerService.ts';
 import { createDatabaseBackup } from './backupService.ts';
 
@@ -886,4 +886,277 @@ export async function runStartupSafeBillingReconciliation() {
     `[Billing Reconciliation] Repaired ${repairable.length} anomalies (sparse historical: ${result.fixedSparseHistoricalInvoices}, disconnected: ${result.fixedDisconnectedUnpaidInvoices}, rate-change: ${result.fixedRateChangePhantomInvoices}, charge-drift: ${result.fixedChargeDriftInvoices}, double-opening: ${result.fixedDoubleCountedInvoices}, formula: ${result.fixedFormulaInvoices}; removed ₹${(result.removedInflatedPendingPaise / 100).toFixed(0)} inflated pending).`
   );
   return { ran: true, repairableCount: repairable.length, result };
+}
+
+/**
+ * Clears unpaid pending dues from previous/historical months (< ACTIVE_PENDING_BASELINE_MONTH = '2026-12')
+ * and carried opening balances from previous data so only the current month (2026-12) and future months
+ * carry pending balances continuously for both Owner and Worker portals.
+ */
+export async function clearPreviousDataPendingBalances() {
+  const prisma = getPrisma();
+  const [
+    alreadyClearedMarker,
+    preBaselineInvoices,
+    baselineOpeningInvoices,
+    custWithOpening,
+    dirtyHistEntries,
+    dirtyBatches,
+  ] = await Promise.all([
+    prisma.auditLog.findFirst({
+      where: { actionType: 'PREVIOUS_PENDING_CLEARED_2026_12' },
+      select: { id: true },
+    }),
+    prisma.invoice.findMany({
+      where: {
+        accountingMonth: { lt: ACTIVE_PENDING_BASELINE_MONTH },
+        remainingDuePaise: { gt: 0 },
+      },
+    }),
+    prisma.invoice.findMany({
+      where: {
+        accountingMonth: ACTIVE_PENDING_BASELINE_MONTH,
+        openingBalancePaise: { gt: 0 },
+        isFinalized: false,
+      },
+    }),
+    prisma.customer.findMany({
+      where: { openingBalancePaise: { gt: 0 } },
+      select: { id: true },
+    }),
+    prisma.historicalImportEntry.findMany({
+      where: {
+        accountingMonth: { lt: ACTIVE_PENDING_BASELINE_MONTH },
+        remainingDuePaise: { gt: 0 },
+      },
+      select: { id: true, paidAmountPaise: true },
+    }),
+    prisma.historicalImportBatch.findMany({
+      where: {
+        OR: [{ totalOutstandingPaise: { gt: 0 } }, { unpaidCellsCount: { gt: 0 } }],
+      },
+      select: { id: true },
+    }),
+  ]);
+
+  const shouldClearOpening = !alreadyClearedMarker;
+  const needCustOpeningClear = shouldClearOpening && custWithOpening.length > 0;
+  const needBaselineOpeningClear = shouldClearOpening && baselineOpeningInvoices.length > 0;
+
+  if (
+    preBaselineInvoices.length === 0 &&
+    !needCustOpeningClear &&
+    !needBaselineOpeningClear &&
+    dirtyHistEntries.length === 0 &&
+    dirtyBatches.length === 0
+  ) {
+    return { ran: false, clearedInvoices: 0, clearedPendingPaise: 0 };
+  }
+
+  let clearedInvoices = 0;
+  let clearedPendingPaise = 0;
+  const zeroOutInvoiceIds: number[] = [];
+  const partialCapUpdates: Array<{
+    id: number;
+    cableChargePaise: number;
+    internetChargePaise: number;
+    currentBillPaise: number;
+    totalPayablePaise: number;
+  }> = [];
+
+  for (const inv of preBaselineInvoices) {
+    clearedPendingPaise += inv.remainingDuePaise;
+    clearedInvoices++;
+    const paidTotal = inv.paidAmountPaise + inv.creditAppliedPaise;
+    if (paidTotal <= 0) {
+      zeroOutInvoiceIds.push(inv.id);
+    } else {
+      let cable = 0;
+      let internet = 0;
+      if (inv.serviceScope === 'INTERNET') {
+        internet = paidTotal;
+      } else if (inv.serviceScope === 'CABLE') {
+        cable = paidTotal;
+      } else {
+        const sub = inv.cableChargePaise + inv.internetChargePaise;
+        cable = sub > 0 ? Math.round((paidTotal * inv.cableChargePaise) / sub) : paidTotal;
+        internet = paidTotal - cable;
+      }
+      partialCapUpdates.push({
+        id: inv.id,
+        cableChargePaise: cable,
+        internetChargePaise: internet,
+        currentBillPaise: paidTotal,
+        totalPayablePaise: paidTotal,
+      });
+    }
+  }
+
+  const baselineUpdates: Array<{
+    id: number;
+    currentBillPaise: number;
+    totalPayablePaise: number;
+    remainingDuePaise: number;
+    status: string;
+  }> = [];
+  const baselineOpeningIds: number[] = [];
+
+  if (needBaselineOpeningClear) {
+    for (const inv of baselineOpeningInvoices) {
+      clearedPendingPaise += Math.min(inv.openingBalancePaise, inv.remainingDuePaise);
+      clearedInvoices++;
+      baselineOpeningIds.push(inv.id);
+      const newCurrent = inv.cableChargePaise + inv.internetChargePaise + inv.adjustmentPaise;
+      const newPayable = newCurrent;
+      const newRem = Math.max(0, newPayable - inv.paidAmountPaise - inv.creditAppliedPaise);
+      const newStatus = computeInvoiceStatus(
+        newRem,
+        inv.paidAmountPaise,
+        inv.creditAppliedPaise,
+        inv.dueDate
+      );
+      baselineUpdates.push({
+        id: inv.id,
+        currentBillPaise: newCurrent,
+        totalPayablePaise: newPayable,
+        remainingDuePaise: newRem,
+        status: newStatus,
+      });
+    }
+  }
+
+  const histZeroIds = dirtyHistEntries.filter((e) => e.paidAmountPaise <= 0).map((e) => e.id);
+  const histPartialEntries = dirtyHistEntries.filter((e) => e.paidAmountPaise > 0);
+
+  await prisma.$transaction(
+    async (tx) => {
+      if (zeroOutInvoiceIds.length > 0) {
+        await tx.invoice.updateMany({
+          where: { id: { in: zeroOutInvoiceIds } },
+          data: {
+            openingBalancePaise: 0,
+            cableChargePaise: 0,
+            internetChargePaise: 0,
+            adjustmentPaise: 0,
+            currentBillPaise: 0,
+            totalPayablePaise: 0,
+            remainingDuePaise: 0,
+            status: 'CANCELLED',
+          },
+        });
+        await tx.invoiceLine.deleteMany({
+          where: {
+            invoiceId: { in: zeroOutInvoiceIds },
+            serviceType: { in: ['OPENING', 'CABLE', 'INTERNET', 'ADJUSTMENT'] },
+          },
+        });
+      }
+
+      for (const upd of partialCapUpdates) {
+        await tx.invoice.update({
+          where: { id: upd.id },
+          data: {
+            openingBalancePaise: 0,
+            cableChargePaise: upd.cableChargePaise,
+            internetChargePaise: upd.internetChargePaise,
+            adjustmentPaise: 0,
+            currentBillPaise: upd.currentBillPaise,
+            totalPayablePaise: upd.totalPayablePaise,
+            remainingDuePaise: 0,
+            status: 'PAID',
+          },
+        });
+      }
+      if (partialCapUpdates.length > 0) {
+        await tx.invoiceLine.deleteMany({
+          where: {
+            invoiceId: { in: partialCapUpdates.map((u) => u.id) },
+            serviceType: { in: ['OPENING', 'ADJUSTMENT'] },
+          },
+        });
+      }
+
+      for (const bUpd of baselineUpdates) {
+        await tx.invoice.update({
+          where: { id: bUpd.id },
+          data: {
+            openingBalancePaise: 0,
+            currentBillPaise: bUpd.currentBillPaise,
+            totalPayablePaise: bUpd.totalPayablePaise,
+            remainingDuePaise: bUpd.remainingDuePaise,
+            status: bUpd.status,
+          },
+        });
+      }
+      if (baselineOpeningIds.length > 0) {
+        await tx.invoiceLine.deleteMany({
+          where: {
+            invoiceId: { in: baselineOpeningIds },
+            serviceType: 'OPENING',
+          },
+        });
+      }
+
+      if (needCustOpeningClear) {
+        await tx.customer.updateMany({
+          where: { id: { in: custWithOpening.map((c) => c.id) } },
+          data: { openingBalancePaise: 0 },
+        });
+      }
+
+      if (histZeroIds.length > 0) {
+        await tx.historicalImportEntry.updateMany({
+          where: { id: { in: histZeroIds } },
+          data: {
+            originalBillPaise: 0,
+            remainingDuePaise: 0,
+            interpretedStatus: 'SKIPPED',
+            skipImport: true,
+          },
+        });
+      }
+      for (const he of histPartialEntries) {
+        await tx.historicalImportEntry.update({
+          where: { id: he.id },
+          data: {
+            originalBillPaise: he.paidAmountPaise,
+            remainingDuePaise: 0,
+            interpretedStatus: 'PAID',
+          },
+        });
+      }
+      if (dirtyBatches.length > 0) {
+        await tx.historicalImportBatch.updateMany({
+          where: { id: { in: dirtyBatches.map((b) => b.id) } },
+          data: { unpaidCellsCount: 0, totalOutstandingPaise: 0 },
+        });
+      }
+
+      if (!alreadyClearedMarker) {
+        await writeAuditLog(
+          {
+            userId: null,
+            userRole: 'SYSTEM',
+            actionType: 'PREVIOUS_PENDING_CLEARED_2026_12',
+            entityType: 'System',
+            entityId: ACTIVE_PENDING_BASELINE_MONTH,
+            newData: {
+              baselineMonth: ACTIVE_PENDING_BASELINE_MONTH,
+              clearedInvoices,
+              clearedPendingPaise,
+              clearedCustomerOpenings: needCustOpeningClear ? custWithOpening.length : 0,
+            },
+            reason: `Removed previous-data pending dues before ${ACTIVE_PENDING_BASELINE_MONTH}; current and future months carry forward continuously`,
+          },
+          tx as unknown as ReturnType<typeof getPrisma>
+        );
+      }
+    },
+    { maxWait: 20000, timeout: 60000 }
+  );
+
+  console.log(
+    `[Billing Baseline] Cleared previous-data pending dues (${clearedInvoices} invoices, ₹${(clearedPendingPaise / 100).toFixed(0)}); active pending starts at ${ACTIVE_PENDING_BASELINE_MONTH}.`
+  );
+  return { ran: true, clearedInvoices, clearedPendingPaise };
 }

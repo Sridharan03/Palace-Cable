@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from 'react';
-import { Bell, CheckCheck, Shield } from 'lucide-react';
+import { Bell, CheckCheck, Shield, Trash2 } from 'lucide-react';
 import { apiFetch } from '../../lib/api.ts';
 import { formatDateTimeIST } from '../../shared/date.ts';
+import { ConfirmDialog } from '../../components/ui/ConfirmDialog.tsx';
 
 interface NotificationRow {
   id: number;
@@ -13,9 +14,18 @@ interface NotificationRow {
   createdAt: string;
 }
 
+function notifyBellRefresh() {
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('cablenet:notifications-updated'));
+  }
+}
+
 export const NotificationsPage: React.FC<{ onNavigate?: (route: string) => void }> = ({ onNavigate }) => {
   const [items, setItems] = useState<NotificationRow[]>([]);
   const [loading, setLoading] = useState(true);
+  const [deletingId, setDeletingId] = useState<number | null>(null);
+  const [confirmDeleteAll, setConfirmDeleteAll] = useState(false);
+  const [deletingAll, setDeletingAll] = useState(false);
 
   const load = () => {
     setLoading(true);
@@ -30,30 +40,68 @@ export const NotificationsPage: React.FC<{ onNavigate?: (route: string) => void 
 
   const markRead = async (id: number, linkPath: string | null) => {
     await apiFetch(`/api/admin/notifications/${id}/read`, { method: 'POST' });
+    notifyBellRefresh();
     if (linkPath && onNavigate) onNavigate(linkPath);
     else load();
   };
 
   const markAll = async () => {
     await apiFetch('/api/admin/notifications/read-all', { method: 'POST' });
+    notifyBellRefresh();
     load();
+  };
+
+  const deleteNotification = async (id: number, e: React.MouseEvent) => {
+    e.stopPropagation();
+    setDeletingId(id);
+    try {
+      await apiFetch(`/api/admin/notifications/${id}`, { method: 'DELETE' });
+      setItems((prev) => prev.filter((item) => item.id !== id));
+      notifyBellRefresh();
+    } finally {
+      setDeletingId(null);
+    }
+  };
+
+  const deleteAllNotifications = async () => {
+    setDeletingAll(true);
+    try {
+      await apiFetch('/api/admin/notifications', { method: 'DELETE' });
+      setItems([]);
+      setConfirmDeleteAll(false);
+      notifyBellRefresh();
+    } finally {
+      setDeletingAll(false);
+    }
   };
 
   return (
     <div className="space-y-5 max-w-4xl">
-      <div className="flex items-center justify-between gap-4">
+      <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <h1 className="text-xl font-bold text-slate-900">Notifications Center</h1>
           <p className="text-xs text-slate-500 mt-0.5">Real-time operational alerts for collections, approvals, and backups</p>
         </div>
-        <button
-          type="button"
-          onClick={markAll}
-          className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer"
-        >
-          <CheckCheck className="w-4 h-4" />
-          Mark All Read
-        </button>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            disabled={items.length === 0}
+            onClick={markAll}
+            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer disabled:opacity-40"
+          >
+            <CheckCheck className="w-4 h-4" />
+            Mark All Read
+          </button>
+          <button
+            type="button"
+            disabled={items.length === 0}
+            onClick={() => setConfirmDeleteAll(true)}
+            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-red-700 bg-white border border-red-300 rounded-lg hover:bg-red-50 cursor-pointer disabled:opacity-40"
+          >
+            <Trash2 className="w-4 h-4" />
+            Delete All
+          </button>
+        </div>
       </div>
 
       <div className="bg-white border border-slate-200 rounded-xl divide-y divide-slate-100">
@@ -70,10 +118,10 @@ export const NotificationsPage: React.FC<{ onNavigate?: (route: string) => void 
               key={n.id}
               onClick={() => markRead(n.id, n.linkPath)}
               className={`p-4 flex items-start justify-between gap-4 cursor-pointer hover:bg-slate-50 ${
-                n.isRead ? 'opacity-70' : 'bg-blue-50/30'
+                n.isRead ? 'opacity-75' : 'bg-blue-50/30'
               }`}
             >
-              <div>
+              <div className="min-w-0">
                 <div className="flex items-center gap-2 text-xs">
                   <span className="font-semibold text-blue-700">{n.category}</span>
                   <span className="text-slate-300">·</span>
@@ -82,13 +130,36 @@ export const NotificationsPage: React.FC<{ onNavigate?: (route: string) => void 
                 <p className="text-sm font-semibold text-slate-900 mt-1">{n.title}</p>
                 <p className="text-xs text-slate-600 mt-0.5">{n.message}</p>
               </div>
-              {!n.isRead && (
-                <span className="text-[11px] font-semibold text-blue-700 shrink-0">Unread</span>
-              )}
+              <div className="flex items-center gap-2 shrink-0">
+                {!n.isRead && (
+                  <span className="text-[11px] font-semibold text-blue-700">Unread</span>
+                )}
+                <button
+                  type="button"
+                  disabled={deletingId === n.id}
+                  onClick={(e) => deleteNotification(n.id, e)}
+                  title="Delete notification"
+                  aria-label="Delete notification"
+                  className="p-1.5 text-slate-400 hover:text-red-700 hover:bg-red-50 rounded-lg border border-transparent hover:border-red-200 cursor-pointer disabled:opacity-40"
+                >
+                  <Trash2 className="w-4 h-4" />
+                </button>
+              </div>
             </div>
           ))
         )}
       </div>
+
+      <ConfirmDialog
+        open={confirmDeleteAll}
+        title="Delete All Notifications"
+        description="Remove all notifications from your inbox? This only removes the alerts and does not affect saved payment records."
+        confirmLabel="Delete All"
+        variant="danger"
+        loading={deletingAll}
+        onConfirm={deleteAllNotifications}
+        onCancel={() => setConfirmDeleteAll(false)}
+      />
     </div>
   );
 };

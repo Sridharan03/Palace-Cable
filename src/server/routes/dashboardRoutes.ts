@@ -12,6 +12,7 @@ import {
 import { requireAuth, requireRole, type AuthedRequest } from '../auth.ts';
 import { getGoogleSheetsConfigStatus } from '../services/googleSheetsService.ts';
 import {
+  ACTIVE_PENDING_BASELINE_MONTH,
   formatDateDDMMYYYY,
   formatMonthLabel,
   getISTParts,
@@ -237,7 +238,10 @@ router.get('/owner', requireAuth, requireRole('OWNER'), async (req: AuthedReques
       }),
       prisma.invoice.findMany({
         where: {
-          accountingMonth: { lte: currMonth },
+          accountingMonth:
+            currMonth >= ACTIVE_PENDING_BASELINE_MONTH
+              ? { gte: ACTIVE_PENDING_BASELINE_MONTH, lte: currMonth }
+              : { lte: currMonth },
           remainingDuePaise: { gt: 0 },
           status: { notIn: ['DEACTIVATED', 'CANCELLED'] },
           isDeactivatedInHistory: false,
@@ -1059,7 +1063,10 @@ router.get('/worker', requireAuth, async (req: AuthedRequest, res) => {
       }),
       prisma.invoice.findMany({
         where: {
-          accountingMonth: { lte: currMonth },
+          accountingMonth:
+            currMonth >= ACTIVE_PENDING_BASELINE_MONTH
+              ? { gte: ACTIVE_PENDING_BASELINE_MONTH, lte: currMonth }
+              : { lte: currMonth },
           remainingDuePaise: { gt: 0 },
           status: { notIn: ['DEACTIVATED', 'CANCELLED'] },
           isDeactivatedInHistory: false,

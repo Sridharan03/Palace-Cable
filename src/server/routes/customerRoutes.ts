@@ -4,7 +4,13 @@ import { z } from 'zod';
 import { ciContains, getPrisma } from '../db.ts';
 import { requireAuth, requireRole, type AuthedRequest } from '../auth.ts';
 import { writeAuditLog } from '../audit.ts';
-import { formatMonthLabel, getISTParts, rupeesToPaise, shiftYearMonth } from '../../shared/date.ts';
+import {
+  ACTIVE_PENDING_BASELINE_MONTH,
+  formatMonthLabel,
+  getISTParts,
+  rupeesToPaise,
+  shiftYearMonth,
+} from '../../shared/date.ts';
 import {
   buildPendingMonthsList,
   computeInvoiceStatus,
@@ -132,7 +138,13 @@ async function syncCurrentMonthInvoiceAndSubscriptionsTx(
   if (inv.isFinalized) return;
 
   const priorInv = await tx.invoice.findFirst({
-    where: { customerId: customer.id, accountingMonth: { lt: currMonth } },
+    where: {
+      customerId: customer.id,
+      accountingMonth:
+        currMonth >= ACTIVE_PENDING_BASELINE_MONTH
+          ? { gte: ACTIVE_PENDING_BASELINE_MONTH, lt: currMonth }
+          : { lt: currMonth },
+    },
     select: { id: true },
   });
 
@@ -489,6 +501,7 @@ router.post('/import/commit', requireAuth, requireRole('OWNER'), async (req: Aut
 
         for (let offset = priorMonthsCount; offset >= 1; offset--) {
           const targetMonth = shiftYearMonth(currMonth, -offset);
+          if (targetMonth < ACTIVE_PENDING_BASELINE_MONTH) continue;
           const monthAmountPaise = basePerMonth + (remainder > 0 ? remainder : 0);
           remainder = 0;
           if (monthAmountPaise <= 0) continue;
@@ -822,7 +835,10 @@ router.get('/', requireAuth, async (req, res) => {
         prisma.invoice.findMany({
           where: {
             customerId: { in: customerIds },
-            accountingMonth: { lte: currMonth },
+            accountingMonth:
+              currMonth >= ACTIVE_PENDING_BASELINE_MONTH
+                ? { gte: ACTIVE_PENDING_BASELINE_MONTH, lte: currMonth }
+                : { lte: currMonth },
             remainingDuePaise: { gt: 0 },
             status: { notIn: ['DEACTIVATED', 'CANCELLED'] },
             isDeactivatedInHistory: false,

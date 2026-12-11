@@ -5,6 +5,7 @@ import {
   IndianRupee,
   RefreshCw,
   Send,
+  Trash2,
   Tv,
   Users,
   Wifi,
@@ -18,6 +19,7 @@ import {
   type QueuedCollection,
 } from '../../lib/offlineQueue.ts';
 import { useOnlineStatus } from '../../hooks/useOnlineStatus.ts';
+import { ConfirmDialog } from '../../components/ui/ConfirmDialog.tsx';
 
 interface WorkerCollectionRow {
   id: number;
@@ -52,6 +54,7 @@ interface WorkerDashboardData {
     monthTotalPaise: number;
   };
   todaySession?: {
+    id?: number | null;
     sessionDate: string;
     status: string;
     totalEnteredCount: number;
@@ -68,6 +71,8 @@ export const WorkerDashboard: React.FC<{ onNavigate: (path: string) => void }> =
   const [queue, setQueue] = useState<QueuedCollection[]>(getOfflineQueue());
   const [syncing, setSyncing] = useState(false);
   const [submittingDay, setSubmittingDay] = useState(false);
+  const [confirmDeleteSubmission, setConfirmDeleteSubmission] = useState(false);
+  const [deletingSubmission, setDeletingSubmission] = useState(false);
   const [notice, setNotice] = useState('');
   const [istDateKey, setIstDateKey] = useState(() => getISTParts().isoDate);
 
@@ -135,11 +140,38 @@ export const WorkerDashboard: React.FC<{ onNavigate: (path: string) => void }> =
         body: JSON.stringify({ date: data?.todaySession?.sessionDate }),
       });
       setNotice("Today's collection submitted to Owner.");
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('cablenet:notifications-updated'));
+      }
       await load();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Submission failed');
     } finally {
       setSubmittingDay(false);
+    }
+  };
+
+  const deleteTodaySubmission = async () => {
+    const sessionId = data?.todaySession?.id;
+    if (!sessionId) return;
+    setDeletingSubmission(true);
+    setError('');
+    setNotice('');
+    try {
+      await apiFetch(`/api/payments/sessions/${sessionId}/submission`, {
+        method: 'DELETE',
+      });
+      setConfirmDeleteSubmission(false);
+      setNotice('Miss-sent collection submission deleted and owner alert removed.');
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('cablenet:notifications-updated'));
+      }
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to delete submission');
+      setConfirmDeleteSubmission(false);
+    } finally {
+      setDeletingSubmission(false);
     }
   };
 
@@ -327,15 +359,35 @@ export const WorkerDashboard: React.FC<{ onNavigate: (path: string) => void }> =
             <span className="font-mono font-bold">{formatINR(data.todaySession.totalEnteredPaise)}</span> (
             {data.todaySession.totalEnteredCount} entries) · Status: {data.todaySession.status}
           </div>
-          <button
-            type="button"
-            disabled={submittingDay}
-            onClick={submitTodayCollection}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 disabled:opacity-50 cursor-pointer whitespace-nowrap"
-          >
-            <Send className="w-3.5 h-3.5" />
-            {submittingDay ? 'Submitting...' : "Submit Today's Collection"}
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={submittingDay}
+              onClick={submitTodayCollection}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white rounded-lg disabled:opacity-50 cursor-pointer whitespace-nowrap ${
+                data.todaySession.status === 'SUBMITTED'
+                  ? 'bg-blue-700 hover:bg-blue-800'
+                  : 'bg-slate-900 hover:bg-slate-800'
+              }`}
+            >
+              <Send className="w-3.5 h-3.5" />
+              {submittingDay
+                ? 'Submitting...'
+                : data.todaySession.status === 'SUBMITTED'
+                ? 'Re-submit Collection'
+                : "Submit Today's Collection"}
+            </button>
+            {data.todaySession.status === 'SUBMITTED' && data.todaySession.id && (
+              <button
+                type="button"
+                onClick={() => setConfirmDeleteSubmission(true)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-red-700 bg-white border border-red-300 rounded-lg hover:bg-red-50 cursor-pointer whitespace-nowrap"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                Delete Submission
+              </button>
+            )}
+          </div>
         </div>
       )}
 
@@ -378,6 +430,16 @@ export const WorkerDashboard: React.FC<{ onNavigate: (path: string) => void }> =
           )}
         </div>
       </div>
+      <ConfirmDialog
+        open={confirmDeleteSubmission}
+        title="Delete Today's Collection Submission"
+        description="Withdraw this miss-sent daily collection submission and remove its approval notification from the Owner? Your recorded payment entries remain editable."
+        confirmLabel="Delete Submission"
+        variant="danger"
+        loading={deletingSubmission}
+        onConfirm={deleteTodaySubmission}
+        onCancel={() => setConfirmDeleteSubmission(false)}
+      />
     </div>
   );
 };

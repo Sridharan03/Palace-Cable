@@ -1,8 +1,9 @@
 import React, { useEffect, useState } from 'react';
-import { CheckCircle2, Megaphone, RotateCcw, ShieldCheck, X, XCircle } from 'lucide-react';
+import { CheckCircle2, Megaphone, RotateCcw, ShieldCheck, Trash2, X, XCircle } from 'lucide-react';
 import { apiFetch } from '../../lib/api.ts';
 import { formatDateTimeIST, formatINR } from '../../shared/date.ts';
 import { StatusText } from '../../components/ui/StatusText.tsx';
+import { ConfirmDialog } from '../../components/ui/ConfirmDialog.tsx';
 
 interface WorkerData {
   workerStats: Array<{
@@ -89,6 +90,8 @@ export const WorkerMonitoringPage: React.FC = () => {
   const [sessionNotice, setSessionNotice] = useState('');
   const [returnTarget, setReturnTarget] = useState<WorkerData['sessions'][0] | null>(null);
   const [returnReason, setReturnReason] = useState('');
+  const [deleteSubmissionTarget, setDeleteSubmissionTarget] = useState<WorkerData['sessions'][0] | null>(null);
+  const [deletingSubmission, setDeletingSubmission] = useState(false);
 
   const load = () => {
     setLoading(true);
@@ -101,6 +104,12 @@ export const WorkerMonitoringPage: React.FC = () => {
     load();
   }, []);
 
+  const notifyBellRefresh = () => {
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('cablenet:notifications-updated'));
+    }
+  };
+
   const verifySession = async (id: number) => {
     await apiFetch(`/api/admin/sessions/${id}/verify`, {
       method: 'POST',
@@ -108,6 +117,7 @@ export const WorkerMonitoringPage: React.FC = () => {
     });
     setSessionNotice('Worker daily collection accepted & verified.');
     setTimeout(() => setSessionNotice(''), 4000);
+    notifyBellRefresh();
     load();
   };
 
@@ -122,7 +132,25 @@ export const WorkerMonitoringPage: React.FC = () => {
     setReturnReason('');
     setSessionNotice('Returned daily collection to worker for review.');
     setTimeout(() => setSessionNotice(''), 4000);
+    notifyBellRefresh();
     load();
+  };
+
+  const handleDeleteSubmission = async () => {
+    if (!deleteSubmissionTarget) return;
+    setDeletingSubmission(true);
+    try {
+      await apiFetch(`/api/payments/sessions/${deleteSubmissionTarget.id}/submission`, {
+        method: 'DELETE',
+      });
+      setDeleteSubmissionTarget(null);
+      setSessionNotice('Miss-sent daily collection submission deleted and owner alert removed.');
+      setTimeout(() => setSessionNotice(''), 4000);
+      notifyBellRefresh();
+      load();
+    } finally {
+      setDeletingSubmission(false);
+    }
   };
 
   const resolveCorrection = async (id: number, decision: 'APPROVE' | 'REJECT') => {
@@ -238,6 +266,14 @@ export const WorkerMonitoringPage: React.FC = () => {
                   >
                     <XCircle className="w-3.5 h-3.5" />
                     Return to Worker
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setDeleteSubmissionTarget(s)}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-red-700 bg-white border border-red-300 rounded-lg hover:bg-red-50 cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    Delete Submission
                   </button>
                 </div>
               </div>
@@ -449,6 +485,17 @@ export const WorkerMonitoringPage: React.FC = () => {
                             Return
                           </button>
                         )}
+                        {(s.status === 'SUBMITTED' || s.status === 'RETURNED') && (
+                          <button
+                            type="button"
+                            onClick={() => setDeleteSubmissionTarget(s)}
+                            title="Delete miss-sent submission"
+                            className="inline-flex items-center gap-1 px-2 py-1 text-xs font-semibold text-red-700 border border-red-300 rounded hover:bg-red-50 cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            Delete
+                          </button>
+                        )}
                       </div>
                     ) : (
                       <span className="text-emerald-700 font-medium">
@@ -573,6 +620,21 @@ export const WorkerMonitoringPage: React.FC = () => {
           </form>
         </div>
       )}
+      {/* Delete Submission Confirmation Modal */}
+      <ConfirmDialog
+        open={Boolean(deleteSubmissionTarget)}
+        title="Delete Daily Collection Submission"
+        description={
+          deleteSubmissionTarget
+            ? `Delete the submitted handover for ${deleteSubmissionTarget.worker.fullName} (${deleteSubmissionTarget.sessionDate}) and remove its owner approval alert? Saved payment receipts will remain intact.`
+            : ''
+        }
+        confirmLabel="Delete Submission"
+        variant="danger"
+        loading={deletingSubmission}
+        onConfirm={handleDeleteSubmission}
+        onCancel={() => setDeleteSubmissionTarget(null)}
+      />
     </div>
   );
 };

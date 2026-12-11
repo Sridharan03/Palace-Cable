@@ -10,6 +10,7 @@ import {
   Printer,
   RotateCcw,
   Send,
+  Trash2,
   Tv,
   Wifi,
   X,
@@ -17,6 +18,7 @@ import {
 import { apiFetch } from '../../lib/api.ts';
 import { formatDateTimeIST, formatINR, getISTParts } from '../../shared/date.ts';
 import { StatusText } from '../../components/ui/StatusText.tsx';
+import { ConfirmDialog } from '../../components/ui/ConfirmDialog.tsx';
 import { useAuth } from '../../context/AuthContext.tsx';
 import { PWAInstallButton } from '../../components/PWAInstallButton.tsx';
 
@@ -137,6 +139,12 @@ export const WorkerCollectionsListPage: React.FC<{
   // View Reversal / Cancellation Status modal
   const [statusTarget, setStatusTarget] = useState<WorkerPayment | null>(null);
 
+  // Delete miss-sent submission or pending payment
+  const [confirmDeleteSubmission, setConfirmDeleteSubmission] = useState(false);
+  const [deletingSubmission, setDeletingSubmission] = useState(false);
+  const [deletePaymentTarget, setDeletePaymentTarget] = useState<WorkerPayment | null>(null);
+  const [deletingPayment, setDeletingPayment] = useState(false);
+
   const load = () => {
     setLoading(true);
     const params = new URLSearchParams({ pageSize: '50', status: statusFilter, service });
@@ -185,6 +193,12 @@ export const WorkerCollectionsListPage: React.FC<{
     setTimeout(() => setFeedbackMsg(''), 5000);
   };
 
+  const notifyBellRefresh = () => {
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('cablenet:notifications-updated'));
+    }
+  };
+
   const submitSession = async () => {
     setSubmittingSession(true);
     setFeedbackError('');
@@ -198,11 +212,50 @@ export const WorkerCollectionsListPage: React.FC<{
       });
       setSubmittedMsg("Today's collection submitted to Owner for acceptance & verification.");
       setHandoverNote('');
+      notifyBellRefresh();
       load();
     } catch (err) {
       setFeedbackError(err instanceof Error ? err.message : "Failed to submit today's collection");
     } finally {
       setSubmittingSession(false);
+    }
+  };
+
+  const handleDeleteSubmission = async () => {
+    if (!session?.id) return;
+    setDeletingSubmission(true);
+    setFeedbackError('');
+    try {
+      await apiFetch(`/api/payments/sessions/${session.id}/submission`, { method: 'DELETE' });
+      setConfirmDeleteSubmission(false);
+      setSubmittedMsg('');
+      showNotice('Miss-sent daily collection submission deleted and owner alert removed.');
+      notifyBellRefresh();
+      load();
+    } catch (err) {
+      setFeedbackError(err instanceof Error ? err.message : 'Failed to delete collection submission');
+      setConfirmDeleteSubmission(false);
+    } finally {
+      setDeletingSubmission(false);
+    }
+  };
+
+  const handleDeletePendingPayment = async () => {
+    if (!deletePaymentTarget) return;
+    setDeletingPayment(true);
+    setFeedbackError('');
+    try {
+      await apiFetch(`/api/payments/${deletePaymentTarget.id}`, { method: 'DELETE' });
+      const receipt = deletePaymentTarget.receiptNumber;
+      setDeletePaymentTarget(null);
+      showNotice(`Deleted miss-sent pending entry ${receipt} and cleared owner alert.`);
+      notifyBellRefresh();
+      load();
+    } catch (err) {
+      setFeedbackError(err instanceof Error ? err.message : 'Failed to delete pending entry');
+      setDeletePaymentTarget(null);
+    } finally {
+      setDeletingPayment(false);
     }
   };
 
@@ -238,6 +291,7 @@ export const WorkerCollectionsListPage: React.FC<{
       setCancelTarget(null);
       setCancelReason('');
       showNotice(`Pending entry ${cancelTarget.receiptNumber} cancelled successfully.`);
+      notifyBellRefresh();
       load();
     } catch (err) {
       setFeedbackError(err instanceof Error ? err.message : 'Failed to cancel pending entry');
@@ -314,15 +368,25 @@ export const WorkerCollectionsListPage: React.FC<{
                 session?.status === 'SUBMITTED' ? 'bg-blue-700 hover:bg-blue-800' : 'bg-slate-900 hover:bg-slate-800'
               }`}
             >
-              <Send className="w-3.5 h-3.5" />
-              {submittingSession
-                ? 'Submitting...'
-                : session?.status === 'SUBMITTED'
-                ? 'Re-submit Collection'
-                : "Submit Today's Collection"}
-            </button>
-          </div>
-        )}
+                <Send className="w-3.5 h-3.5" />
+                {submittingSession
+                  ? 'Submitting...'
+                  : session?.status === 'SUBMITTED'
+                  ? 'Re-submit Collection'
+                  : "Submit Today's Collection"}
+              </button>
+              {session?.status === 'SUBMITTED' && (
+                <button
+                  type="button"
+                  onClick={() => setConfirmDeleteSubmission(true)}
+                  className="min-h-[40px] inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-red-700 bg-white border border-red-300 hover:bg-red-50 rounded-xl cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  Delete Submission
+                </button>
+              )}
+            </div>
+          )}
       </div>
 
       {mode === 'today' && todaySummary && (
@@ -483,18 +547,32 @@ export const WorkerCollectionsListPage: React.FC<{
                   </button>
 
                   {canCancelPending && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setCancelTarget(p);
-                        setCancelReason('');
-                        setFeedbackError('');
-                      }}
-                      className="min-h-[38px] px-3 border border-red-300 text-red-700 bg-red-50 hover:bg-red-100 rounded-xl text-xs font-semibold cursor-pointer inline-flex items-center gap-1.5"
-                    >
-                      <Ban className="w-3.5 h-3.5" />
-                      Cancel Entry
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCancelTarget(p);
+                          setCancelReason('');
+                          setFeedbackError('');
+                        }}
+                        className="min-h-[38px] px-3 border border-red-300 text-red-700 bg-red-50 hover:bg-red-100 rounded-xl text-xs font-semibold cursor-pointer inline-flex items-center gap-1.5"
+                      >
+                        <Ban className="w-3.5 h-3.5" />
+                        Cancel Entry
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setDeletePaymentTarget(p);
+                          setFeedbackError('');
+                        }}
+                        className="min-h-[38px] px-3 border border-red-300 text-red-700 bg-white hover:bg-red-50 rounded-xl text-xs font-semibold cursor-pointer inline-flex items-center gap-1.5"
+                        title="Delete miss-sent pending entry"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        Delete
+                      </button>
+                    </>
                   )}
 
                   {canRequestReversal && (
@@ -746,6 +824,32 @@ export const WorkerCollectionsListPage: React.FC<{
           </form>
         </div>
       )}
+
+      <ConfirmDialog
+        open={confirmDeleteSubmission}
+        title="Delete Today's Collection Submission"
+        description="Withdraw this miss-sent daily collection submission and remove its approval alert from the Owner's notifications? Your recorded entries remain open so you can correct them and re-submit."
+        confirmLabel="Delete Submission"
+        variant="danger"
+        loading={deletingSubmission}
+        onConfirm={handleDeleteSubmission}
+        onCancel={() => setConfirmDeleteSubmission(false)}
+      />
+
+      <ConfirmDialog
+        open={Boolean(deletePaymentTarget)}
+        title="Delete Miss-Sent Pending Entry"
+        description={
+          deletePaymentTarget
+            ? `Permanently delete pending entry ${deletePaymentTarget.receiptNumber} (${formatINR(deletePaymentTarget.amountPaise)}) for ${deletePaymentTarget.customer.name} and remove its Owner approval alert?`
+            : ''
+        }
+        confirmLabel="Delete Pending Entry"
+        variant="danger"
+        loading={deletingPayment}
+        onConfirm={handleDeletePendingPayment}
+        onCancel={() => setDeletePaymentTarget(null)}
+      />
     </div>
   );
 };

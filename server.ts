@@ -48,7 +48,10 @@ import calendarRoutes from './src/server/routes/calendarRoutes.ts';
 import historicalImportRoutes from './src/server/routes/historicalImportRoutes.ts';
 import { catchUpMonthlyCycle, startMonthlyCycleScheduler } from './src/server/services/monthlyResetService.ts';
 import { startAutomaticBackupScheduler } from './src/server/services/backupService.ts';
-import { runStartupSafeBillingReconciliation } from './src/server/services/reconciliationService.ts';
+import {
+  clearPreviousDataPendingBalances,
+  runStartupSafeBillingReconciliation,
+} from './src/server/services/reconciliationService.ts';
 import {
   getGoogleSheetsConfigStatus,
   reconcileGoogleSheetsOnStartup,
@@ -383,6 +386,11 @@ async function startServer() {
           await catchUpMonthlyCycle();
         } catch (err) {
           console.error('[Monthly Cycle] Startup catch-up error:', err);
+        }
+        try {
+          await clearPreviousDataPendingBalances();
+        } catch (err) {
+          console.error('[Billing Baseline] Previous pending cleanup error:', err);
         }
         try {
           await runStartupSafeBillingReconciliation();

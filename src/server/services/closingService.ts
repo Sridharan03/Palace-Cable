@@ -1,7 +1,7 @@
 import crypto from 'crypto';
 import { getPrisma } from '../db.ts';
 import { createNotification, writeAuditLog } from '../audit.ts';
-import { formatMonthLabel, getISTParts } from '../../shared/date.ts';
+import { ACTIVE_PENDING_BASELINE_MONTH, formatMonthLabel, getISTParts } from '../../shared/date.ts';
 import { generateMonthlyInvoicesForAllActive } from './ledgerService.ts';
 
 export interface ClosingException {
@@ -126,7 +126,13 @@ export async function prepareMonthEndClosing(accountingMonth: string, actorId: n
 
     const custMonthInvs = invListByCustomer.get(c.id) || [];
     const inv = custMonthInvs[0];
-    const custAllInv = allInvByCustomer.get(c.id) || [];
+    const custAllInv = (allInvByCustomer.get(c.id) || []).filter(
+      (i) =>
+        i.status !== 'DEACTIVATED' &&
+        i.status !== 'CANCELLED' &&
+        !i.isDeactivatedInHistory &&
+        (accountingMonth >= ACTIVE_PENDING_BASELINE_MONTH ? i.accountingMonth >= ACTIVE_PENDING_BASELINE_MONTH : true)
+    );
     const priorUnpaidPaise = custAllInv
       .filter((i) => i.accountingMonth < accountingMonth && i.remainingDuePaise > 0)
       .reduce((s, i) => s + i.remainingDuePaise, 0);
@@ -374,7 +380,13 @@ export async function finalizeMonthEndClosing(accountingMonth: string, ownerId: 
 
     const custSnapshots = customers.map((c) => {
       const inv = invMap.get(c.id);
-      const custAll = allInvMap.get(c.id) || [];
+      const custAll = (allInvMap.get(c.id) || []).filter(
+        (i) =>
+          i.status !== 'DEACTIVATED' &&
+          i.status !== 'CANCELLED' &&
+          !i.isDeactivatedInHistory &&
+          (accountingMonth >= ACTIVE_PENDING_BASELINE_MONTH ? i.accountingMonth >= ACTIVE_PENDING_BASELINE_MONTH : true)
+      );
       const priorUnpaidPaise = custAll
         .filter((i) => i.accountingMonth < accountingMonth && i.remainingDuePaise > 0)
         .reduce((s, i) => s + i.remainingDuePaise, 0);

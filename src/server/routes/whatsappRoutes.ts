@@ -2,7 +2,7 @@ import { Router } from 'express';
 import { z } from 'zod';
 import { ciContains, getPrisma } from '../db.ts';
 import { requireAuth, type AuthedRequest } from '../auth.ts';
-import { formatDateDDMMYYYY, getISTParts } from '../../shared/date.ts';
+import { ACTIVE_PENDING_BASELINE_MONTH, formatDateDDMMYYYY, getISTParts } from '../../shared/date.ts';
 import {
   buildWhatsAppClickToChatUrl,
   buildWhatsAppTemplateMessage,
@@ -59,7 +59,14 @@ router.get('/click-to-chat-customers', requireAuth, async (req, res) => {
       orderBy: [{ area: 'asc' }, { name: 'asc' }],
       include: {
         invoices: {
-          where: { accountingMonth: { lte: currMonth } },
+          where: {
+            accountingMonth:
+              currMonth >= ACTIVE_PENDING_BASELINE_MONTH
+                ? { gte: ACTIVE_PENDING_BASELINE_MONTH, lte: currMonth }
+                : { lte: currMonth },
+            status: { notIn: ['DEACTIVATED', 'CANCELLED'] },
+            isDeactivatedInHistory: false,
+          },
           orderBy: [{ accountingMonth: 'asc' }, { id: 'asc' }],
         },
         payments: {

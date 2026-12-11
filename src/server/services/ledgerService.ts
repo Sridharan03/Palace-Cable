@@ -2,7 +2,7 @@ import crypto from 'crypto';
 import type { Prisma } from '@prisma/client';
 import { getPrisma } from '../db.ts';
 import { createNotification, writeAuditLog } from '../audit.ts';
-import { addISTCalendarDays, formatMonthLabel, getISTParts, shiftYearMonth } from '../../shared/date.ts';
+import { ACTIVE_PENDING_BASELINE_MONTH, addISTCalendarDays, formatMonthLabel, getISTParts, shiftYearMonth } from '../../shared/date.ts';
 
 type Tx = Prisma.TransactionClient;
 
@@ -287,10 +287,13 @@ async function applyConfirmedPaymentAccountingTx(
     });
   }
 
-  // Allocate payment FIFO across ALL unpaid invoices (oldest unpaid bill first, including closed prior months)
+  // Allocate payment FIFO across unpaid active-period invoices (from 2026-12 onward, oldest unpaid bill first)
   const openInvoices = await tx.invoice.findMany({
     where: {
       customerId: customer.id,
+      ...(params.accountingMonth >= ACTIVE_PENDING_BASELINE_MONTH
+        ? { accountingMonth: { gte: ACTIVE_PENDING_BASELINE_MONTH } }
+        : {}),
       remainingDuePaise: { gt: 0 },
       status: { notIn: ['DEACTIVATED', 'CANCELLED'] },
       isDeactivatedInHistory: false,
@@ -583,6 +586,20 @@ export async function approvePendingPaymentTx(params: {
       tx as unknown as ReturnType<typeof getPrisma>
     );
 
+    const staleNotifs = await tx.notification.findMany({
+      where: {
+        OR: [
+          { message: { contains: payment.receiptNumber } },
+          { title: { contains: payment.receiptNumber } },
+        ],
+      },
+      select: { id: true },
+    });
+    const staleIds = staleNotifs.map((n) => n.id);
+    if (staleIds.length > 0) {
+      await tx.notification.deleteMany({ where: { id: { in: staleIds } } });
+    }
+
     await createNotification(
       {
         userId: payment.collectedById,
@@ -680,6 +697,20 @@ export async function cancelOrRejectPendingPaymentTx(params: {
       },
       tx as unknown as ReturnType<typeof getPrisma>
     );
+
+    const staleNotifs = await tx.notification.findMany({
+      where: {
+        OR: [
+          { message: { contains: payment.receiptNumber } },
+          { title: { contains: payment.receiptNumber } },
+        ],
+      },
+      select: { id: true },
+    });
+    const staleIds = staleNotifs.map((n) => n.id);
+    if (staleIds.length > 0) {
+      await tx.notification.deleteMany({ where: { id: { in: staleIds } } });
+    }
 
     if (params.actorRole === 'OWNER' && payment.collectedById !== params.actorId) {
       await createNotification(
@@ -1680,12 +1711,16 @@ export async function getCustomerCurrentBalance(
   const activeInvoices = allInvoices.filter(
     (i) => i.status !== 'DEACTIVATED' && i.status !== 'CANCELLED' && !i.isDeactivatedInHistory
   );
+  const effectiveActiveInvoices =
+    month >= ACTIVE_PENDING_BASELINE_MONTH
+      ? activeInvoices.filter((i) => i.accountingMonth >= ACTIVE_PENDING_BASELINE_MONTH)
+      : activeInvoices;
   const creditBalancePaise = credits._sum.remainingPaise || 0;
   const currMonthInvoices = activeInvoices.filter((i) => i.accountingMonth === month);
   const inv = currMonthInvoices.find((i) => i.serviceScope === 'COMBINED') || currMonthInvoices[0];
-  const priorUnpaidInvoices = activeInvoices.filter((i) => i.accountingMonth < month && i.remainingDuePaise > 0);
+  const priorUnpaidInvoices = effectiveActiveInvoices.filter((i) => i.accountingMonth < month && i.remainingDuePaise > 0);
   const priorUnpaidPaise = priorUnpaidInvoices.reduce((s, i) => s + i.remainingDuePaise, 0);
-  const unpaidInvoices = activeInvoices.filter((i) => i.remainingDuePaise > 0);
+  const unpaidInvoices = effectiveActiveInvoices.filter((i) => i.remainingDuePaise > 0);
   const pendingMonthsList = buildPendingMonthsList(unpaidInvoices, {
     monthlyBillPaise: monthlyRatePaise,
   });

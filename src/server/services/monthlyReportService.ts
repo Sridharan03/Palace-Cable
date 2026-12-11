@@ -1,5 +1,6 @@
 import { getPrisma } from '../db.ts';
 import {
+  ACTIVE_PENDING_BASELINE_MONTH,
   formatDateDDMMYYYY,
   formatDateTimeIST,
   formatMonthLabel,
@@ -247,7 +248,15 @@ export async function buildMonthlyReportData(accountingMonth: string): Promise<M
       })
     : customers.map((c) => {
         const inv = invMap.get(c.id);
-        const custAll = allInvByCust.get(c.id) || [];
+        const custAll = (allInvByCust.get(c.id) || []).filter(
+          (i) =>
+            i.status !== 'DEACTIVATED' &&
+            i.status !== 'CANCELLED' &&
+            !i.isDeactivatedInHistory &&
+            (accountingMonth >= ACTIVE_PENDING_BASELINE_MONTH
+              ? i.accountingMonth >= ACTIVE_PENDING_BASELINE_MONTH
+              : true)
+        );
         const priorUnpaid = custAll
           .filter((i) => i.accountingMonth < accountingMonth && i.remainingDuePaise > 0)
           .reduce((s, i) => s + i.remainingDuePaise, 0);

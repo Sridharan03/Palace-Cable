@@ -82,6 +82,51 @@ router.post('/notifications/read-all', requireAuth, async (req: AuthedRequest, r
   return res.json({ ok: true });
 });
 
+router.delete('/notifications/:id', requireAuth, async (req: AuthedRequest, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    return res.status(400).json({ error: 'Invalid notification ID' });
+  }
+  const prisma = getPrisma();
+  const role = req.authUser!.role;
+  const userId = req.authUser!.id;
+
+  const existing = await prisma.notification.findFirst({
+    where: {
+      id,
+      ...(role === 'OWNER'
+        ? { OR: [{ targetRole: 'OWNER' }, { targetRole: 'ALL' }, { userId }] }
+        : { OR: [{ userId }, { targetRole: 'ALL' }, { AND: [{ targetRole: 'WORKER' }, { userId: null }] }] }),
+    },
+    select: { id: true },
+  });
+  if (!existing) {
+    return res.status(404).json({ error: 'Notification not found' });
+  }
+
+  await prisma.notification.delete({ where: { id: existing.id } });
+  return res.json({ ok: true, deletedId: existing.id });
+});
+
+router.delete('/notifications', requireAuth, async (req: AuthedRequest, res) => {
+  const prisma = getPrisma();
+  const role = req.authUser!.role;
+  const userId = req.authUser!.id;
+
+  const visible = await prisma.notification.findMany({
+    where:
+      role === 'OWNER'
+        ? { OR: [{ targetRole: 'OWNER' }, { targetRole: 'ALL' }, { userId }] }
+        : { OR: [{ userId }, { targetRole: 'ALL' }, { AND: [{ targetRole: 'WORKER' }, { userId: null }] }] },
+    select: { id: true },
+  });
+  const ids = visible.map((n) => n.id);
+  if (ids.length > 0) {
+    await prisma.notification.deleteMany({ where: { id: { in: ids } } });
+  }
+  return res.json({ ok: true, deletedCount: ids.length });
+});
+
 // Worker Monitoring (OWNER ONLY)
 router.get('/workers', requireAuth, requireRole('OWNER'), async (_req, res) => {
   const prisma = getPrisma();
@@ -288,6 +333,18 @@ router.post('/sessions/:id/verify', requireAuth, requireRole('OWNER'), async (re
     ipAddress: req.ip,
   });
 
+  // Remove stale Owner approval alerts for this submitted collection session
+  const staleOwnerNotifs = await prisma.notification.findMany({
+    where: { targetRole: 'OWNER', title: 'Daily Collection Submitted for Acceptance' },
+    select: { id: true, message: true },
+  });
+  const staleIds = staleOwnerNotifs
+    .filter((n) => n.message.includes(existing.sessionDate) && n.message.includes(existing.worker.fullName))
+    .map((n) => n.id);
+  if (staleIds.length > 0) {
+    await prisma.notification.deleteMany({ where: { id: { in: staleIds } } });
+  }
+
   await createNotification({
     userId: existing.workerId,
     targetRole: 'WORKER',
@@ -307,7 +364,10 @@ router.post('/sessions/:id/return', requireAuth, requireRole('OWNER'), async (re
     return res.status(400).json({ error: 'Please enter a short reason to return this collection to the worker.' });
   }
   const prisma = getPrisma();
-  const existing = await prisma.collectionSession.findUnique({ where: { id } });
+  const existing = await prisma.collectionSession.findUnique({
+    where: { id },
+    include: { worker: { select: { id: true, fullName: true } } },
+  });
   if (!existing) return res.status(404).json({ error: 'Collection session not found' });
 
   const updated = await prisma.collectionSession.update({
@@ -330,6 +390,17 @@ router.post('/sessions/:id/return', requireAuth, requireRole('OWNER'), async (re
     newData: { status: 'OPEN' },
     ipAddress: req.ip,
   });
+
+  const staleOwnerNotifs = await prisma.notification.findMany({
+    where: { targetRole: 'OWNER', title: 'Daily Collection Submitted for Acceptance' },
+    select: { id: true, message: true },
+  });
+  const staleIds = staleOwnerNotifs
+    .filter((n) => n.message.includes(existing.sessionDate) && n.message.includes(existing.worker.fullName))
+    .map((n) => n.id);
+  if (staleIds.length > 0) {
+    await prisma.notification.deleteMany({ where: { id: { in: staleIds } } });
+  }
 
   await createNotification({
     userId: existing.workerId,

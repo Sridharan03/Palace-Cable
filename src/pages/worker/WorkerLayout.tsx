@@ -1,6 +1,7 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   AlertCircle,
+  Bell,
   IndianRupee,
   LayoutDashboard,
   LogOut,
@@ -13,6 +14,7 @@ import {
 } from 'lucide-react';
 import { BrandLogo } from '../../components/BrandLogo.tsx';
 import { useAuth } from '../../context/AuthContext.tsx';
+import { apiFetch } from '../../lib/api.ts';
 import { formatDateDDMMYYYY, getISTParts } from '../../shared/date.ts';
 
 export const WORKER_MAIN_NAV = [
@@ -51,7 +53,25 @@ export const WorkerLayout: React.FC<{
 }> = ({ currentPath, onNavigate, children }) => {
   const { user, business, logout } = useAuth();
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [unreadCount, setUnreadCount] = useState(0);
   const ist = getISTParts();
+
+  useEffect(() => {
+    let active = true;
+    const fetchUnread = () => {
+      apiFetch<{ unreadCount: number }>('/api/admin/notifications')
+        .then((r) => {
+          if (active) setUnreadCount(r.unreadCount || 0);
+        })
+        .catch(() => {});
+    };
+    fetchUnread();
+    window.addEventListener('cablenet:notifications-updated', fetchUnread);
+    return () => {
+      active = false;
+      window.removeEventListener('cablenet:notifications-updated', fetchUnread);
+    };
+  }, [currentPath]);
 
   const activeLabel = getWorkerActiveLabel(currentPath);
 
@@ -171,6 +191,24 @@ export const WorkerLayout: React.FC<{
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => onNavigate('/worker/notifications')}
+              aria-label="Notifications"
+              title="Notifications"
+              className={`relative p-2 rounded-lg border cursor-pointer shrink-0 ${
+                currentPath.startsWith('/worker/notifications')
+                  ? 'bg-blue-50 border-blue-200 text-blue-700'
+                  : 'border-slate-200 text-slate-600 hover:text-slate-900 hover:bg-slate-50'
+              }`}
+            >
+              <Bell className="w-4 h-4" />
+              {unreadCount > 0 && (
+                <span className="absolute -top-1.5 -right-1.5 min-w-[18px] h-[18px] px-1 rounded-full bg-red-600 text-white text-[10px] font-bold flex items-center justify-center tabular-nums">
+                  {unreadCount > 99 ? '99+' : unreadCount}
+                </span>
+              )}
+            </button>
             {!currentPath.startsWith('/worker/collect') && (
               <button
                 type="button"

@@ -1,4 +1,5 @@
 export const IST_TIMEZONE = 'Asia/Kolkata';
+export const ACTIVE_PENDING_BASELINE_MONTH = '2026-12';
 
 export function formatINR(paise: number, showDecimals = false): string {
   const rupees = paise / 100;

@@ -10,6 +10,7 @@ import {
   RotateCcw,
   Search,
   ShieldAlert,
+  Trash2,
   Tv,
   Wifi,
   X,
@@ -19,6 +20,7 @@ import { apiFetch } from '../../lib/api.ts';
 import { formatDateDDMMYYYY, formatDateTimeIST, formatINR, getISTParts } from '../../shared/date.ts';
 import { type WhatsAppCustomerContext } from '../../shared/whatsapp.ts';
 import { StatusText } from '../../components/ui/StatusText.tsx';
+import { ConfirmDialog } from '../../components/ui/ConfirmDialog.tsx';
 import { WhatsAppComposerModal } from '../../components/WhatsAppComposerModal.tsx';
 
 type ServiceFilter = 'ALL' | 'CABLE' | 'INTERNET';
@@ -154,6 +156,8 @@ export const PaymentsRegisterPage: React.FC<{
     auditLogs: AuditEntry[];
   } | null>(null);
   const [waCustomer, setWaCustomer] = useState<WhatsAppCustomerContext | null>(null);
+  const [deletePendingTarget, setDeletePendingTarget] = useState<PaymentRow | null>(null);
+  const [deletingPending, setDeletingPending] = useState(false);
 
   const load = () => {
     setLoading(true);
@@ -275,11 +279,35 @@ export const PaymentsRegisterPage: React.FC<{
       setActionReversalTarget(null);
       setBannerMsg(notice);
       setTimeout(() => setBannerMsg(''), 5000);
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('cablenet:notifications-updated'));
+      }
       load();
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'Action failed');
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const handleDeletePending = async () => {
+    if (!deletePendingTarget) return;
+    setDeletingPending(true);
+    try {
+      await apiFetch(`/api/payments/${deletePendingTarget.id}`, { method: 'DELETE' });
+      const receipt = deletePendingTarget.receiptNumber;
+      setDeletePendingTarget(null);
+      setBannerMsg(`Deleted miss-sent pending entry ${receipt} and removed its owner alert.`);
+      setTimeout(() => setBannerMsg(''), 5000);
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('cablenet:notifications-updated'));
+      }
+      load();
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : 'Failed to delete pending entry');
+      setDeletePendingTarget(null);
+    } finally {
+      setDeletingPending(false);
     }
   };
 
@@ -623,6 +651,15 @@ export const PaymentsRegisterPage: React.FC<{
                               >
                                 <XCircle className="w-3.5 h-3.5" />
                                 Reject Entry
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setDeletePendingTarget(p)}
+                                className="inline-flex items-center gap-1 px-2 py-1 text-xs font-semibold text-red-700 bg-white border border-red-300 hover:bg-red-50 rounded cursor-pointer"
+                                title="Delete miss-sent pending entry"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                                Delete
                               </button>
                             </>
                           )}
@@ -995,6 +1032,21 @@ export const PaymentsRegisterPage: React.FC<{
         customer={waCustomer}
         initialTemplate="PAYMENT_CONFIRMATION"
         onClose={() => setWaCustomer(null)}
+      />
+
+      <ConfirmDialog
+        open={Boolean(deletePendingTarget)}
+        title="Delete Miss-Sent Pending Entry"
+        description={
+          deletePendingTarget
+            ? `Permanently delete pending payment ${deletePendingTarget.receiptNumber} (${formatINR(deletePendingTarget.amountPaise)}) for ${deletePendingTarget.customer.name} and clear its approval notification?`
+            : ''
+        }
+        confirmLabel="Delete Pending Entry"
+        variant="danger"
+        loading={deletingPending}
+        onConfirm={handleDeletePending}
+        onCancel={() => setDeletePendingTarget(null)}
       />
     </div>
   );

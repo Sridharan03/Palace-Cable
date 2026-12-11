@@ -2,7 +2,13 @@ import { Router } from 'express';
 import { z } from 'zod';
 import { getPrisma } from '../db.ts';
 import { requireAuth, requireRole, type AuthedRequest } from '../auth.ts';
-import { formatDateDDMMYYYY, formatMonthLabel, getISTParts, rupeesToPaise } from '../../shared/date.ts';
+import {
+  ACTIVE_PENDING_BASELINE_MONTH,
+  formatDateDDMMYYYY,
+  formatMonthLabel,
+  getISTParts,
+  rupeesToPaise,
+} from '../../shared/date.ts';
 import {
   applyAccountAdjustmentTx,
   buildPendingMonthsList,
@@ -93,10 +99,15 @@ router.get('/monthly', requireAuth, requireRole('OWNER'), async (req, res) => {
     const hasMonthInv = activeMonthScoped.length > 0;
     const primaryInv = activeMonthScoped[0] || custMonthScoped[0];
 
-    const priorUnpaidPaise = custAll
+    const activeCycleInvoices =
+      month >= ACTIVE_PENDING_BASELINE_MONTH
+        ? custAll.filter((i) => i.accountingMonth >= ACTIVE_PENDING_BASELINE_MONTH)
+        : custAll;
+
+    const priorUnpaidPaise = activeCycleInvoices
       .filter((i) => i.accountingMonth < month && i.remainingDuePaise > 0)
       .reduce((s, i) => s + i.remainingDuePaise, 0);
-    const cumulativeDuePaise = custAll
+    const cumulativeDuePaise = activeCycleInvoices
       .filter((i) => i.remainingDuePaise > 0)
       .reduce((s, i) => s + i.remainingDuePaise, 0);
     const creditBalancePaise = creditMap.get(c.id) || 0;
@@ -527,7 +538,13 @@ router.get('/outstanding', requireAuth, async (req, res) => {
       orderBy: { customerCode: 'asc' },
     }),
     prisma.invoice.findMany({
-      where: { accountingMonth: { lte: month }, customer: { isDeleted: false } },
+      where: {
+        accountingMonth:
+          month >= ACTIVE_PENDING_BASELINE_MONTH
+            ? { gte: ACTIVE_PENDING_BASELINE_MONTH, lte: month }
+            : { lte: month },
+        customer: { isDeleted: false },
+      },
       orderBy: [{ customerId: 'asc' }, { accountingMonth: 'asc' }, { id: 'asc' }],
     }),
     prisma.payment.findMany({
@@ -784,7 +801,15 @@ router.get('/statement/:customerId', requireAuth, async (req, res) => {
       _sum: { remainingPaise: true },
     }),
     prisma.invoice.findMany({
-      where: { customerId, accountingMonth: { lte: month } },
+      where: {
+        customerId,
+        accountingMonth:
+          month >= ACTIVE_PENDING_BASELINE_MONTH
+            ? { gte: ACTIVE_PENDING_BASELINE_MONTH, lte: month }
+            : { lte: month },
+        status: { notIn: ['DEACTIVATED', 'CANCELLED'] },
+        isDeactivatedInHistory: false,
+      },
       orderBy: { accountingMonth: 'asc' },
     }),
   ]);

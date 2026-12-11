@@ -263,6 +263,94 @@ router.post('/sessions/:id/submit', requireAuth, async (req: AuthedRequest, res)
   return res.json({ session: { ...updated, ...stats } });
 });
 
+// Delete a miss-sent daily collection handover submission (Worker own or Owner) when not yet verified
+router.delete('/sessions/:id/submission', requireAuth, async (req: AuthedRequest, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    return res.status(400).json({ error: 'Invalid session ID' });
+  }
+
+  const prisma = getPrisma();
+  const existing = await prisma.collectionSession.findUnique({
+    where: { id },
+    include: { worker: { select: { id: true, fullName: true } } },
+  });
+  if (!existing) {
+    return res.status(404).json({ error: 'Collection session not found' });
+  }
+  if (req.authUser!.role === 'WORKER' && existing.workerId !== req.authUser!.id) {
+    return res.status(403).json({ error: 'Cannot delete another worker collection submission' });
+  }
+  if (existing.status === 'VERIFIED') {
+    return res.status(400).json({ error: 'Verified collection sessions cannot be deleted.' });
+  }
+
+  const stats = await getWorkerDayTotals(existing.workerId, existing.sessionDate);
+  const shouldDeleteRow = stats.totalEnteredCount === 0;
+
+  const result = await prisma.$transaction(async (tx) => {
+    let updatedSession = null;
+    if (shouldDeleteRow) {
+      await tx.collectionSession.delete({ where: { id: existing.id } });
+    } else {
+      updatedSession = await tx.collectionSession.update({
+        where: { id: existing.id },
+        data: {
+          status: 'OPEN',
+          submittedAt: null,
+          verifiedById: null,
+          verifiedAt: null,
+          notes: null,
+          cashTotalPaise: stats.cashTotalPaise,
+          upiTotalPaise: stats.upiTotalPaise,
+          transactionCount: stats.transactionCount,
+        },
+        include: {
+          worker: { select: { id: true, fullName: true, username: true, phone: true } },
+          verifiedBy: { select: { id: true, fullName: true } },
+        },
+      });
+    }
+
+    const ownerNotifs = await tx.notification.findMany({
+      where: {
+        targetRole: 'OWNER',
+        title: 'Daily Collection Submitted for Acceptance',
+      },
+      select: { id: true, message: true },
+    });
+    const matchingNotifIds = ownerNotifs
+      .filter((n) => n.message.includes(existing.sessionDate) && n.message.includes(existing.worker.fullName))
+      .map((n) => n.id);
+    if (matchingNotifIds.length > 0) {
+      await tx.notification.deleteMany({ where: { id: { in: matchingNotifIds } } });
+    }
+
+    await writeAuditLog(
+      {
+        userId: req.authUser!.id,
+        userRole: req.authUser!.role,
+        actionType: 'SESSION_SUBMISSION_DELETED',
+        entityType: 'CollectionSession',
+        entityId: existing.id,
+        previousData: {
+          workerId: existing.workerId,
+          sessionDate: existing.sessionDate,
+          status: existing.status,
+          submittedAt: existing.submittedAt,
+        },
+        newData: shouldDeleteRow ? { deleted: true } : { status: 'OPEN', submittedAt: null },
+        ipAddress: req.ip,
+      },
+      tx as unknown as ReturnType<typeof getPrisma>
+    );
+
+    return { deletedSession: shouldDeleteRow, session: updatedSession ? { ...updatedSession, ...stats } : null };
+  });
+
+  return res.json({ ok: true, ...result });
+});
+
 router.get('/', requireAuth, async (req: AuthedRequest, res) => {
   const prisma = getPrisma();
   const search = String(req.query.search || '').trim();
@@ -636,6 +724,83 @@ router.post('/:id/reject', requireAuth, requireRole('OWNER'), async (req: Authed
   } catch (err) {
     return res.status(400).json({ error: err instanceof Error ? err.message : 'Reject failed' });
   }
+});
+
+// Permanently delete a miss-sent PENDING_APPROVAL entry (and its Owner/Worker pending notifications)
+router.delete('/:id', requireAuth, async (req: AuthedRequest, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    return res.status(400).json({ error: 'Invalid payment ID' });
+  }
+
+  const prisma = getPrisma();
+  const payment = await prisma.payment.findUnique({
+    where: { id },
+    include: {
+      customer: { select: { id: true, customerCode: true, name: true } },
+    },
+  });
+  if (!payment) {
+    return res.status(404).json({ error: 'Payment entry not found' });
+  }
+  if (req.authUser!.role === 'WORKER' && payment.collectedById !== req.authUser!.id) {
+    return res.status(403).json({ error: 'Workers can only delete their own pending entries.' });
+  }
+  if (payment.status !== 'PENDING_APPROVAL') {
+    return res.status(400).json({
+      error: 'Only pending approval entries can be deleted. Approved/confirmed payments require reversal.',
+    });
+  }
+
+  await prisma.$transaction(async (tx) => {
+    await tx.correctionRequest.deleteMany({ where: { paymentId: payment.id } });
+    await tx.paymentReversal.deleteMany({ where: { originalPaymentId: payment.id } });
+    await tx.paymentAllocation.deleteMany({ where: { paymentId: payment.id } });
+
+    const relatedNotifs = await tx.notification.findMany({
+      where: {
+        OR: [
+          { message: { contains: payment.receiptNumber } },
+          { title: { contains: payment.receiptNumber } },
+        ],
+      },
+      select: { id: true },
+    });
+    const notifIds = relatedNotifs.map((n) => n.id);
+    if (notifIds.length > 0) {
+      await tx.notification.deleteMany({ where: { id: { in: notifIds } } });
+    }
+
+    await tx.payment.delete({ where: { id: payment.id } });
+
+    await writeAuditLog(
+      {
+        userId: req.authUser!.id,
+        userRole: req.authUser!.role,
+        actionType: 'PENDING_PAYMENT_DELETED',
+        entityType: 'Payment',
+        entityId: payment.id,
+        previousData: {
+          receiptNumber: payment.receiptNumber,
+          transactionId: payment.transactionId,
+          customerCode: payment.customer.customerCode,
+          customerName: payment.customer.name,
+          amountPaise: payment.amountPaise,
+          method: payment.method,
+          status: payment.status,
+        },
+        newData: { deleted: true },
+        ipAddress: req.ip,
+      },
+      tx as unknown as ReturnType<typeof getPrisma>
+    );
+  });
+
+  return res.json({
+    ok: true,
+    deletedId: payment.id,
+    receiptNumber: payment.receiptNumber,
+  });
 });
 
 // Worker (own confirmed) or Owner requests reversal of an approved entry

@@ -1,6 +1,11 @@
 import type { Prisma } from '@prisma/client';
 import { getPrisma } from '../db.ts';
-import { addISTDaysToIsoDate, formatDateDDMMYYYY, getISTParts } from '../../shared/date.ts';
+import {
+  ACTIVE_PENDING_BASELINE_MONTH,
+  addISTDaysToIsoDate,
+  formatDateDDMMYYYY,
+  getISTParts,
+} from '../../shared/date.ts';
 import {
   buildWhatsAppClickToChatUrl,
   buildWhatsAppTemplateMessage,
@@ -84,7 +89,15 @@ export async function getRollingCycleDueReminders(
       where: customerWhere,
       include: {
         invoices: {
-          where: { accountingMonth: { lte: currentMonth }, remainingDuePaise: { gt: 0 } },
+          where: {
+            accountingMonth:
+              currentMonth >= ACTIVE_PENDING_BASELINE_MONTH
+                ? { gte: ACTIVE_PENDING_BASELINE_MONTH, lte: currentMonth }
+                : { lte: currentMonth },
+            remainingDuePaise: { gt: 0 },
+            status: { notIn: ['DEACTIVATED', 'CANCELLED'] },
+            isDeactivatedInHistory: false,
+          },
           orderBy: { accountingMonth: 'asc' },
         },
         payments: {
