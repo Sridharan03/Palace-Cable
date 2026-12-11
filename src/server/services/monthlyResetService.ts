@@ -147,15 +147,16 @@ export async function catchUpMonthlyCycle(now: Date = new Date()): Promise<{
   const ist = getISTParts(now);
   const currMonth = ist.yearMonth;
 
-  // Find all historical accountingMonths (< currMonth) from invoices, payments, or billing periods
+  // Find all non-historical accountingMonths (< currMonth) from live billing invoices, payments, or open billing periods
+  // Historical / pending-import invoices (isHistorical: true) must NOT trigger auto-closing or fabricate bills for all other customers.
   const [invMonths, payMonths, openPeriods] = await Promise.all([
     prisma.invoice.findMany({
-      where: { accountingMonth: { lt: currMonth } },
+      where: { accountingMonth: { lt: currMonth }, isHistorical: false },
       distinct: ['accountingMonth'],
       select: { accountingMonth: true },
     }),
     prisma.payment.findMany({
-      where: { accountingMonth: { lt: currMonth } },
+      where: { accountingMonth: { lt: currMonth }, isHistorical: false },
       distinct: ['accountingMonth'],
       select: { accountingMonth: true },
     }),

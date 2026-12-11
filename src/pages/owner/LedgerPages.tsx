@@ -218,7 +218,7 @@ export const MonthlyAccountsPage: React.FC<{
         </div>
         {month < currentYearMonth && (
           <span className="text-[11px] text-slate-500">
-            Viewing historical month · Cable bills apply from Aug 2026 onward
+            Viewing historical month · Cable charges match current month from Aug 2026 onward
           </span>
         )}
       </div>

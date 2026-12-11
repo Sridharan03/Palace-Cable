@@ -26,7 +26,10 @@ router.get('/monthly', requireAuth, requireRole('OWNER'), async (req, res) => {
   const serviceRaw = String(req.query.service || 'ALL').toUpperCase();
   const service = serviceRaw === 'CABLE' || serviceRaw === 'INTERNET' ? serviceRaw : 'ALL';
 
-  const [customers, invoices, allInvoicesUpToMonth, credits] = await Promise.all([
+  const currentIstMonth = getISTParts().yearMonth;
+  const isPastMonth = month < currentIstMonth;
+
+  const [customers, invoices, allInvoicesUpToMonth, currentMonthInvoices, credits] = await Promise.all([
     prisma.customer.findMany({
       where: { isDeleted: false },
       orderBy: { customerCode: 'asc' },
@@ -36,6 +39,9 @@ router.get('/monthly', requireAuth, requireRole('OWNER'), async (req, res) => {
       where: { accountingMonth: { lte: month }, customer: { isDeleted: false } },
       orderBy: { accountingMonth: 'asc' },
     }),
+    month === currentIstMonth
+      ? Promise.resolve([] as Awaited<ReturnType<typeof prisma.invoice.findMany>>)
+      : prisma.invoice.findMany({ where: { accountingMonth: currentIstMonth } }),
     prisma.customerCredit.groupBy({
       by: ['customerId'],
       where: { remainingPaise: { gt: 0 } },
@@ -43,14 +49,17 @@ router.get('/monthly', requireAuth, requireRole('OWNER'), async (req, res) => {
     }),
   ]);
 
-  const currentIstMonth = getISTParts().yearMonth;
-  const isPastMonth = month < currentIstMonth;
-
   const invListMap = new Map<number, typeof invoices>();
   for (const inv of invoices) {
     const arr = invListMap.get(inv.customerId) || [];
     arr.push(inv);
     invListMap.set(inv.customerId, arr);
+  }
+  const currIstInvMap = new Map<number, typeof invoices>();
+  for (const inv of month === currentIstMonth ? invoices : currentMonthInvoices) {
+    const arr = currIstInvMap.get(inv.customerId) || [];
+    arr.push(inv);
+    currIstInvMap.set(inv.customerId, arr);
   }
   const allInvMap = new Map<number, typeof allInvoicesUpToMonth>();
   for (const i of allInvoicesUpToMonth) {
@@ -75,6 +84,16 @@ router.get('/monthly', requireAuth, requireRole('OWNER'), async (req, res) => {
     const hasMonthInv = custMonthScoped.length > 0;
     const primaryInv = custMonthScoped[0];
 
+    const currIstScoped = (currIstInvMap.get(c.id) || []).filter((inv) => matchesInvoiceScope(inv, service));
+    const currentMonthCablePaise =
+      service === 'INTERNET'
+        ? 0
+        : currIstScoped.length > 0
+        ? currIstScoped.reduce((s, i) => s + i.cableChargePaise, 0)
+        : c.status === 'ACTIVE' && c.cableEnabled
+        ? c.cableChargePaise
+        : 0;
+
     const priorUnpaidPaise = custAll
       .filter((i) => i.accountingMonth < month && i.remainingDuePaise > 0)
       .reduce((s, i) => s + i.remainingDuePaise, 0);
@@ -83,14 +102,30 @@ router.get('/monthly', requireAuth, requireRole('OWNER'), async (req, res) => {
       .reduce((s, i) => s + i.remainingDuePaise, 0);
     const creditBalancePaise = creditMap.get(c.id) || 0;
 
-    const cable = hasMonthInv
-      ? custMonthScoped.reduce((s, i) => s + i.cableChargePaise, 0)
-      : !isPastMonth && c.status === 'ACTIVE' && c.cableEnabled
-      ? c.cableChargePaise
+    const allDeactivated = hasMonthInv && custMonthScoped.every((i) => i.isDeactivatedInHistory);
+    const totalPaid = hasMonthInv
+      ? custMonthScoped.reduce((s, i) => s + i.paidAmountPaise + i.creditAppliedPaise, 0)
       : 0;
+    const totalCreditApplied = hasMonthInv
+      ? custMonthScoped.reduce((s, i) => s + i.creditAppliedPaise, 0)
+      : 0;
+
+    const invCable = hasMonthInv ? custMonthScoped.reduce((s, i) => s + i.cableChargePaise, 0) : 0;
+    const canSyncPastCable = isPastMonth && month >= '2026-08' && service !== 'INTERNET' && !allDeactivated;
+    const isExcelPendingOnly = hasMonthInv && custMonthScoped.some((i) => i.historicalSource === 'EXCEL_PENDING_IMPORT');
+    const cable = hasMonthInv
+      ? canSyncPastCable &&
+        !isExcelPendingOnly &&
+        (invCable === 0 || (totalPaid === 0 && !custMonthScoped.every((i) => i.isFinalized)))
+        ? currentMonthCablePaise
+        : invCable
+      : canSyncPastCable || (!isPastMonth && c.status === 'ACTIVE' && c.cableEnabled && service !== 'INTERNET')
+      ? currentMonthCablePaise
+      : 0;
+
     const internet = hasMonthInv
       ? custMonthScoped.reduce((s, i) => s + i.internetChargePaise, 0)
-      : !isPastMonth && c.status === 'ACTIVE' && c.internetEnabled
+      : !isPastMonth && c.status === 'ACTIVE' && c.internetEnabled && service !== 'CABLE'
       ? c.internetChargePaise
       : 0;
     const opening =
@@ -101,22 +136,16 @@ router.get('/monthly', requireAuth, requireRole('OWNER'), async (req, res) => {
         ? c.openingBalancePaise
         : 0);
     const adj = hasMonthInv ? custMonthScoped.reduce((s, i) => s + i.adjustmentPaise, 0) : 0;
-    const currentBill = hasMonthInv
-      ? custMonthScoped.reduce((s, i) => s + i.currentBillPaise, 0)
-      : cable + internet;
+    const invCurrentBill = hasMonthInv ? custMonthScoped.reduce((s, i) => s + i.currentBillPaise, 0) : 0;
+    const currentBill = hasMonthInv && cable === invCable ? invCurrentBill : cable + internet + adj;
     const totalPayable = opening + currentBill;
-    const totalPaid = hasMonthInv
-      ? custMonthScoped.reduce((s, i) => s + i.paidAmountPaise + i.creditAppliedPaise, 0)
-      : 0;
-    const totalCreditApplied = hasMonthInv
-      ? custMonthScoped.reduce((s, i) => s + i.creditAppliedPaise, 0)
-      : 0;
     const currentMonthDue = hasMonthInv
-      ? custMonthScoped.reduce((s, i) => s + i.remainingDuePaise, 0)
+      ? cable === invCable
+        ? custMonthScoped.reduce((s, i) => s + i.remainingDuePaise, 0)
+        : Math.max(0, currentBill + (hasMonthInv ? custMonthScoped.reduce((s, i) => s + i.openingBalancePaise, 0) : 0) - totalPaid)
       : currentBill;
     const remainingDue = hasMonthInv || custAll.length > 0 ? cumulativeDuePaise : totalPayable;
 
-    const allDeactivated = hasMonthInv && custMonthScoped.every((i) => i.isDeactivatedInHistory);
     const status = allDeactivated
       ? 'DEACTIVATED'
       : hasMonthInv

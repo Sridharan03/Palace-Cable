@@ -502,6 +502,16 @@ router.post('/import/commit', requireAuth, requireRole('OWNER'), async (req: Aut
             const monthTag = targetMonth.replace('-', '');
             const billingDate = new Date(`${targetMonth}-01T09:00:00.000+05:30`);
             const dueDate = new Date(`${targetMonth}-10T23:59:59.000+05:30`);
+            const currCombinedTot = currInv.cableChargePaise + currInv.internetChargePaise;
+            const histCablePaise =
+              scopeLabel === 'INTERNET'
+                ? 0
+                : scopeLabel === 'CABLE'
+                ? monthAmountPaise
+                : currCombinedTot > 0
+                ? Math.round((monthAmountPaise * currInv.cableChargePaise) / currCombinedTot)
+                : monthAmountPaise;
+            const histNetPaise = scopeLabel === 'CABLE' ? 0 : monthAmountPaise - histCablePaise;
             await tx.invoice.create({
               data: {
                 invoiceNumber: `IMP-${monthTag}-${scopeLabel.slice(0, 3)}-${String(customerId).padStart(4, '0')}`,
@@ -510,8 +520,8 @@ router.post('/import/commit', requireAuth, requireRole('OWNER'), async (req: Aut
                 billingDate,
                 dueDate,
                 openingBalancePaise: 0,
-                cableChargePaise: scopeLabel === 'INTERNET' ? 0 : monthAmountPaise,
-                internetChargePaise: scopeLabel === 'INTERNET' ? monthAmountPaise : 0,
+                cableChargePaise: histCablePaise,
+                internetChargePaise: histNetPaise,
                 adjustmentPaise: 0,
                 currentBillPaise: monthAmountPaise,
                 totalPayablePaise: monthAmountPaise,

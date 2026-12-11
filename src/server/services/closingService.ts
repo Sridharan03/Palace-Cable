@@ -1,7 +1,7 @@
 import crypto from 'crypto';
 import { getPrisma } from '../db.ts';
 import { createNotification, writeAuditLog } from '../audit.ts';
-import { formatMonthLabel } from '../../shared/date.ts';
+import { formatMonthLabel, getISTParts } from '../../shared/date.ts';
 import { generateMonthlyInvoicesForAllActive } from './ledgerService.ts';
 
 export interface ClosingException {
@@ -19,8 +19,15 @@ export async function prepareMonthEndClosing(accountingMonth: string, actorId: n
     throw new Error(`${formatMonthLabel(accountingMonth)} is already finalized. Reopen it first if adjustments are required.`);
   }
 
-  // Step 1: Ensure invoices exist for all active customers for this month
-  await generateMonthlyInvoicesForAllActive(accountingMonth);
+  // Step 1: Ensure invoices exist for all active customers ONLY for active/live billing months
+  const currMonth = getISTParts().yearMonth;
+  const [existingPeriod, nonHistInvCount] = await Promise.all([
+    prisma.billingPeriod.findUnique({ where: { billingPeriod: accountingMonth }, select: { id: true } }),
+    prisma.invoice.count({ where: { accountingMonth, isHistorical: false } }),
+  ]);
+  if (accountingMonth >= currMonth || existingPeriod != null || nonHistInvCount > 0) {
+    await generateMonthlyInvoicesForAllActive(accountingMonth);
+  }
 
   // Step 2: Gather customers, invoices, payments, credits, sessions, correction requests
   const customers = await prisma.customer.findMany({
@@ -34,7 +41,12 @@ export async function prepareMonthEndClosing(accountingMonth: string, actorId: n
       where: { accountingMonth: { lte: accountingMonth }, customer: { isDeleted: false } },
     }),
   ]);
-  const invByCustomer = new Map(invoices.map((i) => [i.customerId, i]));
+  const invListByCustomer = new Map<number, typeof invoices>();
+  for (const inv of invoices) {
+    const list = invListByCustomer.get(inv.customerId) || [];
+    list.push(inv);
+    invListByCustomer.set(inv.customerId, list);
+  }
   const allInvByCustomer = new Map<number, typeof allInvoicesUpToMonth>();
   for (const inv of allInvoicesUpToMonth) {
     const list = allInvByCustomer.get(inv.customerId) || [];
@@ -112,7 +124,8 @@ export async function prepareMonthEndClosing(accountingMonth: string, actorId: n
       });
     }
 
-    const inv = invByCustomer.get(c.id);
+    const custMonthInvs = invListByCustomer.get(c.id) || [];
+    const inv = custMonthInvs[0];
     const custAllInv = allInvByCustomer.get(c.id) || [];
     const priorUnpaidPaise = custAllInv
       .filter((i) => i.accountingMonth < accountingMonth && i.remainingDuePaise > 0)
@@ -121,11 +134,12 @@ export async function prepareMonthEndClosing(accountingMonth: string, actorId: n
       .filter((i) => i.remainingDuePaise > 0)
       .reduce((s, i) => s + i.remainingDuePaise, 0);
 
-    totalOpeningPaise += priorUnpaidPaise + (inv ? inv.openingBalancePaise : custAllInv.length === 0 ? c.openingBalancePaise : 0);
-    if (inv) {
-      totalMonthlyBillingPaise += inv.currentBillPaise;
-      totalAdjustmentsPaise += inv.adjustmentPaise;
-      if (inv.remainingDuePaise < 0) {
+    const monthOpening = custMonthInvs.reduce((s, i) => s + i.openingBalancePaise, 0);
+    totalOpeningPaise += priorUnpaidPaise + (custMonthInvs.length > 0 ? monthOpening : custAllInv.length === 0 ? c.openingBalancePaise : 0);
+    if (custMonthInvs.length > 0) {
+      totalMonthlyBillingPaise += custMonthInvs.reduce((s, i) => s + i.currentBillPaise, 0);
+      totalAdjustmentsPaise += custMonthInvs.reduce((s, i) => s + i.adjustmentPaise, 0);
+      if (custMonthInvs.some((i) => i.remainingDuePaise < 0)) {
         exceptions.push({
           type: 'NEGATIVE_BALANCE',
           severity: 'CRITICAL',
