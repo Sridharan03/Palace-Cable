@@ -3,14 +3,22 @@ services:
     name: cablenet-manager
     runtime: node
     plan: free
-    buildCommand: bun install --frozen-lockfile && bun run build
+    buildCommand: npm install && npm run build
     startCommand: npx prisma migrate deploy && npm start
     healthCheckPath: /api/health
     envVars:
       - key: NODE_ENV
         value: production
+      - key: NODE_VERSION
+        value: "22.18.0"
+      - key: TZ
+        value: Asia/Kolkata
       - key: PORT
         value: "3000"
+      - key: REQUIRE_DB_ON_STARTUP
+        value: "true"
+      - key: AUTO_BACKUP_ENABLED
+        value: "true"
       - key: DATABASE_URL
         sync: false
       - key: DIRECT_URL

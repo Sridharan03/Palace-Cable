@@ -48,7 +48,7 @@ function parseNumericParam(segment: string | undefined): number | null {
 }
 
 export default function App() {
-  const { user, loading, dbError, refreshSession } = useAuth();
+  const { user, loading, dbError, isMockDb, refreshSession } = useAuth();
   const [route, setRoute] = useState<string>(getCurrentFullRoute);
 
   const navigate = useCallback((target: string, replace = false) => {
@@ -351,6 +351,14 @@ export default function App() {
     return (
       <>
         <OwnerLayout currentPath={pathname} onNavigate={navigate}>
+          {isMockDb && !dbError && (
+            <div className="mb-4 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-900">
+              <p className="font-semibold">Temporary Preview Mode (PostgreSQL Not Connected)</p>
+              <p className="mt-0.5 text-amber-800">
+                Changes made here are stored in temporary preview memory. Set DATABASE_URL to your production PostgreSQL database for permanent storage.
+              </p>
+            </div>
+          )}
           {dbError && (
             <div className="mb-4 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-800 flex flex-wrap items-center justify-between gap-3">
               <div>
@@ -427,6 +435,10 @@ export default function App() {
       return <WorkerPendingCollections onNavigate={navigate} />;
     }
 
+    if (pathname === '/worker/whatsapp') {
+      return <WhatsAppPage />;
+    }
+
     if (pathname === '/worker/notifications') {
       return <NotificationsPage onNavigate={navigate} />;
     }
@@ -441,6 +453,14 @@ export default function App() {
   return (
     <>
       <WorkerLayout currentPath={pathname} onNavigate={navigate}>
+        {isMockDb && !dbError && (
+          <div className="mb-4 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-900">
+            <p className="font-semibold">Temporary Preview Mode (PostgreSQL Not Connected)</p>
+            <p className="mt-0.5 text-amber-800">
+              Data entered in this preview is temporary. Production deployments require DATABASE_URL (PostgreSQL).
+            </p>
+          </div>
+        )}
         {dbError && (
           <div className="mb-4 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-800 flex flex-wrap items-center justify-between gap-3">
             <div>

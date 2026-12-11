@@ -12,10 +12,12 @@ import {
   assertPostgresEnvConfigured,
   getDatabaseConnectionMessage,
   getDatabaseHealthState,
+  getDatabaseProviderLabel,
   getDbUnavailableHttpStatus,
   getPrisma,
   isDatabaseConnectionError,
   isPostgresConfigured,
+  isStrictPostgresMode,
   isUsingMockDatabase,
   markDatabaseConnected,
   markDatabaseDisconnected,
@@ -45,6 +47,7 @@ import reportRoutes from './src/server/routes/reportRoutes.ts';
 import calendarRoutes from './src/server/routes/calendarRoutes.ts';
 import historicalImportRoutes from './src/server/routes/historicalImportRoutes.ts';
 import { catchUpMonthlyCycle, startMonthlyCycleScheduler } from './src/server/services/monthlyResetService.ts';
+import { startAutomaticBackupScheduler } from './src/server/services/backupService.ts';
 import {
   getGoogleSheetsConfigStatus,
   reconcileGoogleSheetsOnStartup,
@@ -53,7 +56,7 @@ import {
 
 async function ensureMigrationsApplied() {
   assertPostgresEnvConfigured();
-  await testDatabaseConnection(3, 1500);
+  await testDatabaseConnection(8, 2000);
 
   const prisma = getPrisma();
   let schemaReady = false;
@@ -71,6 +74,7 @@ async function ensureMigrationsApplied() {
       await prisma.googleSheetSyncState.findFirst({ select: { id: true } });
       await prisma.historicalImportBatch.findFirst({ select: { id: true } });
       await prisma.invoice.findFirst({ select: { id: true, serviceScope: true, isHistorical: true } });
+      await prisma.backupRecord.findFirst({ select: { id: true, snapshotData: true } });
       schemaReady = true;
     }
   } catch (err) {
@@ -148,7 +152,7 @@ function resolveServerPort(): number {
 
 async function startServer() {
   const isProduction = process.env.NODE_ENV === 'production';
-  const strictDbStartup = process.env.REQUIRE_DB_ON_STARTUP === 'true';
+  const strictDbStartup = isStrictPostgresMode();
   let databaseReady = false;
 
   if (!isPostgresConfigured() && !strictDbStartup) {
@@ -193,10 +197,26 @@ async function startServer() {
   app.get('/api/health', async (_req, res) => {
     const sheetsCfg = getGoogleSheetsConfigStatus();
     if (isUsingMockDatabase()) {
+      if (isStrictPostgresMode()) {
+        return res.status(getDbUnavailableHttpStatus()).json({
+          status: 'unavailable',
+          code: 'DATABASE_UNAVAILABLE',
+          database: 'in-memory-mock',
+          provider: getDatabaseProviderLabel(),
+          connected: false,
+          persistent: false,
+          mocked: true,
+          error: 'Production requires permanent PostgreSQL storage.',
+          app: 'CableNet Manager',
+          timezone: 'Asia/Kolkata',
+        });
+      }
       return res.json({
         status: 'ok',
         database: 'in-memory-mock',
+        provider: getDatabaseProviderLabel(),
         connected: true,
+        persistent: false,
         mocked: true,
         googleSheets: {
           configured: sheetsCfg.configured,
@@ -214,7 +234,10 @@ async function startServer() {
         status: 'unavailable',
         code: 'DATABASE_UNAVAILABLE',
         database: 'postgresql',
+        provider: 'PostgreSQL',
         connected: false,
+        persistent: false,
+        mocked: false,
         error: msg,
         googleSheets: {
           configured: sheetsCfg.configured,
@@ -231,7 +254,10 @@ async function startServer() {
       return res.json({
         status: 'ok',
         database: 'postgresql',
+        provider: getDatabaseProviderLabel(),
         connected: true,
+        persistent: true,
+        mocked: false,
         googleSheets: {
           configured: sheetsCfg.configured,
           maskedSpreadsheetId: sheetsCfg.maskedSpreadsheetId,
@@ -338,9 +364,9 @@ async function startServer() {
 
   httpServer.listen(PORT, '0.0.0.0', () => {
     const dbLabel = isUsingMockDatabase()
-      ? 'In-Memory Mock'
+      ? 'In-Memory Mock (Non-Persistent Preview)'
       : databaseReady
-      ? 'Connected'
+      ? `${getDatabaseProviderLabel()} (Persistent)`
       : 'Unavailable';
     console.log(
       `CableNet Manager server running on http://0.0.0.0:${PORT} (Database: ${dbLabel})`
@@ -350,6 +376,7 @@ async function startServer() {
         console.error('[Monthly Cycle] Startup catch-up error:', err);
       });
       startMonthlyCycleScheduler();
+      startAutomaticBackupScheduler();
       startGoogleSheetsSyncWorker();
       void reconcileGoogleSheetsOnStartup().catch((err) => {
         console.error('[GoogleSheets] Startup reconciliation error:', err);

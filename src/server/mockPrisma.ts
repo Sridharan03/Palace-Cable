@@ -393,7 +393,7 @@ const MODEL_META: Record<string, ModelMeta> = {
   },
   backupRecord: {
     idType: 'int',
-    defaults: () => ({ createdById: null, notes: null }),
+    defaults: () => ({ createdById: null, notes: null, snapshotData: null }),
     relations: {
       createdBy: { type: 'one', targetModel: 'user', foreignKey: 'createdById' },
     },

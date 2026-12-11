@@ -46,6 +46,8 @@ export interface WhatsAppCustomerContext {
   area?: string | null;
   remainingDuePaise?: number | null;
   monthlyBillPaise?: number | null;
+  pendingMonthsCount?: number | null;
+  pendingMonthsLabels?: string[] | null;
   dueDateText?: string | null;
   lastPaymentAmountPaise?: number | null;
   lastPaymentMethod?: string | null;
@@ -139,13 +141,26 @@ export function buildWhatsAppTemplateMessage(
     case 'MONTHLY_REMINDER': {
       const dueStr = formatRupees(customer.remainingDuePaise);
       const billStr = formatRupees(customer.monthlyBillPaise);
+      const pendingCount =
+        customer.pendingMonthsCount && customer.pendingMonthsCount > 0
+          ? customer.pendingMonthsCount
+          : null;
+      const monthLabels =
+        customer.pendingMonthsLabels && customer.pendingMonthsLabels.length > 0
+          ? customer.pendingMonthsLabels.join(', ')
+          : null;
+      const pendingDurationText = pendingCount
+        ? ` Pending duration: ${pendingCount} ${pendingCount === 1 ? 'month' : 'months'}${
+            monthLabels ? ` (${monthLabels})` : ''
+          }.`
+        : '';
       const amountText = dueStr
         ? ` Total payable amount: ${dueStr}.`
         : billStr
         ? ` Monthly bill amount: ${billStr}.`
         : '';
       const dueDateText = customer.dueDateText ? ` Due date: ${customer.dueDateText}.` : '';
-      return `Hello ${name}${codePart}, this is a payment reminder from ${biz} for your ${serviceLabel} connection.${amountText}${dueDateText} Kindly pay via Cash or UPI at your convenience. Please ignore if already paid. Thank you!`;
+      return `Hello ${name}${codePart}, this is a payment reminder from ${biz} for your ${serviceLabel} connection.${pendingDurationText}${amountText}${dueDateText} Kindly pay via Cash or UPI at your convenience. Please ignore if already paid. Thank you!`;
     }
 
     case 'PAYMENT_CONFIRMATION': {

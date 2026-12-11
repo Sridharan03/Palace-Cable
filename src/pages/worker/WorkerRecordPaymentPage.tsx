@@ -502,21 +502,33 @@ export const WorkerRecordPaymentPage: React.FC<{
 
           {/* Pending Months Quick-Select Options (1 Month, 2 Months, 3 Months, ...) */}
           {(() => {
-            const pendingMonths: PendingMonthBreakdownItem[] =
+            let pendingMonths: PendingMonthBreakdownItem[] =
               selected.pendingMonthsList && selected.pendingMonthsList.length > 0
                 ? selected.pendingMonthsList
-                : selected.remainingDuePaise > 0
-                ? [
-                    {
-                      accountingMonth: ist.yearMonth,
-                      monthLabel: formatMonthLabel(ist.yearMonth),
-                      totalPayablePaise: selected.remainingDuePaise,
-                      paidAmountPaise: 0,
-                      remainingDuePaise: selected.remainingDuePaise,
-                      status: 'UNPAID',
-                    },
-                  ]
                 : [];
+
+            if (pendingMonths.length === 0 && selected.remainingDuePaise > 0) {
+              const rate = selected.monthlyBillPaise > 0 ? selected.monthlyBillPaise : selected.remainingDuePaise;
+              const derivedCount = Math.min(
+                24,
+                Math.max(1, selected.pendingMonthsCount || Math.ceil(selected.remainingDuePaise / rate))
+              );
+              let rem = selected.remainingDuePaise;
+              const derived: PendingMonthBreakdownItem[] = [];
+              for (let idx = 0; idx < derivedCount && rem > 0; idx++) {
+                const slice = idx === derivedCount - 1 ? rem : Math.min(rate, rem);
+                rem -= slice;
+                derived.push({
+                  accountingMonth: `${ist.yearMonth}-m${idx + 1}`,
+                  monthLabel: derivedCount === 1 ? formatMonthLabel(ist.yearMonth) : `Pending Month ${idx + 1}`,
+                  totalPayablePaise: slice,
+                  paidAmountPaise: 0,
+                  remainingDuePaise: slice,
+                  status: 'UNPAID',
+                });
+              }
+              pendingMonths = derived;
+            }
 
             if (pendingMonths.length === 0) {
               return (
@@ -534,23 +546,35 @@ export const WorkerRecordPaymentPage: React.FC<{
                 monthCount === 1
                   ? pm.monthLabel
                   : `${pendingMonths[0].monthLabel} – ${pm.monthLabel}`;
+              const isAllMonths = monthCount === pendingMonths.length;
               return {
                 monthCount,
                 cumulativePaise: runningPaise,
                 rangeLabel,
+                isAllMonths,
               };
             });
 
             const enteredPaise = Math.round((Number(amountRupees) || 0) * 100);
+            const matchedOpt = options.find((o) => o.cumulativePaise === enteredPaise);
+            const remainingAfterPaise = Math.max(0, selected.remainingDuePaise - enteredPaise);
+            const monthsCleared = matchedOpt
+              ? matchedOpt.monthCount
+              : options.filter((o) => enteredPaise >= o.cumulativePaise).length;
+            const monthsLeft = Math.max(0, pendingMonths.length - monthsCleared);
 
             return (
-              <div className="rounded-xl border border-red-200 bg-red-50/40 p-3.5 space-y-2.5">
+              <div className="rounded-xl border border-red-200 bg-red-50/40 p-3.5 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <p className="text-xs font-bold text-slate-900">
-                    Select Pending Months to Pay ({pendingMonths.length}{' '}
-                    {pendingMonths.length === 1 ? 'Month' : 'Months'} Pending)
-                  </p>
-                  <span className="text-[11px] font-mono text-slate-600">Oldest month cleared first</span>
+                  <div>
+                    <p className="text-xs font-bold text-slate-900">
+                      Pending Months Payment Option ({pendingMonths.length}{' '}
+                      {pendingMonths.length === 1 ? 'Month' : 'Months'} Pending)
+                    </p>
+                    <p className="text-[11px] text-slate-600">
+                      Choose how many pending months the customer is paying now (oldest month cleared first)
+                    </p>
+                  </div>
                 </div>
 
                 <div className="flex flex-wrap gap-1.5 text-[11px] font-mono text-red-800">
@@ -571,16 +595,34 @@ export const WorkerRecordPaymentPage: React.FC<{
                       <button
                         key={opt.monthCount}
                         type="button"
-                        onClick={() => setAmountRupees(String(opt.cumulativePaise / 100))}
+                        onClick={() => {
+                          setAmountRupees(String(opt.cumulativePaise / 100));
+                          setRemarks(
+                            `${opt.monthCount} ${
+                              opt.monthCount === 1 ? 'Month' : 'Months'
+                            } Pending Payment (${opt.rangeLabel})`
+                          );
+                        }}
                         className={`p-2.5 rounded-xl border text-left transition-colors cursor-pointer ${
                           isActive
-                            ? 'bg-blue-700 text-white border-blue-700'
+                            ? 'bg-blue-700 text-white border-blue-700 shadow-sm'
                             : 'bg-white text-slate-800 border-slate-300 hover:bg-slate-50'
                         }`}
                       >
-                        <p className="text-xs font-bold">
-                          {opt.monthCount} {opt.monthCount === 1 ? 'Month' : 'Months'}
-                        </p>
+                        <div className="flex items-center justify-between gap-1">
+                          <p className="text-xs font-bold">
+                            {opt.monthCount} {opt.monthCount === 1 ? 'Month' : 'Months'}
+                          </p>
+                          {opt.isAllMonths && pendingMonths.length > 1 && (
+                            <span
+                              className={`text-[10px] font-semibold px-1.5 py-0.5 rounded ${
+                                isActive ? 'bg-blue-600 text-white' : 'bg-red-50 text-red-700'
+                              }`}
+                            >
+                              Full
+                            </span>
+                          )}
+                        </div>
                         <p className={`text-sm font-mono font-bold mt-0.5 ${isActive ? 'text-white' : 'text-slate-900'}`}>
                           {formatINR(opt.cumulativePaise)}
                         </p>
@@ -591,6 +633,31 @@ export const WorkerRecordPaymentPage: React.FC<{
                     );
                   })}
                 </div>
+
+                {enteredPaise > 0 && (
+                  <div
+                    className={`rounded-lg px-3 py-2 text-xs flex flex-wrap items-center justify-between gap-2 ${
+                      remainingAfterPaise === 0
+                        ? 'bg-emerald-50 border border-emerald-200 text-emerald-900'
+                        : 'bg-white border border-slate-200 text-slate-700'
+                    }`}
+                  >
+                    <span>
+                      {matchedOpt
+                        ? `Paying ${matchedOpt.monthCount} of ${pendingMonths.length} pending ${
+                            pendingMonths.length === 1 ? 'month' : 'months'
+                          }`
+                        : `Custom amount (${formatINR(enteredPaise)})`}
+                    </span>
+                    <span className="font-mono font-bold">
+                      {remainingAfterPaise === 0
+                        ? 'Clears all pending (₹0 left)'
+                        : `Remaining: ${formatINR(remainingAfterPaise)}${
+                            monthsLeft > 0 ? ` (${monthsLeft} ${monthsLeft === 1 ? 'mo' : 'mos'} left)` : ''
+                          }`}
+                    </span>
+                  </div>
+                )}
               </div>
             );
           })()}

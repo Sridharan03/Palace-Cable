@@ -1,11 +1,13 @@
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
-import { getPrisma } from '../db.ts';
+import { getPrisma, isUsingMockDatabase } from '../db.ts';
 import { createNotification, writeAuditLog } from '../audit.ts';
+import { getISTParts } from '../../shared/date.ts';
 
 const BACKUP_DIR = path.resolve(process.cwd(), 'data', 'backups');
 const SNAPSHOT_FORMAT = 'cablenet-pg-snapshot-v1';
+const MAX_STORED_DB_SNAPSHOTS = 14;
 
 const SERIAL_TABLES = [
   'Role',
@@ -56,7 +58,7 @@ export function resolveConfinedBackupPath(filename: string): string {
   return resolved;
 }
 
-async function exportAllTablesSnapshot() {
+export async function exportAllTablesSnapshot() {
   const prisma = getPrisma();
   const [
     roles,
@@ -115,7 +117,20 @@ async function exportAllTablesSnapshot() {
     prisma.monthlyClosingTransactionSnapshot.findMany({ orderBy: { id: 'asc' } }),
     prisma.auditLog.findMany({ orderBy: { id: 'asc' } }),
     prisma.notification.findMany({ orderBy: { id: 'asc' } }),
-    prisma.backupRecord.findMany({ orderBy: { id: 'asc' } }),
+    // Exclude nested snapshotData from BackupRecord metadata rows to prevent recursive payload bloat
+    prisma.backupRecord.findMany({
+      orderBy: { id: 'asc' },
+      select: {
+        id: true,
+        filename: true,
+        sizeBytes: true,
+        checksum: true,
+        status: true,
+        createdById: true,
+        notes: true,
+        createdAt: true,
+      },
+    }),
     prisma.whatsAppMessage.findMany({ orderBy: { id: 'asc' } }),
     prisma.whatsAppConsentLog.findMany({ orderBy: { id: 'asc' } }),
     prisma.supportTicket.findMany({ orderBy: { id: 'asc' } }),
@@ -179,19 +194,28 @@ async function exportAllTablesSnapshot() {
   };
 }
 
-export async function createDatabaseBackup(actorId: number | null, notes?: string) {
-  const dir = ensureBackupDir();
+export async function createDatabaseBackup(
+  actorId: number | null,
+  notes?: string,
+  options: { triggerSheetsSync?: boolean } = {}
+) {
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
   const filename = `cablenet-pg-backup-${stamp}.json`;
-  const destPath = path.resolve(dir, filename);
 
   const snapshot = await exportAllTablesSnapshot();
-  const payload = JSON.stringify(snapshot, null, 2);
-  fs.writeFileSync(destPath, payload, 'utf8');
-
-  const fileBuf = fs.readFileSync(destPath);
+  const payload = JSON.stringify(snapshot);
+  const fileBuf = Buffer.from(payload, 'utf8');
   const checksum = crypto.createHash('sha256').update(fileBuf).digest('hex');
   const sizeBytes = fileBuf.length;
+
+  // Best-effort local disk copy (optional convenience; PostgreSQL snapshotData is primary durable store)
+  try {
+    const dir = ensureBackupDir();
+    const destPath = path.resolve(dir, filename);
+    fs.writeFileSync(destPath, fileBuf);
+  } catch (diskErr) {
+    console.warn('[Backup] Local disk write skipped (using PostgreSQL snapshot storage):', diskErr instanceof Error ? diskErr.message : diskErr);
+  }
 
   const prisma = getPrisma();
   const record = await prisma.backupRecord.create({
@@ -202,27 +226,94 @@ export async function createDatabaseBackup(actorId: number | null, notes?: strin
       status: 'COMPLETED',
       createdById: actorId,
       notes: notes || 'PostgreSQL JSON snapshot backup',
+      snapshotData: payload,
+    },
+    select: {
+      id: true,
+      filename: true,
+      sizeBytes: true,
+      checksum: true,
+      status: true,
+      createdById: true,
+      notes: true,
+      createdAt: true,
     },
   });
 
+  // Keep the latest MAX_STORED_DB_SNAPSHOTS payloads in PostgreSQL (preserving all metadata history rows forever)
+  try {
+    const storedSnapshots = await prisma.backupRecord.findMany({
+      where: { status: 'COMPLETED', snapshotData: { not: null } },
+      orderBy: { createdAt: 'desc' },
+      select: { id: true },
+    });
+    if (storedSnapshots.length > MAX_STORED_DB_SNAPSHOTS) {
+      const oldIds = storedSnapshots.slice(MAX_STORED_DB_SNAPSHOTS).map((r) => r.id);
+      await prisma.backupRecord.updateMany({
+        where: { id: { in: oldIds } },
+        data: { snapshotData: null },
+      });
+    }
+  } catch (pruneErr) {
+    console.warn('[Backup] Snapshot retention cleanup skipped:', pruneErr instanceof Error ? pruneErr.message : pruneErr);
+  }
+
   await writeAuditLog({
     userId: actorId,
-    userRole: 'OWNER',
+    userRole: actorId ? 'OWNER' : 'SYSTEM',
     actionType: 'BACKUP_CREATED',
     entityType: 'BackupRecord',
     entityId: record.id,
-    newData: { filename, sizeBytes, checksum, counts: snapshot.counts },
+    newData: { filename, sizeBytes, checksum, counts: snapshot.counts, storedInPostgres: true },
   });
 
   await createNotification({
     targetRole: 'OWNER',
-    title: 'Database Backup Completed',
-    message: `PostgreSQL snapshot ${filename} (${(sizeBytes / 1024).toFixed(1)} KB) created safely.`,
+    title: actorId ? 'Database Backup Completed' : 'Automatic Scheduled Backup Completed',
+    message: `PostgreSQL snapshot ${filename} (${(sizeBytes / 1024).toFixed(1)} KB) saved permanently.`,
     category: 'BACKUP',
     linkPath: '/owner/backup',
   });
 
-  return record;
+  if (options.triggerSheetsSync) {
+    try {
+      const { enqueueGoogleSheetsSync } = await import('./googleSheetsService.ts');
+      await enqueueGoogleSheetsSync({
+        eventType: 'FULL_SYNC',
+        entityType: 'System',
+        entityId: `BACKUP_${record.id}`,
+        reason: `Scheduled full backup sync (${filename})`,
+      });
+    } catch (err) {
+      console.warn('[Backup] Google Sheets follow-up sync enqueue skipped:', err instanceof Error ? err.message : err);
+    }
+  }
+
+  return { ...record, hasStoredPayload: true };
+}
+
+export async function getBackupPayloadByFilename(filename: string): Promise<{ filename: string; payload: string } | null> {
+  const safeName = path.basename(filename);
+  const prisma = getPrisma();
+  const dbRecord = await prisma.backupRecord.findUnique({
+    where: { filename: safeName },
+    select: { filename: true, snapshotData: true },
+  });
+
+  if (dbRecord?.snapshotData) {
+    return { filename: dbRecord.filename, payload: dbRecord.snapshotData };
+  }
+
+  try {
+    const resolved = resolveConfinedBackupPath(safeName);
+    if (fs.existsSync(resolved)) {
+      return { filename: safeName, payload: fs.readFileSync(resolved, 'utf8') };
+    }
+  } catch {
+    // ignore invalid path
+  }
+
+  return null;
 }
 
 type SnapshotPayload = Awaited<ReturnType<typeof exportAllTablesSnapshot>>;
@@ -236,7 +327,7 @@ const DATE_FIELDS: Record<string, string[]> = {
   ServicePlan: ['createdAt', 'updatedAt'],
   Customer: ['registrationDate', 'installationDate', 'renewalDate', 'lastPaymentDate', 'nextPaymentDueDate', 'whatsappConsentAt', 'whatsappConsentRevokedAt', 'createdAt', 'updatedAt'],
   CustomerSubscription: ['startDate', 'endDate', 'createdAt', 'updatedAt'],
-  Invoice: ['billingDate', 'dueDate', 'createdAt', 'updatedAt'],
+  Invoice: ['billingDate', 'dueDate', 'historicalImportedAt', 'createdAt', 'updatedAt'],
   InvoiceLine: ['createdAt'],
   CollectionSession: ['submittedAt', 'verifiedAt', 'createdAt', 'updatedAt'],
   Payment: ['paymentDate', 'cancelledAt', 'approvedAt', 'reversedAt', 'createdAt', 'updatedAt'],
@@ -277,15 +368,8 @@ function reviveRows<T extends Record<string, unknown>>(tableName: string, rows: 
   });
 }
 
-export function validateBackupSnapshotFile(filePath: string): SnapshotPayload {
-  const headBuf = Buffer.alloc(16);
-  const fd = fs.openSync(filePath, 'r');
-  try {
-    fs.readSync(fd, headBuf, 0, 16, 0);
-  } finally {
-    fs.closeSync(fd);
-  }
-  if (headBuf.toString('utf8', 0, 15) === 'SQLite format 3') {
+export function validateBackupSnapshotJson(rawJson: string): SnapshotPayload {
+  if (rawJson.startsWith('SQLite format 3')) {
     throw new Error(
       'SQLite .db files are not supported. Upload a valid CableNet Manager .json PostgreSQL snapshot file.'
     );
@@ -293,7 +377,7 @@ export function validateBackupSnapshotFile(filePath: string): SnapshotPayload {
 
   let parsed: SnapshotPayload;
   try {
-    parsed = JSON.parse(fs.readFileSync(filePath, 'utf8')) as SnapshotPayload;
+    parsed = JSON.parse(rawJson) as SnapshotPayload;
   } catch {
     throw new Error('Invalid backup file format. Expected a valid .json PostgreSQL snapshot.');
   }
@@ -312,11 +396,32 @@ export function validateBackupSnapshotFile(filePath: string): SnapshotPayload {
   return parsed;
 }
 
-export async function restoreFromBackupFile(sourcePath: string, actorId: number, originalName: string) {
-  const snapshot = validateBackupSnapshotFile(sourcePath);
+export function validateBackupSnapshotFile(filePath: string): SnapshotPayload {
+  const headBuf = Buffer.alloc(16);
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    fs.readSync(fd, headBuf, 0, 16, 0);
+  } finally {
+    fs.closeSync(fd);
+  }
+  if (headBuf.toString('utf8', 0, 15) === 'SQLite format 3') {
+    throw new Error(
+      'SQLite .db files are not supported. Upload a valid CableNet Manager .json PostgreSQL snapshot file.'
+    );
+  }
+
+  return validateBackupSnapshotJson(fs.readFileSync(filePath, 'utf8'));
+}
+
+export async function restoreFromBackupJson(rawJson: string, actorId: number, originalName: string) {
+  const snapshot = validateBackupSnapshotJson(rawJson);
 
   // Create a pre-restore safety backup before modifying PostgreSQL
-  await createDatabaseBackup(actorId, `Pre-restore safety snapshot before restoring ${originalName}`);
+  const safetyBackup = await createDatabaseBackup(
+    actorId,
+    `Pre-restore safety snapshot before restoring ${originalName}`
+  );
+  const safetyPayload = await getBackupPayloadByFilename(safetyBackup.filename);
 
   const prisma = getPrisma();
   const t = snapshot.tables;
@@ -403,16 +508,36 @@ export async function restoreFromBackupFile(sourcePath: string, actorId: number,
       }
 
       // Reset PostgreSQL SERIAL sequences after restoring explicit primary keys
-      for (const tbl of SERIAL_TABLES) {
-        await tx.$executeRawUnsafe(
-          `SELECT setval(pg_get_serial_sequence('"${tbl}"', 'id'), COALESCE((SELECT MAX("id") FROM "${tbl}"), 1), (SELECT COUNT(*) > 0 FROM "${tbl}"))`
-        );
+      if (!isUsingMockDatabase()) {
+        for (const tbl of SERIAL_TABLES) {
+          await tx.$executeRawUnsafe(
+            `SELECT setval(pg_get_serial_sequence('"${tbl}"', 'id'), COALESCE((SELECT MAX("id") FROM "${tbl}"), 1), (SELECT COUNT(*) > 0 FROM "${tbl}"))`
+          );
+        }
       }
     },
     { maxWait: 10000, timeout: 120000 }
   );
 
-  const fileBuf = fs.readFileSync(sourcePath);
+  // Re-attach the pre-restore safety backup record into PostgreSQL so it is never lost by restore!
+  if (safetyPayload?.payload) {
+    const safeBuf = Buffer.from(safetyPayload.payload, 'utf8');
+    await prisma.backupRecord
+      .create({
+        data: {
+          filename: safetyBackup.filename,
+          sizeBytes: safeBuf.length,
+          checksum: crypto.createHash('sha256').update(safeBuf).digest('hex'),
+          status: 'COMPLETED',
+          createdById: actorId,
+          notes: `Pre-restore safety snapshot before restoring ${originalName}`,
+          snapshotData: safetyPayload.payload,
+        },
+      })
+      .catch(() => {});
+  }
+
+  const fileBuf = Buffer.from(rawJson, 'utf8');
   const checksum = crypto.createHash('sha256').update(fileBuf).digest('hex');
 
   await prisma.backupRecord.create({
@@ -436,4 +561,107 @@ export async function restoreFromBackupFile(sourcePath: string, actorId: number,
   });
 
   return { restored: true, filename: originalName };
+}
+
+export async function restoreFromBackupFile(sourcePath: string, actorId: number, originalName: string) {
+  validateBackupSnapshotFile(sourcePath);
+  const rawJson = fs.readFileSync(sourcePath, 'utf8');
+  return restoreFromBackupJson(rawJson, actorId, originalName);
+}
+
+export async function runScheduledBackupIfDue(force = false): Promise<{
+  ran: boolean;
+  reason: string;
+  schedule: string;
+  backup?: { id: number; filename: string; sizeBytes: number };
+}> {
+  const prisma = getPrisma();
+  const settings = await prisma.businessSettings.findUnique({
+    where: { id: 1 },
+    select: { autoBackupSchedule: true },
+  });
+  const schedule = (settings?.autoBackupSchedule || 'DAILY').toUpperCase();
+
+  if (!force && schedule === 'MANUAL') {
+    return { ran: false, reason: 'Automatic backups disabled (set to MANUAL).', schedule };
+  }
+
+  const latestBackup = await prisma.backupRecord.findFirst({
+    where: { status: 'COMPLETED' },
+    orderBy: { createdAt: 'desc' },
+    select: { id: true, filename: true, createdAt: true },
+  });
+
+  const now = new Date();
+  const todayIst = getISTParts(now).isoDate;
+
+  if (!force && latestBackup) {
+    const lastBackupIst = getISTParts(latestBackup.createdAt).isoDate;
+    if (schedule === 'DAILY' && lastBackupIst === todayIst) {
+      return {
+        ran: false,
+        reason: `Daily backup already completed for ${todayIst} (${latestBackup.filename}).`,
+        schedule,
+      };
+    }
+    if (schedule === 'WEEKLY') {
+      const ageMs = now.getTime() - latestBackup.createdAt.getTime();
+      if (ageMs < 7 * 24 * 60 * 60 * 1000) {
+        return {
+          ran: false,
+          reason: `Weekly backup already completed on ${lastBackupIst} (${latestBackup.filename}).`,
+          schedule,
+        };
+      }
+    }
+  }
+
+  const record = await createDatabaseBackup(
+    null,
+    `Automatic ${schedule.toLowerCase()} PostgreSQL backup (${todayIst} IST)`,
+    { triggerSheetsSync: true }
+  );
+
+  return {
+    ran: true,
+    reason: `Created ${schedule.toLowerCase()} PostgreSQL snapshot ${record.filename}.`,
+    schedule,
+    backup: { id: record.id, filename: record.filename, sizeBytes: record.sizeBytes },
+  };
+}
+
+let backupSchedulerTimer: NodeJS.Timeout | null = null;
+let backupSchedulerRunning = false;
+
+export function startAutomaticBackupScheduler() {
+  if (backupSchedulerTimer) return;
+  const enabledRaw = (process.env.AUTO_BACKUP_ENABLED ?? 'true').trim().toLowerCase();
+  if (enabledRaw === 'false' || enabledRaw === '0' || enabledRaw === 'no') {
+    return;
+  }
+
+  const tick = async () => {
+    if (backupSchedulerRunning) return;
+    backupSchedulerRunning = true;
+    try {
+      const res = await runScheduledBackupIfDue(false);
+      if (res.ran) {
+        console.log(`[Auto Backup] ${res.reason}`);
+      }
+    } catch (err) {
+      console.error('[Auto Backup] Scheduled backup error:', err instanceof Error ? err.message : err);
+    } finally {
+      backupSchedulerRunning = false;
+    }
+  };
+
+  console.log('[Auto Backup Scheduler] Started (Asia/Kolkata)');
+  // Run initial check 25s after startup (catch-up if Render slept past midnight)
+  setTimeout(() => {
+    void tick();
+  }, 25_000);
+  // Check every 30 minutes
+  backupSchedulerTimer = setInterval(() => {
+    void tick();
+  }, 30 * 60 * 1000);
 }

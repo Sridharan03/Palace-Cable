@@ -33,7 +33,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { apiFetch } from '../../lib/api.ts';
-import { formatDateTimeIST, formatINR } from '../../shared/date.ts';
+import { formatDateTimeIST, formatINR, getISTParts } from '../../shared/date.ts';
 import { StatusText } from '../../components/ui/StatusText.tsx';
 
 type ViewMode = 'SEPARATED' | 'CABLE' | 'INTERNET' | 'ALL';
@@ -123,6 +123,8 @@ interface OwnerDashboardData {
   connections?: {
     postgres: {
       connected: boolean;
+      persistent?: boolean;
+      mocked?: boolean;
       provider: string;
       checkedAt: string;
     };
@@ -351,11 +353,29 @@ export const OwnerDashboard: React.FC<{
     }
   };
 
+  const [istDateKey, setIstDateKey] = useState(() => getISTParts().isoDate);
+
+  useEffect(() => {
+    const checkMidnightIST = () => {
+      const nextDate = getISTParts().isoDate;
+      setIstDateKey((prev) => (prev === nextDate ? prev : nextDate));
+    };
+    const timer = window.setInterval(checkMidnightIST, 30_000);
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') checkMidnightIST();
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+  }, []);
+
   useEffect(() => {
     if (range !== 'custom' || (customFrom && customTo)) {
       loadData();
     }
-  }, [range, customFrom, customTo, apiService]);
+  }, [range, customFrom, customTo, apiService, istDateKey]);
 
   if (loading && !data) {
     return (
@@ -925,21 +945,40 @@ export const OwnerDashboard: React.FC<{
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
         <div className="bg-white border border-slate-200 rounded-xl px-4 py-3 flex items-center justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
-            <div className="w-9 h-9 rounded-lg bg-emerald-50 border border-emerald-200 flex items-center justify-center shrink-0">
-              <Database className="w-4 h-4 text-emerald-700" />
+            <div
+              className={`w-9 h-9 rounded-lg border flex items-center justify-center shrink-0 ${
+                data.connections?.postgres?.connected
+                  ? 'bg-emerald-50 border-emerald-200'
+                  : 'bg-amber-50 border-amber-200'
+              }`}
+            >
+              <Database
+                className={`w-4 h-4 ${
+                  data.connections?.postgres?.connected ? 'text-emerald-700' : 'text-amber-700'
+                }`}
+              />
             </div>
             <div className="min-w-0">
               <div className="flex items-center gap-2">
                 <span className="text-xs font-semibold text-slate-900">
-                  {data.connections?.postgres?.provider || 'Neon PostgreSQL'}
+                  {data.connections?.postgres?.provider || 'PostgreSQL'}
                 </span>
-                <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700">
-                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-600" />
-                  Connected
-                </span>
+                {data.connections?.postgres?.connected ? (
+                  <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700">
+                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-600" />
+                    Connected
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-amber-700">
+                    <span className="w-1.5 h-1.5 rounded-full bg-amber-500" />
+                    Preview Memory
+                  </span>
+                )}
               </div>
               <p className="text-[11px] text-slate-500 font-mono truncate">
-                Primary database verified{' '}
+                {data.connections?.postgres?.connected
+                  ? 'Permanent PostgreSQL verified '
+                  : 'Non-persistent preview checked '}
                 {data.connections?.postgres?.checkedAt
                   ? formatDateTimeIST(data.connections.postgres.checkedAt)
                   : 'on load'}

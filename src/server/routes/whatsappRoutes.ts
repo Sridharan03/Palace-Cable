@@ -3,7 +3,12 @@ import { z } from 'zod';
 import { ciContains, getPrisma } from '../db.ts';
 import { requireAuth, type AuthedRequest } from '../auth.ts';
 import { formatDateDDMMYYYY, getISTParts } from '../../shared/date.ts';
-import { formatIndianWhatsAppNumber } from '../../shared/whatsapp.ts';
+import {
+  buildWhatsAppClickToChatUrl,
+  buildWhatsAppTemplateMessage,
+  formatIndianWhatsAppNumber,
+} from '../../shared/whatsapp.ts';
+import { buildPendingMonthsList } from '../services/ledgerService.ts';
 import { getRollingCycleDueReminders } from '../services/whatsappService.ts';
 
 const router = Router();
@@ -16,16 +21,20 @@ router.get('/rolling-due-reminders', requireAuth, async (req, res) => {
   return res.json(data);
 });
 
-// Owner / Worker: Active customer directory for WhatsApp Click-to-Chat templates & outage messages
+// Owner / Worker: Customer directory & Pending Customers messaging list for WhatsApp Click-to-Chat
 router.get('/click-to-chat-customers', requireAuth, async (req, res) => {
   const prisma = getPrisma();
   const area = String(req.query.area || 'ALL');
-  const service = String(req.query.service || 'ALL');
+  const service = String(req.query.service || 'ALL').toUpperCase();
   const search = String(req.query.search || '').trim();
   const dueOnly = String(req.query.dueOnly || 'false') === 'true';
+  const minPendingMonths = Math.max(0, Number(req.query.minPendingMonths || 0) || 0);
   const currMonth = getISTParts().yearMonth;
 
-  const where: Record<string, unknown> = { isDeleted: false, status: 'ACTIVE' };
+  const where: Record<string, unknown> = { isDeleted: false };
+  if (!dueOnly) {
+    where.status = 'ACTIVE';
+  }
   if (area !== 'ALL') where.area = area;
   if (service === 'CABLE') where.cableEnabled = true;
   else if (service === 'INTERNET') where.internetEnabled = true;
@@ -50,8 +59,8 @@ router.get('/click-to-chat-customers', requireAuth, async (req, res) => {
       orderBy: [{ area: 'asc' }, { name: 'asc' }],
       include: {
         invoices: {
-          where: { accountingMonth: currMonth },
-          take: 1,
+          where: { accountingMonth: { lte: currMonth } },
+          orderBy: [{ accountingMonth: 'asc' }, { id: 'asc' }],
         },
         payments: {
           where: { status: { in: ['CONFIRMED', 'FLAGGED'] } },
@@ -65,52 +74,122 @@ router.get('/click-to-chat-customers', requireAuth, async (req, res) => {
           },
         },
       },
-      take: 300,
+      take: 1000,
     }),
   ]);
 
-  const rows = customers
-    .map((c) => {
-      const inv = c.invoices[0];
-      const lastPay = c.payments[0];
-      const monthlyBillPaise =
-        (c.cableEnabled ? c.cableChargePaise : 0) + (c.internetEnabled ? c.internetChargePaise : 0);
-      const remainingDuePaise = inv ? inv.remainingDuePaise : c.openingBalancePaise + monthlyBillPaise;
-      const serviceLabel =
-        c.cableEnabled && c.internetEnabled
-          ? 'Cable TV & Internet'
-          : c.internetEnabled
-          ? 'Internet Broadband'
-          : 'Cable TV';
-      const dueDateText = c.nextPaymentDueDate
-        ? formatDateDDMMYYYY(c.nextPaymentDueDate)
-        : inv?.dueDate
-        ? formatDateDDMMYYYY(inv.dueDate)
-        : null;
+  const businessName = settings?.businessName || 'CableNet Manager';
 
-      return {
+  const allRows = customers.map((c) => {
+    const custInvs = c.invoices || [];
+    const currInv = custInvs.find((i) => i.accountingMonth === currMonth && i.serviceScope === 'COMBINED') ||
+      custInvs.find((i) => i.accountingMonth === currMonth);
+    const unpaidInvs = custInvs.filter((i) => i.remainingDuePaise > 0);
+    const lastPay = c.payments[0];
+
+    const monthlyBillPaise =
+      (c.cableEnabled ? c.cableChargePaise : 0) + (c.internetEnabled ? c.internetChargePaise : 0);
+
+    const remainingDuePaise =
+      custInvs.length > 0
+        ? unpaidInvs.reduce((s, u) => s + u.remainingDuePaise, 0)
+        : c.status === 'ACTIVE'
+        ? Math.max(0, c.openingBalancePaise + monthlyBillPaise)
+        : Math.max(0, c.openingBalancePaise);
+
+    const pendingMonthsList = buildPendingMonthsList(unpaidInvs, {
+      monthlyBillPaise,
+      fallbackMonth: custInvs.length === 0 ? currMonth : undefined,
+      totalRemainingDuePaise: custInvs.length === 0 ? remainingDuePaise : undefined,
+    });
+    const pendingMonthsCount = remainingDuePaise > 0 ? Math.max(1, pendingMonthsList.length) : 0;
+    const pendingMonthsLabels = pendingMonthsList.map((pm) => pm.monthLabel);
+
+    const serviceLabel =
+      c.cableEnabled && c.internetEnabled
+        ? 'Cable TV & Internet'
+        : c.internetEnabled
+        ? 'Internet Broadband'
+        : 'Cable TV';
+
+    const refInv = unpaidInvs[0] || currInv;
+    const dueDateText = c.nextPaymentDueDate
+      ? formatDateDDMMYYYY(c.nextPaymentDueDate)
+      : refInv?.dueDate
+      ? formatDateDDMMYYYY(refInv.dueDate)
+      : null;
+
+    const formattedPhone = formatIndianWhatsAppNumber(c.mobile);
+    const reminderMessage = buildWhatsAppTemplateMessage(
+      'MONTHLY_REMINDER',
+      {
         id: c.id,
         customerCode: c.customerCode,
         name: c.name,
         mobile: c.mobile,
-        formattedPhone: formatIndianWhatsAppNumber(c.mobile),
         area: c.area,
-        cableEnabled: c.cableEnabled,
-        internetEnabled: c.internetEnabled,
-        serviceLabel,
-        monthlyBillPaise,
         remainingDuePaise,
+        monthlyBillPaise,
+        pendingMonthsCount,
+        pendingMonthsLabels,
         dueDateText,
-        lastPaymentAmountPaise: lastPay?.amountPaise ?? null,
-        lastPaymentMethod: lastPay?.method ?? null,
-        lastPaymentDateText: lastPay ? formatDateDDMMYYYY(lastPay.paymentDate) : null,
-        receiptNumber: lastPay?.receiptNumber ?? null,
-      };
-    })
-    .filter((row) => (!dueOnly ? true : row.remainingDuePaise > 0));
+        serviceLabel,
+      },
+      businessName
+    );
+    const clickToChatUrl = buildWhatsAppClickToChatUrl(c.mobile, reminderMessage);
+
+    return {
+      id: c.id,
+      customerCode: c.customerCode,
+      name: c.name,
+      mobile: c.mobile,
+      formattedPhone,
+      area: c.area,
+      status: c.status,
+      cableEnabled: c.cableEnabled,
+      internetEnabled: c.internetEnabled,
+      serviceLabel,
+      monthlyBillPaise,
+      remainingDuePaise,
+      pendingMonthsCount,
+      pendingMonthsList,
+      pendingMonthsLabels,
+      dueDateText,
+      lastPaymentAmountPaise: lastPay?.amountPaise ?? null,
+      lastPaymentMethod: lastPay?.method ?? null,
+      lastPaymentDateText: lastPay ? formatDateDDMMYYYY(lastPay.paymentDate) : null,
+      receiptNumber: lastPay?.receiptNumber ?? null,
+      reminderMessage,
+      clickToChatUrl,
+    };
+  });
+
+  const pendingAll = allRows.filter((r) => r.remainingDuePaise > 0);
+  const summary = {
+    totalCustomers: allRows.length,
+    pendingCustomersCount: pendingAll.length,
+    multiMonthPendingCount: pendingAll.filter((r) => r.pendingMonthsCount >= 2).length,
+    validPhonePendingCount: pendingAll.filter((r) => Boolean(r.formattedPhone)).length,
+    totalPendingAmountPaise: pendingAll.reduce((s, r) => s + r.remainingDuePaise, 0),
+  };
+
+  let rows = allRows.filter((row) => (!dueOnly ? true : row.remainingDuePaise > 0));
+  if (minPendingMonths > 0) {
+    rows = rows.filter((row) => row.pendingMonthsCount >= minPendingMonths);
+  }
+  if (dueOnly) {
+    rows.sort(
+      (a, b) =>
+        b.pendingMonthsCount - a.pendingMonthsCount ||
+        b.remainingDuePaise - a.remainingDuePaise ||
+        a.name.localeCompare(b.name)
+    );
+  }
 
   return res.json({
-    businessName: settings?.businessName || 'CableNet Manager',
+    businessName,
+    summary,
     customers: rows,
   });
 });

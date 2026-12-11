@@ -826,6 +826,8 @@ router.get('/', requireAuth, async (req, res) => {
           select: {
             customerId: true,
             accountingMonth: true,
+            openingBalancePaise: true,
+            currentBillPaise: true,
             totalPayablePaise: true,
             paidAmountPaise: true,
             creditAppliedPaise: true,
@@ -847,7 +849,6 @@ router.get('/', requireAuth, async (req, res) => {
   const enriched = customers.map((c) => {
     const inv = c.invoices[0];
     const custUnpaid = unpaidByCust.get(c.id) || [];
-    const pendingMonthsList = buildPendingMonthsList(custUnpaid);
     const creditPaise = c.credits.reduce((s, cr) => s + cr.remainingPaise, 0);
     const monthlyBillPaise = (c.cableEnabled ? c.cableChargePaise : 0) + (c.internetEnabled ? c.internetChargePaise : 0);
     const currentMonthDuePaise = inv ? inv.remainingDuePaise : monthlyBillPaise + c.openingBalancePaise;
@@ -858,16 +859,11 @@ router.get('/', requireAuth, async (req, res) => {
         ? inv.remainingDuePaise
         : monthlyBillPaise + c.openingBalancePaise;
 
-    if (!inv && custUnpaid.length === 0 && cumulativeOutstandingPaise > 0) {
-      pendingMonthsList.push({
-        accountingMonth: currMonth,
-        monthLabel: formatMonthLabel(currMonth),
-        totalPayablePaise: cumulativeOutstandingPaise,
-        paidAmountPaise: 0,
-        remainingDuePaise: cumulativeOutstandingPaise,
-        status: 'UNPAID',
-      });
-    }
+    const pendingMonthsList = buildPendingMonthsList(custUnpaid, {
+      monthlyBillPaise,
+      fallbackMonth: !inv && custUnpaid.length === 0 ? currMonth : undefined,
+      totalRemainingDuePaise: !inv && custUnpaid.length === 0 ? cumulativeOutstandingPaise : undefined,
+    });
 
     const paidAmountPaise = inv ? inv.paidAmountPaise : 0;
     const totalPayablePaise = inv ? inv.totalPayablePaise : monthlyBillPaise + c.openingBalancePaise;
@@ -1273,12 +1269,22 @@ router.delete('/:id', requireAuth, requireRole('OWNER'), async (req: AuthedReque
   const existing = await prisma.customer.findUnique({ where: { id } });
   if (!existing || existing.isDeleted) return res.status(404).json({ error: 'Customer not found' });
 
-  const paymentCount = await prisma.payment.count({
-    where: { customerId: id, status: { in: ['CONFIRMED', 'FLAGGED', 'PENDING_APPROVAL'] } },
-  });
+  const [paymentCount, unpaidInvoiceCount] = await Promise.all([
+    prisma.payment.count({
+      where: { customerId: id, status: { in: ['CONFIRMED', 'FLAGGED', 'PENDING_APPROVAL'] } },
+    }),
+    prisma.invoice.count({
+      where: { customerId: id, remainingDuePaise: { gt: 0 } },
+    }),
+  ]);
   if (paymentCount > 0) {
     return res.status(400).json({
-      error: 'Customers with recorded payments cannot be deleted. Set their status to Disconnected or Inactive instead.',
+      error: 'Customers with recorded payments cannot be archived. Set their status to Disconnected or Inactive instead.',
+    });
+  }
+  if (unpaidInvoiceCount > 0) {
+    return res.status(400).json({
+      error: 'Customers with pending unpaid balances cannot be archived. Clear or adjust dues with an audit note, or set status to Disconnected.',
     });
   }
 

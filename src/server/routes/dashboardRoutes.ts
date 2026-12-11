@@ -1,9 +1,11 @@
 import { Router } from 'express';
 import {
   getDatabaseConnectionMessage,
+  getDatabaseProviderLabel,
   getDbUnavailableHttpStatus,
   getPrisma,
   isDatabaseConnectionError,
+  isUsingMockDatabase,
   markDatabaseConnected,
   markDatabaseDisconnected,
 } from '../db.ts';
@@ -197,6 +199,12 @@ router.get('/owner', requireAuth, requireRole('OWNER'), async (req: AuthedReques
       internetUsername: true,
     } as const;
 
+    const { start: todayStart, end: todayEnd } = istDateRangeToUTC(ist.isoDate);
+    const { start: currMonthStart, end: currMonthEnd } = istMonthRangeToUTC(currMonth);
+    const fourteenDaysAgoStart = istDateRangeToUTC(
+      getISTParts(new Date(Date.now() - 13 * 86400000)).isoDate
+    ).start;
+
     const [
       allCustomers,
       allCurrInvoices,
@@ -205,6 +213,7 @@ router.get('/owner', requireAuth, requireRole('OWNER'), async (req: AuthedReques
       allPeriodPayments,
       allTodayPayments,
       allMonthPayments,
+      allLast14DaysPayments,
       pendingApprovalsCount,
       allRecentRegistrations,
       workers,
@@ -253,15 +262,31 @@ router.get('/owner', requireAuth, requireRole('OWNER'), async (req: AuthedReques
       prisma.payment.findMany({
         where: {
           paymentDate: {
-            gte: istDateRangeToUTC(ist.isoDate).start,
-            lte: istDateRangeToUTC(ist.isoDate).end,
+            gte: todayStart,
+            lte: todayEnd,
           },
           status: { in: ['CONFIRMED', 'FLAGGED'] },
         },
         include: { customer: { select: customerSummarySelect } },
       }),
       prisma.payment.findMany({
-        where: { accountingMonth: currMonth, status: { in: ['CONFIRMED', 'FLAGGED'] } },
+        where: {
+          paymentDate: {
+            gte: currMonthStart,
+            lte: currMonthEnd,
+          },
+          status: { in: ['CONFIRMED', 'FLAGGED'] },
+        },
+        include: { customer: { select: customerSummarySelect } },
+      }),
+      prisma.payment.findMany({
+        where: {
+          paymentDate: {
+            gte: fourteenDaysAgoStart,
+            lte: todayEnd,
+          },
+          status: { in: ['CONFIRMED', 'FLAGGED'] },
+        },
         include: { customer: { select: customerSummarySelect } },
       }),
       prisma.monthlyClosing.count({ where: { status: { in: ['DRAFT', 'READY_FOR_APPROVAL', 'APPROVED'] } } }),
@@ -532,7 +557,7 @@ router.get('/owner', requireAuth, requireRole('OWNER'), async (req: AuthedReques
 
     const pendingCustomersCount = cumulativePendingAll.length;
 
-    // Chart 1: Daily collections (last 14 days)
+    // Chart 1: Daily collections (last 14 days — spans across month boundaries using permanent payment records)
     const dailyMap = new Map<string, { date: string; label: string; cash: number; upi: number; total: number }>();
     for (let d = 13; d >= 0; d--) {
       const dt = new Date(Date.now() - d * 86400000);
@@ -545,7 +570,8 @@ router.get('/owner', requireAuth, requireRole('OWNER'), async (req: AuthedReques
         total: 0,
       });
     }
-    for (const p of monthPayments) {
+    const last14DaysPayments = allLast14DaysPayments.filter((p) => matchesService(p.customer, service));
+    for (const p of last14DaysPayments) {
       const key = getISTParts(p.paymentDate).isoDate;
       const entry = dailyMap.get(key);
       if (entry) {
@@ -883,8 +909,10 @@ router.get('/owner', requireAuth, requireRole('OWNER'), async (req: AuthedReques
       todayFormatted: formatDateDDMMYYYY(new Date()),
       connections: {
         postgres: {
-          connected: true,
-          provider: 'Neon PostgreSQL',
+          connected: !isUsingMockDatabase(),
+          persistent: !isUsingMockDatabase(),
+          mocked: isUsingMockDatabase(),
+          provider: getDatabaseProviderLabel(),
           checkedAt: new Date().toISOString(),
         },
         googleSheets: {
@@ -955,6 +983,7 @@ router.get('/worker', requireAuth, async (req: AuthedRequest, res) => {
     const ist = getISTParts();
     const currMonth = ist.yearMonth;
     const { start: todayStart, end: todayEnd } = istDateRangeToUTC(ist.isoDate);
+    const { start: currMonthStart, end: currMonthEnd } = istMonthRangeToUTC(currMonth);
     const workerId = req.authUser!.id;
     const service = parseServiceFilter(req.query.service);
 
@@ -996,7 +1025,7 @@ router.get('/worker', requireAuth, async (req: AuthedRequest, res) => {
       prisma.payment.findMany({
         where: {
           collectedById: workerId,
-          accountingMonth: currMonth,
+          paymentDate: { gte: currMonthStart, lte: currMonthEnd },
           status: { in: ['CONFIRMED', 'FLAGGED'] },
         },
         include: { customer: { select: custSelect } },
@@ -1136,8 +1165,10 @@ router.get('/worker', requireAuth, async (req: AuthedRequest, res) => {
       todayFormatted: formatDateDDMMYYYY(new Date()),
       connections: {
         postgres: {
-          connected: true,
-          provider: 'Neon PostgreSQL',
+          connected: !isUsingMockDatabase(),
+          persistent: !isUsingMockDatabase(),
+          mocked: isUsingMockDatabase(),
+          provider: getDatabaseProviderLabel(),
           checkedAt: new Date().toISOString(),
         },
       },

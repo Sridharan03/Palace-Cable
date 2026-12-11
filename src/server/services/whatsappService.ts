@@ -6,6 +6,7 @@ import {
   buildWhatsAppTemplateMessage,
   formatIndianWhatsAppNumber,
 } from '../../shared/whatsapp.ts';
+import { buildPendingMonthsList } from './ledgerService.ts';
 
 export function normalizeWhatsAppPhone(rawPhone: string | null | undefined): string | null {
   return formatIndianWhatsAppNumber(rawPhone);
@@ -50,6 +51,8 @@ export interface RollingDueCustomerItem {
   dueBucket: 'OVERDUE' | 'DUE_TODAY' | 'DUE_SOON' | 'DUE_IN_3_DAYS';
   monthlyChargePaise: number;
   remainingDuePaise: number;
+  pendingMonthsCount: number;
+  pendingMonthsLabels: string[];
   cableEnabled: boolean;
   internetEnabled: boolean;
   serviceLabel: string;
@@ -121,6 +124,11 @@ export async function getRollingCycleDueReminders(
       c.invoices.length > 0
         ? c.invoices.reduce((s, inv) => s + inv.remainingDuePaise, 0)
         : 0;
+    const pendingList = buildPendingMonthsList(c.invoices, {
+      monthlyBillPaise: monthlyChargePaise,
+    });
+    const pendingMonthsCount = pendingList.length;
+    const pendingMonthsLabels = pendingList.map((pm) => pm.monthLabel);
     const normalizedPhone = formatIndianWhatsAppNumber(c.mobile);
     const nextPaymentDueFormatted = formatDateDDMMYYYY(c.nextPaymentDueDate);
     const lastPaymentFormatted = formatDateDDMMYYYY(c.lastPaymentDate || lastPay?.paymentDate);
@@ -141,6 +149,8 @@ export async function getRollingCycleDueReminders(
         area: c.area,
         remainingDuePaise,
         monthlyBillPaise: monthlyChargePaise,
+        pendingMonthsCount,
+        pendingMonthsLabels,
         dueDateText: nextPaymentDueFormatted,
         serviceLabel,
       },
@@ -167,6 +177,8 @@ export async function getRollingCycleDueReminders(
       dueBucket,
       monthlyChargePaise,
       remainingDuePaise,
+      pendingMonthsCount,
+      pendingMonthsLabels,
       cableEnabled: c.cableEnabled,
       internetEnabled: c.internetEnabled,
       serviceLabel,

@@ -5,6 +5,7 @@ import { requireAuth, requireRole, type AuthedRequest } from '../auth.ts';
 import { getISTParts, shiftYearMonth } from '../../shared/date.ts';
 import { autoCloseMonth, getMonthlyCycleOverview } from '../services/monthlyClosingService.ts';
 import { catchUpMonthlyCycle, startNewBillingPeriod } from '../services/monthlyResetService.ts';
+import { runScheduledBackupIfDue } from '../services/backupService.ts';
 
 const router = Router();
 
@@ -85,6 +86,16 @@ router.post('/catch-up', requireOwnerOrCronSecret, async (_req, res) => {
     return res.json({ result });
   } catch (err) {
     return res.status(500).json({ error: err instanceof Error ? err.message : 'Monthly cycle catch-up failed' });
+  }
+});
+
+router.post('/backup', requireOwnerOrCronSecret, async (req: AuthedRequest, res) => {
+  try {
+    const force = req.body?.force === true;
+    const result = await runScheduledBackupIfDue(force);
+    return res.json({ result });
+  } catch (err) {
+    return res.status(500).json({ error: err instanceof Error ? err.message : 'Scheduled backup failed' });
   }
 });
 

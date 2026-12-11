@@ -28,11 +28,28 @@ export function isPostgresConfigured(): boolean {
   return dbUrl.startsWith('postgres://') || dbUrl.startsWith('postgresql://');
 }
 
+export function isStrictPostgresMode(): boolean {
+  if (process.env.REQUIRE_DB_ON_STARTUP === 'true') return true;
+  if (process.env.NODE_ENV === 'production' && process.env.ALLOW_MOCK_DB !== 'true') {
+    return true;
+  }
+  return false;
+}
+
+export function getDatabaseProviderLabel(): string {
+  if (usingMockDb) return 'In-Memory Mock (Temporary — Not Persistent)';
+  const dbUrl = (process.env.DATABASE_URL || '').trim().toLowerCase();
+  if (dbUrl.includes('neon.tech')) return 'Neon PostgreSQL';
+  if (dbUrl.includes('render.com')) return 'Render PostgreSQL';
+  if (dbUrl.includes('supabase.co') || dbUrl.includes('supabase.com')) return 'Supabase PostgreSQL';
+  return 'PostgreSQL';
+}
+
 export function assertPostgresEnvConfigured(): void {
   const dbUrl = (process.env.DATABASE_URL || '').trim();
   if (!dbUrl) {
     throw new Error(
-      'DATABASE_URL environment variable is missing. Configure your PostgreSQL connection string or provision AI Studio Cloud SQL.'
+      'DATABASE_URL environment variable is missing. Configure your production PostgreSQL connection string (Neon / Render PostgreSQL) to prevent data loss.'
     );
   }
   if (!isPostgresConfigured()) {
@@ -75,7 +92,10 @@ export function isDatabaseConnectionError(err: unknown): boolean {
 
 export function getDatabaseConnectionMessage(err?: unknown): string {
   if (!isPostgresConfigured()) {
-    return 'PostgreSQL database is not configured. Using in-memory mock store.';
+    if (isStrictPostgresMode()) {
+      return 'PostgreSQL DATABASE_URL is missing in production. Refusing temporary in-memory fallback to prevent data loss.';
+    }
+    return 'PostgreSQL database is not configured. Using local in-memory preview store.';
   }
   if (err instanceof Error && err.message) {
     // Strip any accidental connection URI credentials before returning to API/logs
@@ -128,8 +148,13 @@ export function isUsingMockDatabase(): boolean {
 }
 
 export function activateMockDatabase(reason?: string): PrismaClient {
+  if (isStrictPostgresMode()) {
+    throw new Error(
+      `Refusing to activate ephemeral in-memory mock database in production/strict mode${reason ? ` (${reason})` : ''}. Configure DATABASE_URL for permanent PostgreSQL storage.`
+    );
+  }
   if (!usingMockDb) {
-    console.warn(`[AI Studio] Database not connected — using in-memory mock${reason ? ` (${reason})` : ''}`);
+    console.warn(`[CableNet] Database not connected — using non-persistent local in-memory preview store${reason ? ` (${reason})` : ''}`);
   }
   usingMockDb = true;
   if (!mockPrismaInstance) {
@@ -160,7 +185,7 @@ export function getPrisma(): PrismaClient {
     }
     return mockPrismaInstance;
   }
-  if (!isPostgresConfigured() && process.env.REQUIRE_DB_ON_STARTUP !== 'true') {
+  if (!isPostgresConfigured() && !isStrictPostgresMode()) {
     return activateMockDatabase('DATABASE_URL not configured');
   }
   if (!prismaInstance) {
@@ -170,7 +195,7 @@ export function getPrisma(): PrismaClient {
         log: process.env.NODE_ENV === 'development' ? ['warn', 'error'] : ['error'],
       });
     } catch (err) {
-      if (process.env.REQUIRE_DB_ON_STARTUP === 'true') {
+      if (isStrictPostgresMode()) {
         throw err;
       }
       return activateMockDatabase(err instanceof Error ? err.message : 'Prisma initialization failed');
@@ -194,7 +219,7 @@ export async function resetPrismaClient(): Promise<void> {
   markDatabaseConnected();
 }
 
-export async function testDatabaseConnection(maxRetries = 3, delayMs = 1500): Promise<void> {
+export async function testDatabaseConnection(maxRetries = 8, initialDelayMs = 2000): Promise<void> {
   try {
     assertPostgresEnvConfigured();
   } catch (err) {
@@ -213,10 +238,11 @@ export async function testDatabaseConnection(maxRetries = 3, delayMs = 1500): Pr
       lastError = err;
       markDatabaseDisconnected(err);
       if (attempt < maxRetries) {
+        const waitMs = Math.min(6000, Math.round(initialDelayMs * Math.pow(1.35, attempt - 1)));
         console.warn(
-          `[CableNet DB] PostgreSQL connection attempt ${attempt}/${maxRetries} failed; retrying in ${delayMs}ms...`
+          `[CableNet DB] PostgreSQL connection attempt ${attempt}/${maxRetries} failed (database may be waking up); retrying in ${waitMs}ms...`
         );
-        await new Promise((resolve) => setTimeout(resolve, delayMs));
+        await new Promise((resolve) => setTimeout(resolve, waitMs));
       }
     }
   }

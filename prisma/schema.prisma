@@ -545,15 +545,16 @@ model BusinessSettings {
 }
 
 model BackupRecord {
-  id          Int      @id @default(autoincrement())
-  filename    String   @unique
-  sizeBytes   Int
-  checksum    String
-  status      String   // COMPLETED | FAILED | RESTORED
-  createdById Int?
-  createdBy   User?    @relation(fields: [createdById], references: [id])
-  notes       String?
-  createdAt   DateTime @default(now())
+  id           Int      @id @default(autoincrement())
+  filename     String   @unique
+  sizeBytes    Int
+  checksum     String
+  status       String   // COMPLETED | FAILED | RESTORED
+  createdById  Int?
+  createdBy    User?    @relation(fields: [createdById], references: [id])
+  notes        String?
+  snapshotData String?
+  createdAt    DateTime @default(now())
 }
 
 model WhatsAppMessage {

@@ -8,6 +8,7 @@ import {
   IndianRupee,
   LogOut,
   Menu,
+  MessageSquare,
   Search,
   Sparkles,
   User,
@@ -20,11 +21,12 @@ import { apiFetch } from '../../lib/api.ts';
 
 export const WORKER_NAV_ITEMS = [
   { path: '/worker/dashboard', label: 'Worker Dashboard', Icon: Home },
-  { path: '/worker/search', label: 'Customer Search', Icon: Search },
+  { path: '/worker/pending', label: 'Monthly Pending', Icon: AlertCircle },
   { path: '/worker/collect', label: 'Record Collection', Icon: IndianRupee },
+  { path: '/worker/search', label: 'Customer Search', Icon: Search },
+  { path: '/worker/whatsapp', label: 'WhatsApp Pending', Icon: MessageSquare },
   { path: '/worker/today', label: "Today's Collections", Icon: CalendarCheck },
   { path: '/worker/history', label: 'Payment History', Icon: History },
-  { path: '/worker/pending', label: 'Pending Balances', Icon: AlertCircle },
   { path: '/worker/notifications', label: 'Notifications', Icon: Bell },
   { path: '/worker/profile', label: 'My Profile', Icon: User },
 ];
@@ -160,12 +162,13 @@ export const WorkerLayout: React.FC<{
 
         <main className="flex-1 p-4 sm:p-6 max-w-6xl w-full mx-auto">{children}</main>
 
-        {/* Mobile Bottom 4-Tab Thumb Bar */}
-        <nav className="no-print lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 backdrop-blur-md border-t border-slate-200 grid grid-cols-4 h-16">
+        {/* Mobile Bottom 5-Tab Thumb Bar */}
+        <nav className="no-print lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 backdrop-blur-md border-t border-slate-200 grid grid-cols-5 h-16">
           {[
             { path: '/worker/dashboard', label: 'Home', Icon: Home },
-            { path: '/worker/search', label: 'Search', Icon: Search },
+            { path: '/worker/pending', label: 'Pending', Icon: AlertCircle },
             { path: '/worker/collect', label: 'Collect', Icon: IndianRupee },
+            { path: '/worker/search', label: 'Search', Icon: Search },
             { path: '/worker/today', label: 'Today', Icon: CalendarCheck },
           ].map((tab) => {
             const Icon = tab.Icon;

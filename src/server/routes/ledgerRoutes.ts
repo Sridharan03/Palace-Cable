@@ -559,7 +559,6 @@ router.get('/outstanding', requireAuth, async (req, res) => {
     const currInvs = custInvs.filter((i) => i.accountingMonth === month);
     const currInv = currInvs.find((i) => i.serviceScope === 'COMBINED') || currInvs[0];
     const unpaidInvs = custInvs.filter((i) => i.remainingDuePaise > 0);
-    const pendingMonthsList = buildPendingMonthsList(unpaidInvs);
     const creditPaise = creditMap.get(cust.id) || 0;
 
     const priorUnpaidPaise = unpaidInvs
@@ -580,16 +579,15 @@ router.get('/outstanding', requireAuth, async (req, res) => {
         ? unpaidInvs.reduce((s, i) => s + i.remainingDuePaise, 0)
         : Math.max(0, currentMonthBillPaise + unbilledOpening);
 
-    if (custInvs.length === 0 && cumulativeRemainingPaise > 0 && pendingMonthsList.length === 0) {
-      pendingMonthsList.push({
-        accountingMonth: month,
-        monthLabel: formatMonthLabel(month),
-        totalPayablePaise: cumulativeRemainingPaise,
-        paidAmountPaise: 0,
-        remainingDuePaise: cumulativeRemainingPaise,
-        status: 'UNPAID',
-      });
-    }
+    const customerMonthlyRate =
+      currentMonthBillPaise ||
+      (cust.cableEnabled ? cust.cableChargePaise : 0) + (cust.internetEnabled ? cust.internetChargePaise : 0);
+
+    const pendingMonthsList = buildPendingMonthsList(unpaidInvs, {
+      monthlyBillPaise: customerMonthlyRate,
+      fallbackMonth: custInvs.length === 0 ? month : undefined,
+      totalRemainingDuePaise: custInvs.length === 0 ? cumulativeRemainingPaise : undefined,
+    });
 
     const totalPayablePaise = priorUnpaidPaise + currentMonthBillPaise + currOpening + unbilledOpening;
     const totalPaidPaise = currInvs.reduce((s, i) => s + i.paidAmountPaise + i.creditAppliedPaise, 0);

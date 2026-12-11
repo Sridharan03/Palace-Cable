@@ -94,6 +94,26 @@ export const WhatsAppComposerModal: React.FC<WhatsAppComposerModalProps> = ({
         </div>
 
         <div className="p-5 space-y-4 max-h-[82vh] overflow-y-auto">
+          {(customer.remainingDuePaise ?? 0) > 0 && (
+            <div className="rounded-xl border border-red-200 bg-red-50/70 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="space-y-0.5">
+                <span className="font-bold text-red-800">
+                  {customer.pendingMonthsCount && customer.pendingMonthsCount > 0
+                    ? `${customer.pendingMonthsCount} ${customer.pendingMonthsCount === 1 ? 'Month' : 'Months'} Pending`
+                    : 'Pending Payment'}
+                </span>
+                {customer.pendingMonthsLabels && customer.pendingMonthsLabels.length > 0 && (
+                  <p className="text-[11px] font-mono text-red-700">
+                    {customer.pendingMonthsLabels.join(' · ')}
+                  </p>
+                )}
+              </div>
+              <span className="font-mono font-bold text-red-800 text-sm">
+                ₹{Math.round((customer.remainingDuePaise || 0) / 100).toLocaleString('en-IN')} Due
+              </span>
+            </div>
+          )}
+
           {/* Recipient Mobile Formatting Check */}
           <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5 space-y-2">
             <div className="flex flex-wrap items-center justify-between gap-2">

@@ -368,6 +368,7 @@ interface BackupRow {
   notes: string | null;
   createdAt: string;
   createdBy: { fullName: string } | null;
+  hasStoredPayload?: boolean;
 }
 
 interface GoogleSheetSyncJobRow {
@@ -449,6 +450,7 @@ interface RecoveryPreviewData {
 
 export const BackupRestorePage: React.FC = () => {
   const [backups, setBackups] = useState<BackupRow[]>([]);
+  const [autoBackupSchedule, setAutoBackupSchedule] = useState<string>('DAILY');
   const [sheetsStatus, setSheetsStatus] = useState<GoogleSheetsStatusResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -465,10 +467,11 @@ export const BackupRestorePage: React.FC = () => {
     setLoading(true);
     try {
       const [backupRes, sheetsRes] = await Promise.all([
-        apiFetch<{ backups: BackupRow[] }>('/api/admin/backups'),
+        apiFetch<{ backups: BackupRow[]; autoBackupSchedule?: string }>('/api/admin/backups'),
         apiFetch<GoogleSheetsStatusResponse>('/api/admin/google-sheets/status').catch(() => null),
       ]);
       setBackups(backupRes.backups);
+      if (backupRes.autoBackupSchedule) setAutoBackupSchedule(backupRes.autoBackupSchedule);
       if (sheetsRes) setSheetsStatus(sheetsRes);
     } finally {
       setLoading(false);
@@ -1015,11 +1018,24 @@ export const BackupRestorePage: React.FC = () => {
           <div>
             <h2 className="text-lg font-bold text-slate-900">PostgreSQL Snapshot Backup &amp; Restore (.json)</h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              Exports all PostgreSQL tables with SHA-256 verification and automatic pre-restore safety snapshots
+              Automatic schedule: <span className="font-semibold text-slate-700">{autoBackupSchedule}</span> (IST) · Snapshots are stored persistently inside PostgreSQL with SHA-256 verification and survive Render restarts
             </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() =>
+                downloadFile(
+                  '/api/admin/backups/export-live',
+                  `cablenet-pg-live-${new Date().toISOString().slice(0, 10)}.json`
+                )
+              }
+              className="inline-flex items-center gap-2 px-3 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer"
+            >
+              <Download className="w-4 h-4" />
+              <span>Download Live Snapshot</span>
+            </button>
             <label className="inline-flex items-center gap-2 px-3 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer">
               <Upload className="w-4 h-4" />
               <span>Upload &amp; Restore .json</span>

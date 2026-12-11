@@ -6,13 +6,15 @@ import { z } from 'zod';
 import { getPrisma } from '../db.ts';
 import { requireAuth, requireRole, type AuthedRequest } from '../auth.ts';
 import { createNotification, writeAuditLog } from '../audit.ts';
-import { getISTParts, istDateRangeToUTC, rupeesToPaise } from '../../shared/date.ts';
+import { getISTParts, istDateRangeToUTC, istMonthRangeToUTC, rupeesToPaise } from '../../shared/date.ts';
 import { approvePendingPaymentTx, flagOrCorrectOrVoidPaymentTx } from '../services/ledgerService.ts';
 import {
   createDatabaseBackup,
   ensureBackupDir,
-  resolveConfinedBackupPath,
+  exportAllTablesSnapshot,
+  getBackupPayloadByFilename,
   restoreFromBackupFile,
+  restoreFromBackupJson,
 } from '../services/backupService.ts';
 
 const router = Router();
@@ -60,9 +62,11 @@ router.get('/workers', requireAuth, requireRole('OWNER'), async (_req, res) => {
   const prisma = getPrisma();
   const ist = getISTParts();
   const { start: todayStart, end: todayEnd } = istDateRangeToUTC(ist.isoDate);
+  const { start: monthStart, end: monthEnd } = istMonthRangeToUTC(ist.yearMonth);
   const weekStart = istDateRangeToUTC(getISTParts(new Date(Date.now() - 6 * 86400000)).isoDate).start;
+  const earliestNeeded = weekStart < monthStart ? weekStart : monthStart;
 
-  const [workers, sessions, correctionRequests, reversalRequests, allMonthPayments] = await Promise.all([
+  const [workers, sessions, correctionRequests, reversalRequests, recentPayments] = await Promise.all([
     prisma.user.findMany({
       where: { role: { name: 'WORKER' } },
       select: { id: true, username: true, email: true, fullName: true, phone: true, isActive: true, lastLoginAt: true },
@@ -74,7 +78,7 @@ router.get('/workers', requireAuth, requireRole('OWNER'), async (_req, res) => {
         verifiedBy: { select: { id: true, fullName: true } },
       },
       orderBy: { sessionDate: 'desc' },
-      take: 30,
+      take: 60,
     }),
     prisma.correctionRequest.findMany({
       include: {
@@ -100,15 +104,19 @@ router.get('/workers', requireAuth, requireRole('OWNER'), async (_req, res) => {
       take: 30,
     }),
     prisma.payment.findMany({
-      where: { accountingMonth: ist.yearMonth, status: { in: ['CONFIRMED', 'FLAGGED'] } },
+      where: {
+        paymentDate: { gte: earliestNeeded, lte: monthEnd },
+        status: { in: ['CONFIRMED', 'FLAGGED'] },
+      },
       select: { collectedById: true, amountPaise: true, method: true, paymentDate: true, customerId: true },
     }),
   ]);
 
   const workerStats = workers.map((w) => {
-    const wMonth = allMonthPayments.filter((p) => p.collectedById === w.id);
-    const wToday = wMonth.filter((p) => p.paymentDate >= todayStart && p.paymentDate <= todayEnd);
-    const wWeek = wMonth.filter((p) => p.paymentDate >= weekStart);
+    const wRecent = recentPayments.filter((p) => p.collectedById === w.id);
+    const wMonth = wRecent.filter((p) => p.paymentDate >= monthStart && p.paymentDate <= monthEnd);
+    const wToday = wRecent.filter((p) => p.paymentDate >= todayStart && p.paymentDate <= todayEnd);
+    const wWeek = wRecent.filter((p) => p.paymentDate >= weekStart && p.paymentDate <= todayEnd);
     const uniqueCustomersMonth = new Set(wMonth.map((p) => p.customerId)).size;
 
     return {
@@ -597,17 +605,64 @@ router.post('/users/:id/reset-password', requireAuth, requireRole('OWNER'), asyn
 // Backup & Restore (OWNER ONLY)
 router.get('/backups', requireAuth, requireRole('OWNER'), async (_req, res) => {
   const prisma = getPrisma();
-  const backups = await prisma.backupRecord.findMany({
-    include: { createdBy: { select: { fullName: true } } },
-    orderBy: { createdAt: 'desc' },
-    take: 50,
+  const [backupsRaw, settings] = await Promise.all([
+    prisma.backupRecord.findMany({
+      select: {
+        id: true,
+        filename: true,
+        sizeBytes: true,
+        checksum: true,
+        status: true,
+        notes: true,
+        createdAt: true,
+        snapshotData: true,
+        createdBy: { select: { fullName: true } },
+      },
+      orderBy: { createdAt: 'desc' },
+      take: 50,
+    }),
+    prisma.businessSettings.findUnique({
+      where: { id: 1 },
+      select: { autoBackupSchedule: true },
+    }),
+  ]);
+
+  const backups = backupsRaw.map((b) => ({
+    id: b.id,
+    filename: b.filename,
+    sizeBytes: b.sizeBytes,
+    checksum: b.checksum,
+    status: b.status,
+    notes: b.notes,
+    createdAt: b.createdAt,
+    createdBy: b.createdBy,
+    hasStoredPayload: Boolean(b.snapshotData),
+  }));
+
+  return res.json({
+    backups,
+    autoBackupSchedule: settings?.autoBackupSchedule || 'DAILY',
   });
-  return res.json({ backups });
+});
+
+router.get('/backups/export-live', requireAuth, requireRole('OWNER'), async (_req, res) => {
+  try {
+    const snapshot = await exportAllTablesSnapshot();
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const filename = `cablenet-pg-live-${stamp}.json`;
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    return res.send(JSON.stringify(snapshot, null, 2));
+  } catch (err) {
+    return res.status(500).json({ error: err instanceof Error ? err.message : 'Live snapshot export failed' });
+  }
 });
 
 router.post('/backups', requireAuth, requireRole('OWNER'), async (req: AuthedRequest, res) => {
   try {
-    const record = await createDatabaseBackup(req.authUser!.id, req.body?.notes || 'Manual owner backup');
+    const record = await createDatabaseBackup(req.authUser!.id, req.body?.notes || 'Manual owner backup', {
+      triggerSheetsSync: true,
+    });
     return res.status(201).json({ backup: record });
   } catch (err) {
     return res.status(500).json({ error: err instanceof Error ? err.message : 'Backup failed' });
@@ -616,9 +671,15 @@ router.post('/backups', requireAuth, requireRole('OWNER'), async (req: AuthedReq
 
 router.get('/backups/:filename/download', requireAuth, requireRole('OWNER'), async (req, res) => {
   try {
-    const resolved = resolveConfinedBackupPath(String(req.params.filename));
-    if (!fs.existsSync(resolved)) return res.status(404).json({ error: 'Backup file not found on disk' });
-    return res.download(resolved);
+    const found = await getBackupPayloadByFilename(String(req.params.filename));
+    if (!found) {
+      return res.status(404).json({
+        error: 'This older backup payload is no longer stored. Click "Create Backup Now" or "Download Live Snapshot" for a fresh full export.',
+      });
+    }
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${found.filename}"`);
+    return res.send(found.payload);
   } catch (err) {
     return res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid backup path' });
   }
@@ -627,9 +688,13 @@ router.get('/backups/:filename/download', requireAuth, requireRole('OWNER'), asy
 router.post('/backups/:filename/restore', requireAuth, requireRole('OWNER'), async (req: AuthedRequest, res) => {
   try {
     const filename = String(req.params.filename);
-    const resolved = resolveConfinedBackupPath(filename);
-    if (!fs.existsSync(resolved)) return res.status(404).json({ error: 'Backup file not found' });
-    const result = await restoreFromBackupFile(resolved, req.authUser!.id, filename);
+    const found = await getBackupPayloadByFilename(filename);
+    if (!found) {
+      return res.status(404).json({
+        error: 'Backup snapshot payload not found. Upload a downloaded .json snapshot file to restore.',
+      });
+    }
+    const result = await restoreFromBackupJson(found.payload, req.authUser!.id, found.filename);
     return res.json(result);
   } catch (err) {
     return res.status(400).json({ error: err instanceof Error ? err.message : 'Restore failed' });

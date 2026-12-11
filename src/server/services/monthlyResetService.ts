@@ -217,18 +217,9 @@ export function startMonthlyCycleScheduler() {
     if (monthlyCycleRunning) return;
     monthlyCycleRunning = true;
     try {
-      const now = new Date();
-      const ist = getISTParts(now);
-      const daysInMonth = new Date(Date.UTC(ist.year, ist.month, 0)).getUTCDate();
-
-      await catchUpMonthlyCycle(now);
-
-      if (ist.day === daysInMonth && (ist.hour > 23 || (ist.hour === 23 && ist.minute >= 30))) {
-        await autoCloseMonth(ist.yearMonth, {
-          actorRole: 'SYSTEM',
-          reason: `Automatic month-end cutoff closing on ${ist.isoDate}`,
-        });
-      }
+      // Only close prior months AFTER 12:00 AM Asia/Kolkata on the 1st of the new month.
+      // Never prematurely lock a month before midnight or erase/reset payments, invoices, or unpaid balances.
+      await catchUpMonthlyCycle(new Date());
     } catch (err) {
       console.error('[Monthly Cycle] Scheduler tick error:', err);
     } finally {
@@ -236,9 +227,9 @@ export function startMonthlyCycleScheduler() {
     }
   };
 
-  console.log('[Monthly Cycle Scheduler] Started (Asia/Kolkata)');
+  console.log('[Monthly Cycle Scheduler] Started (Asia/Kolkata, 5-min check)');
   monthlyCycleTimer = setInterval(() => {
     void tick();
-  }, 15 * 60 * 1000);
+  }, 5 * 60 * 1000);
 }
 

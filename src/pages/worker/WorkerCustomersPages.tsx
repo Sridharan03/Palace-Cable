@@ -226,6 +226,8 @@ export const WorkerCustomerSearch: React.FC<{ onNavigate: (path: string) => void
                         area: c.area,
                         remainingDuePaise: c.remainingDuePaise,
                         monthlyBillPaise: c.monthlyBillPaise,
+                        pendingMonthsCount: c.pendingMonthsCount,
+                        pendingMonthsLabels: c.pendingMonthsList?.map((pm) => pm.monthLabel) || null,
                         dueDateText: c.nextPaymentDueDate ? formatDateDDMMYYYY(c.nextPaymentDueDate) : null,
                         lastPaymentAmountPaise: c.previousPayment?.amountPaise ?? null,
                         lastPaymentMethod: c.previousPayment?.method ?? null,
@@ -537,8 +539,10 @@ export const WorkerCustomerDetail: React.FC<{
           name: c.name,
           mobile: c.mobile,
           area: c.area,
-          remainingDuePaise: l.remainingDuePaise,
+          remainingDuePaise: l.cumulativeOutstandingPaise ?? l.remainingDuePaise,
           monthlyBillPaise: l.currentBillPaise,
+          pendingMonthsCount: l.pendingMonthsCount,
+          pendingMonthsLabels: l.pendingMonthsList?.map((pm) => pm.monthLabel) || null,
           dueDateText: c.nextPaymentDueDate ? formatDateDDMMYYYY(c.nextPaymentDueDate) : null,
           lastPaymentAmountPaise: latestValidPayment?.amountPaise ?? null,
           lastPaymentMethod: latestValidPayment?.method ?? null,
@@ -607,6 +611,7 @@ export const WorkerPendingCollections: React.FC<{ onNavigate: (path: string) => 
     clickToChatUrl: string | null;
   }>>([]);
   const [filterMode, setFilterMode] = useState<'ALL' | 'HAS_PREV' | 'ROLLING_DUE'>('ALL');
+  const [monthsFilter, setMonthsFilter] = useState<'ALL' | '1' | '2' | '3_PLUS'>('ALL');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [reloadTick, setReloadTick] = useState(0);
@@ -646,8 +651,14 @@ export const WorkerPendingCollections: React.FC<{ onNavigate: (path: string) => 
   }, [service, statusTab, search, reloadTick]);
 
   const filteredRecords = records.filter((r) => {
-    if (filterMode === 'HAS_PREV') return r.lastPaymentDate && r.lastPaymentDate !== '—';
-    if (filterMode === 'ROLLING_DUE') return Boolean(r.nextPaymentDueDate);
+    if (filterMode === 'HAS_PREV' && (!r.lastPaymentDate || r.lastPaymentDate === '—')) return false;
+    if (filterMode === 'ROLLING_DUE' && !r.nextPaymentDueDate) return false;
+    if (monthsFilter !== 'ALL') {
+      const pmCount = r.remainingDuePaise <= 0 ? 0 : Math.max(1, r.pendingMonths || r.pendingMonthsList?.length || 1);
+      if (monthsFilter === '1' && pmCount !== 1) return false;
+      if (monthsFilter === '2' && pmCount !== 2) return false;
+      if (monthsFilter === '3_PLUS' && pmCount < 3) return false;
+    }
     return true;
   });
 
@@ -721,6 +732,41 @@ export const WorkerPendingCollections: React.FC<{ onNavigate: (path: string) => 
             />
           </div>
         </div>
+
+        {statusTab !== 'PAID' && (
+          <div className="pt-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-[11px] font-semibold text-slate-500 mr-1">Pending Months:</span>
+              {[
+                { id: 'ALL' as const, label: 'Any' },
+                { id: '1' as const, label: '1 Month' },
+                { id: '2' as const, label: '2 Months' },
+                { id: '3_PLUS' as const, label: '3+ Months' },
+              ].map((m) => (
+                <button
+                  key={m.id}
+                  type="button"
+                  onClick={() => setMonthsFilter(m.id)}
+                  className={`px-2.5 py-1 text-xs font-semibold rounded-lg cursor-pointer ${
+                    monthsFilter === m.id
+                      ? 'bg-red-700 text-white'
+                      : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                  }`}
+                >
+                  {m.label}
+                </button>
+              ))}
+            </div>
+            <button
+              type="button"
+              onClick={() => onNavigate('/worker/whatsapp')}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-emerald-800 bg-emerald-50 border border-emerald-300 rounded-lg hover:bg-emerald-100 cursor-pointer"
+            >
+              <MessageSquare className="w-3.5 h-3.5" />
+              Message All Pending via WhatsApp →
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Cable TV vs Internet Pending Switcher */}
@@ -924,6 +970,8 @@ export const WorkerPendingCollections: React.FC<{ onNavigate: (path: string) => 
                         mobile: r.mobile,
                         area: r.area,
                         remainingDuePaise: r.remainingDuePaise,
+                        pendingMonthsCount: pendingCount,
+                        pendingMonthsLabels: r.pendingMonthsList?.map((pm) => pm.monthLabel) || null,
                         dueDateText: r.nextPaymentDueDate || r.dueDate,
                         lastPaymentAmountPaise: r.lastPaymentAmountPaise ?? null,
                         lastPaymentMethod: r.lastPaymentMethod ?? null,

@@ -23,6 +23,7 @@ interface AuthContextValue {
   business: BusinessSummary | null;
   loading: boolean;
   dbError: string | null;
+  isMockDb: boolean;
   login: (identifier: string, password: string, rememberMe: boolean) => Promise<AuthUser>;
   logout: () => Promise<void>;
   refreshSession: () => Promise<void>;
@@ -35,11 +36,26 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [business, setBusiness] = useState<BusinessSummary | null>(null);
   const [loading, setLoading] = useState(true);
   const [dbError, setDbError] = useState<string | null>(null);
+  const [isMockDb, setIsMockDb] = useState(false);
 
   useEffect(() => {
     return subscribeDatabaseStatus((errMsg) => {
       setDbError(errMsg);
     });
+  }, []);
+
+  const checkHealthPersistence = useCallback(async () => {
+    try {
+      const health = await apiFetch<{ mocked?: boolean; persistent?: boolean }>('/api/health');
+      setIsMockDb(Boolean(health?.mocked || health?.persistent === false));
+      setDbError(null);
+    } catch (healthErr) {
+      if (healthErr instanceof ApiError && (healthErr.status === 503 || healthErr.code === 'DATABASE_UNAVAILABLE')) {
+        setDbError(healthErr.message);
+      } else if (healthErr instanceof Error && !navigator.onLine) {
+        setDbError(null);
+      }
+    }
   }, []);
 
   const refreshSession = useCallback(async () => {
@@ -52,27 +68,19 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       } else {
         setUser(null);
       }
+      await checkHealthPersistence();
     } catch (err) {
       setUser(null);
       if (err instanceof ApiError && (err.status === 503 || err.code === 'DATABASE_UNAVAILABLE')) {
         setDbError(err.message);
       } else {
         // Verify PostgreSQL connectivity even when unauthenticated
-        try {
-          await apiFetch('/api/health');
-          setDbError(null);
-        } catch (healthErr) {
-          if (healthErr instanceof ApiError && (healthErr.status === 503 || healthErr.code === 'DATABASE_UNAVAILABLE')) {
-            setDbError(healthErr.message);
-          } else if (healthErr instanceof Error && !navigator.onLine) {
-            setDbError(null);
-          }
-        }
+        await checkHealthPersistence();
       }
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [checkHealthPersistence]);
 
   useEffect(() => {
     refreshSession();
@@ -92,6 +100,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         setUser(me.user);
         setBusiness(me.business ?? null);
         setDbError(null);
+        void checkHealthPersistence();
         return me.user;
       }
     } catch {
@@ -105,6 +114,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         setUser(me.user);
         setBusiness(me.business ?? null);
         setDbError(null);
+        void checkHealthPersistence();
         return me.user;
       }
     }
@@ -118,7 +128,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   };
 
   return (
-    <AuthContext.Provider value={{ user, business, loading, dbError, login, logout, refreshSession }}>
+    <AuthContext.Provider value={{ user, business, loading, dbError, isMockDb, login, logout, refreshSession }}>
       {children}
     </AuthContext.Provider>
   );
